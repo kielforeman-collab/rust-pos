@@ -1,4 +1,4 @@
-# Self-Hosting rust-pos (v1.5.0)
+# Self-Hosting rust-pos (v1.6.0)
 
 One-command stack, single-binary mode, and Kubernetes. Read
 `docs/security-review-v1.0.md` first, and `docs/auth.md` for the
@@ -240,7 +240,7 @@ export RP_USERS_PASSWORD='correct horse battery staple'
 # 3. Start HQ. --db wins over DATABASE_URL when both are set.
 ./target/release/rp-server hq --db "$DATABASE_URL" \
   --org-id <uuid> --listen 127.0.0.1:3000
-curl -s http://127.0.0.1:3000/health   # {"status":"ok","version":"1.5.0"}
+curl -s http://127.0.0.1:3000/health   # {"status":"ok","version":"1.6.0"}
 ```
 
 `rp-server hq` logs the redacted database URL, how many migrations
@@ -321,7 +321,7 @@ What was actually run in the v1.0 VM, and what was not:
   changes. Covered by `crates/rp-server/tests/migrate_schema.rs`
   (also covers the `DATABASE_URL` fallback).
 - ✅ `rp-server hq` verified against SQLite: starts, migrates,
-  answers `/health` with `{"status":"ok","version":"1.5.0"}`,
+  answers `/health` with `{"status":"ok","version":"1.6.0"}`,
   returns 401 on an admin route without a token (the Phase 7 gate
   is live on HQ), and 200 with a real admin session
   (`POST /api/v1/auth/login` → `Bearer rsp_...`). Covered by
@@ -330,7 +330,7 @@ What was actually run in the v1.0 VM, and what was not:
   see "Local PostgreSQL (dev)" below): `rp-server migrate schema`
   applies 12 migrations `[1,2,3,4,5,6,7,9,10,11,12,13]` (0008 does
   not exist), second run `already_up_to_date`; `rp-server hq`
-  answers `/health` 200 `{"status":"ok","version":"1.5.0"}` and
+  answers `/health` 200 `{"status":"ok","version":"1.6.0"}` and
   401s protected routes without a token; edge (SQLite) cash sale
   2 gal (grand 173.2088) + charge sale 1 gal (grand 86.6044) pushed
   via HTTP ingest `POST /api/v1/sync/ingest` (`applied=5
