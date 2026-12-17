@@ -767,6 +767,42 @@ pub struct InvoiceNote {
     pub created_at: DateTime<Utc>,
 }
 
+/// One row of `price_exceptions` (Wave 5 #18, migration `0032`):
+/// one manually discounted sale line, recorded in the same
+/// transaction as the sale for the daily price exception report.
+/// Audit only — pricing math never reads this table.
+/// `original_unit_price` is the pre-discount list price the till
+/// reported, `edited_unit_price` the price after the clerk's
+/// manual discount, `final_unit_price` what pricing actually
+/// charged (matrix / promotion pricing may move it further).
+/// `margin_amount` is per unit (`final - cost`); `margin_pct` is
+/// `margin / final * 100`, `None` when the final price is zero.
+/// `cashier_name` is a display-name snapshot, `None` when the
+/// cashier could not be resolved at sale time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceException {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub store_id: Uuid,
+    pub transaction_id: Uuid,
+    pub doc_number: String,
+    pub cashier_id: Option<Uuid>,
+    pub cashier_name: Option<String>,
+    pub product_id: Uuid,
+    pub sku: String,
+    pub description: String,
+    pub qty: Decimal,
+    pub original_unit_price: Decimal,
+    pub edited_unit_price: Decimal,
+    pub final_unit_price: Decimal,
+    pub unit_cost: Decimal,
+    pub margin_amount: Decimal,
+    pub margin_pct: Option<Decimal>,
+    /// The manual discount percent the till reported (10 = 10%).
+    pub discount_pct: Decimal,
+    pub created_at: DateTime<Utc>,
+}
+
 /// One row of `sync_state`: the last batch HQ acknowledged for a store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncStateRow {

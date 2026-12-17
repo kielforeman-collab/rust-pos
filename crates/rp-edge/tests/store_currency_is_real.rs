@@ -98,6 +98,8 @@ fn cad_sale() -> SaleInput {
             uom: "gal".to_string(),
             unit_price: cad("100.0000"),
             unit_cost: cad("50.0000"),
+            list_unit_price: None,
+            manual_discount_pct: None,
         }],
         tenders: vec![],
         po_number: None,

@@ -42,6 +42,15 @@ export interface SaleLineInput {
   uom: string
   unit_price: Money
   unit_cost: Money
+  /** Wave 5 price-exception audit: the line's unit price before the
+   * clerk's manual discount %. Audit-only — pricing math still runs
+   * off `unit_price` (the discounted price). `null` when the line
+   * had no manual discount. */
+  list_unit_price: Money | null
+  /** Wave 5 price-exception audit: the manual discount % applied
+   * (decimal string, 10 = 10%), or `null` when none. A completed
+   * sale with a pct > 0 records a price exception server-side. */
+  manual_discount_pct: string | null
 }
 
 export interface TenderInput {
@@ -746,10 +755,11 @@ export function fmtQty(qty: string): string {
 
 /**
  * Exact decimal math for the one client-side price transform the API
- * forces: a per-line discount % has no field in SaleLineInput, so the
- * discounted unit price is sent and the server stays authoritative
- * for tax, eco fees and totals. Integer (BigInt) arithmetic on
- * 4-decimal-place units — no floats.
+ * forces: SaleLineInput's manual_discount_pct is audit-only (Wave 5
+ * price exceptions), so the discounted unit price is still what gets
+ * sent as unit_price and the server stays authoritative for tax, eco
+ * fees and totals. Integer (BigInt) arithmetic on 4-decimal-place
+ * units — no floats.
  */
 export function discountedPrice(listPrice: string, discPct: string): string {
   const pct = Number(discPct || '0')

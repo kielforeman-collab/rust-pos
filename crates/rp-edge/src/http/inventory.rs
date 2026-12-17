@@ -21,10 +21,11 @@ use crate::error::EdgeError;
 use crate::inventory::CountVarianceReport;
 use crate::inventory::{
     AgingView, ArCustomerSummary, BarcodeLabelsRequest, BarcodeLabelsResponse, BulkMatrixPreview,
-    BulkMatrixResult, BulkMatrixUpdateRequest, BulkPricingRequest, CollectionsView,
-    CountReconcileResponse, CreatePurchaseOrderRequest, CreateTransferRequest,
-    ImportProductsRequest, MatrixFilter, MatrixProductUpdate, PhysicalCount, PriceMatrixPage,
-    PriceMatrixRow, PrintBarcodeLabelsResponse, PurchaseOrderView, ReceivePurchaseOrderRequest,
+    BulkMatrixResult, BulkMatrixUpdateRequest, BulkPricingRequest, BulkSetReorderPointsRequest,
+    BulkSetReorderPointsResponse, CollectionsView, CountReconcileResponse,
+    CreatePurchaseOrderRequest, CreateTransferRequest, ImportProductsRequest, MatrixFilter,
+    MatrixProductUpdate, MinMaxLevel, PhysicalCount, PriceMatrixPage, PriceMatrixRow,
+    PrintBarcodeLabelsResponse, PurchaseOrderView, ReceivePurchaseOrderRequest,
     ReconcileCountRequest, ReplenishmentSuggestRequest, ScanCountRequest, SetReorderPointRequest,
     ShelfTagResponse, StartCountRequest, SuggestedPurchaseOrder, Transfer,
 };
@@ -118,6 +119,38 @@ pub(super) async fn set_reorder_point(
     Json(body): Json<SetReorderPointRequest>,
 ) -> HandlerResult<ReorderPoint> {
     edge.set_reorder_point(body)
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+
+/// `POST /inventory/reorder-points/bulk` — bulk min/max save
+/// (Wave 5 #9): `{store_id?, rows: [{product_id, min_qty,
+/// max_qty, reorder_qty}]}`. All rows validated first; any
+/// invalid row rejects the whole batch (400, row-identifying
+/// error) and nothing is written. Same `InventoryAdjust` gate as
+/// the single save.
+pub(super) async fn bulk_set_reorder_points(
+    State(edge): State<Arc<Edge>>,
+    Json(body): Json<BulkSetReorderPointsRequest>,
+) -> HandlerResult<BulkSetReorderPointsResponse> {
+    edge.bulk_set_reorder_points(body)
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+
+/// `GET /inventory/min-max-levels?store_id=` — every product
+/// with a reorder point at the store, joined with SKU / name /
+/// on-hand / on-order / supply / status (`below_min` / `at_min`
+/// / `ok`; `needs_reorder` when supply <= min), below-minimum
+/// first (Wave 5 #9). `InventoryView`, like the reorder-point
+/// list.
+pub(super) async fn min_max_levels(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BalancesQuery>,
+) -> HandlerResult<Vec<MinMaxLevel>> {
+    edge.min_max_levels(store_or_default(&edge, query.store_id))
         .await
         .map(Json)
         .map_err(err_response)

@@ -579,6 +579,93 @@ export interface CreditHoldReport {
   summary: CreditHoldSummary
 }
 
+// --- Daily price exception report (Wave 5 #18) -----------------------------
+// One row per manually discounted sale line. Prices are Money;
+// margin_pct is null when the final price is zero. discount_amount
+// is (original - edited) * qty — what the manual edit gave away.
+export interface PriceExceptionRow {
+  id: string
+  store_id: string
+  transaction_id: string
+  doc_number: string
+  cashier_id: string | null
+  cashier_name: string | null
+  product_id: string
+  sku: string
+  description: string
+  qty: string
+  original_unit_price: Money
+  edited_unit_price: Money
+  final_unit_price: Money
+  unit_cost: Money
+  margin_amount: Money
+  margin_pct: string | null
+  discount_pct: string
+  discount_amount: Money
+  created_at: string
+}
+
+export interface PriceExceptionSummary {
+  count: number
+  total_discount_amount: Money
+}
+
+export interface PriceExceptionReport {
+  org_id: string
+  store_id: string | null
+  from: string
+  to: string
+  exceptions: PriceExceptionRow[]
+  summary: PriceExceptionSummary
+}
+
+// --- Sales reports set (Wave 5 #14) ----------------------------------------
+// Basis: completed `sale` documents only — returns are excluded,
+// not netted — and totals are subtotals. Hours are UTC buckets.
+export interface SalesByRepRow {
+  salesperson_id: string | null
+  salesperson_name: string
+  sale_count: number
+  total_sales: Money
+}
+
+export interface SalesByHourRow {
+  hour: number
+  sale_count: number
+  total_sales: Money
+}
+
+export interface TopCustomerSalesRow {
+  customer_id: string
+  account_number: string
+  customer_name: string
+  sale_count: number
+  total_sales: Money
+}
+
+export interface LapsedCustomerRow {
+  customer_id: string
+  account_number: string
+  customer_name: string
+  email: string | null
+  phone: string | null
+  last_purchase_date: string | null
+  never_purchased: boolean
+  days_since_last_purchase: number | null
+}
+
+export interface SalesReports {
+  org_id: string
+  store_id: string
+  from: string
+  to: string
+  months: number
+  by_rep: SalesByRepRow[]
+  by_hour: SalesByHourRow[]
+  top_customers: TopCustomerSalesRow[]
+  lapsed_customers: LapsedCustomerRow[]
+}
+
 export interface EmailDelivery {
   id: string
   report_kind: string

@@ -54,6 +54,8 @@ pub mod error;
 pub mod kpi;
 pub mod low_stock;
 pub mod outbox;
+pub mod price_exceptions;
+pub mod sales_reports;
 pub mod slow_stock;
 pub mod statement;
 
@@ -75,6 +77,14 @@ pub use kpi::{
 pub use low_stock::{LowStockProduct, LowStockReport, ProductThreshold, low_stock_report};
 pub use outbox::{
     EmailDelivery, deliver_to_outbox, file_sha256, read_outbox_manifest, update_outbox_delivery,
+};
+pub use price_exceptions::{
+    PriceExceptionReport, PriceExceptionRow, PriceExceptionSummary, price_exception_report,
+    render_price_exceptions_csv,
+};
+pub use sales_reports::{
+    LapsedCustomerRow, SalesByHourRow, SalesByRepRow, SalesReports, TOP_CUSTOMERS_LIMIT,
+    TopCustomerSalesRow, render_sales_reports_csv, sales_reports,
 };
 pub use slow_stock::{
     SlowStockReport, SlowStockRow, SlowStockStatus, SlowStockSummary, render_slow_stock_csv,

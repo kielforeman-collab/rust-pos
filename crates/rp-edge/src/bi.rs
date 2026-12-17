@@ -22,6 +22,10 @@
 //! * [`Edge::credit_hold_report`] — every customer on credit
 //!   hold, ledger-sum balance plus allocation-aware overdue /
 //!   aging (Wave 4 #16).
+//! * [`Edge::price_exception_report`] — manually discounted sale
+//!   lines in a date range (Wave 5 #18).
+//! * [`Edge::sales_reports`] — sales by rep / UTC hour, top 50
+//!   customers, lapsed customers (Wave 5 #14).
 //! * [`Edge::email_outbox`] — the queued scheduled-email
 //!   deliveries from `manifest.json` in the configured outbox
 //!   directory. Refused (`NotFound`) when no outbox directory is
@@ -39,7 +43,7 @@ use rp_accounting::{AccountingJournal, ExportFormat};
 use rp_mail::SendQueuedSummary;
 use rp_reports::{
     AdHocInquiry, CreditHoldReport, DashboardAggregate, EcoRemittanceReport, EmailDelivery,
-    InquiryRow, KpiDashboard, SlowStockReport,
+    InquiryRow, KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport,
 };
 use uuid::Uuid;
 
@@ -144,6 +148,47 @@ impl Edge {
             self.pool(),
             self.config().org_id,
             as_of,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Manually discounted sale lines at one store over
+    /// `[from, to]` (Wave 5 #18).
+    pub async fn price_exception_report(
+        &self,
+        store_id: Uuid,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<PriceExceptionReport, EdgeError> {
+        Ok(rp_reports::price_exception_report(
+            self.pool(),
+            self.config().org_id,
+            Some(store_id),
+            from,
+            to,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Sales by rep / UTC hour, top 50 customers, and lapsed
+    /// customers for one store over `[from, to]`, lapsed window
+    /// `months` ending at `to` (Wave 5 #14).
+    pub async fn sales_reports(
+        &self,
+        store_id: Uuid,
+        from: NaiveDate,
+        to: NaiveDate,
+        months: u32,
+    ) -> Result<SalesReports, EdgeError> {
+        Ok(rp_reports::sales_reports(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            months,
             self.currency(),
         )
         .await?)

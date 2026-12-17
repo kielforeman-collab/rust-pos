@@ -181,6 +181,8 @@ fn cash_sale_for(customer_id: Uuid) -> SaleInput {
             uom: "gal".to_string(),
             unit_price: money("100.0000"),
             unit_cost: money("50.0000"),
+            list_unit_price: None,
+            manual_discount_pct: None,
         }],
         tenders: vec![TenderInput {
             kind: TenderKind::Cash,

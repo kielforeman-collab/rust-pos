@@ -355,6 +355,8 @@ impl Edge {
                 uom: product.base_uom.clone(),
                 unit_price: Money::new(product.list_price, self.currency()),
                 unit_cost: Money::new(product.standard_cost, self.currency()),
+                list_unit_price: None,
+                manual_discount_pct: None,
             });
         }
         let priced = self.price_order_lines(None, None, None, &lines).await?;
@@ -733,5 +735,7 @@ fn formula_line(
         uom: product.base_uom.clone(),
         unit_price: Money::new(product.list_price, currency),
         unit_cost: Money::new(product.standard_cost, currency),
+        list_unit_price: None,
+        manual_discount_pct: None,
     }
 }

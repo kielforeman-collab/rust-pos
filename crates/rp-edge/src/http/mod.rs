@@ -100,6 +100,12 @@
 //!   (defaults: today, slow 6 months, dead 12 months)
 //! * `GET /bi/credit-hold?as_of=&format=json|csv` — every
 //!   customer on credit hold (defaults to today; Wave 4 #16)
+//! * `GET /bi/price-exceptions?date=&from=&to=&store_id=&format=json|csv`
+//!   — manually discounted sale lines (defaults to today;
+//!   Wave 5 #18)
+//! * `GET /bi/sales-reports?from=&to=&months=&store_id=&format=json|csv`
+//!   — sales by rep / UTC hour, top 50 customers, lapsed
+//!   customers (defaults: month to date, 12 months; Wave 5 #14)
 //! * `GET /bi/eco?start=&end=&format=json|csv` — PaintCare/eco-fee
 //!   remittance by jurisdiction (defaults to the month to date)
 //! * `GET /bi/inquiry?store_id=&start=&end=&customer_id=&product_id=&doc_type=`
@@ -128,6 +134,10 @@
 //!   (list price, cost, UPC, category, UOM, active flag)
 //! * `GET /inventory/reorder-points` + `POST /inventory/reorder-points` —
 //!   min/max reorder points (set one per call)
+//! * `POST /inventory/reorder-points/bulk` — bulk min/max save
+//!   (Wave 5 #9; all rows validated first, one transaction)
+//! * `GET /inventory/min-max-levels?store_id=` — reorder points
+//!   joined with on-hand / on-order / supply / status (Wave 5 #9)
 //! * `POST /purchasing/replenishment/suggest` — min/max + velocity
 //!   replenishment suggestions (one preview PO per vendor)
 //! * `POST /purchasing/orders` + `GET /purchasing/orders?store_id=` —
@@ -371,7 +381,7 @@ use auth::{
 };
 use bi::{
     bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_inquiry,
-    bi_kpi, bi_send_queued_mail, bi_slow_stock,
+    bi_kpi, bi_price_exceptions, bi_sales_reports, bi_send_queued_mail, bi_slow_stock,
 };
 use crm::{
     cancel_appointment, complete_activity, create_activity, create_appointment, create_saved_view,
@@ -394,13 +404,13 @@ use hardware::run_hardware_diagnostics;
 use inventory::count_variance;
 use inventory::{
     apply_bulk_matrix_update, ar_aging, ar_collections, ar_customer_summary, bulk_pricing,
-    create_product, create_purchase_order, create_transfer, create_vendor, get_balances,
-    get_price_matrix, get_product, get_vendor, import_products, list_counts, list_pricing_rules,
-    list_purchase_orders, list_reorder_points, list_stores, list_transfers, list_vendors,
-    open_charges, post_ar_payment, preview_barcode_labels, preview_bulk_matrix_update,
-    print_barcode_labels, receive_purchase_order, receive_transfer, reconcile_count, scan_count,
-    set_reorder_point, shelf_tag, ship_transfer, start_count, suggest_replenishment,
-    update_matrix_product, update_product, update_vendor,
+    bulk_set_reorder_points, create_product, create_purchase_order, create_transfer, create_vendor,
+    get_balances, get_price_matrix, get_product, get_vendor, import_products, list_counts,
+    list_pricing_rules, list_purchase_orders, list_reorder_points, list_stores, list_transfers,
+    list_vendors, min_max_levels, open_charges, post_ar_payment, preview_barcode_labels,
+    preview_bulk_matrix_update, print_barcode_labels, receive_purchase_order, receive_transfer,
+    reconcile_count, scan_count, set_reorder_point, shelf_tag, ship_transfer, start_count,
+    suggest_replenishment, update_matrix_product, update_product, update_vendor,
 };
 use order_deposits::{
     apply_order_deposit, get_order_deposit_reconciliation, list_open_orders_with_deposits,
@@ -851,6 +861,8 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/bi/dashboard", get(bi_dashboard))
         .route("/bi/slow-stock", get(bi_slow_stock))
         .route("/bi/credit-hold", get(bi_credit_hold))
+        .route("/bi/price-exceptions", get(bi_price_exceptions))
+        .route("/bi/sales-reports", get(bi_sales_reports))
         .route("/bi/eco", get(bi_eco))
         .route("/bi/inquiry", get(bi_inquiry))
         .route("/bi/email-outbox", get(bi_email_outbox))
@@ -901,6 +913,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/pos/inventory/products/{id}", get(get_product))
         .route("/pricing/matrix", get(get_price_matrix))
         .route("/inventory/reorder-points", get(list_reorder_points))
+        .route("/inventory/min-max-levels", get(min_max_levels))
         .route("/inventory/transfers", get(list_transfers))
         .route("/inventory/counts", get(list_counts))
         .route("/inventory/counts/{id}/variance", get(count_variance))
@@ -914,6 +927,10 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
 
     let inventory_adjust_routes = Router::new()
         .route("/inventory/reorder-points", post(set_reorder_point))
+        .route(
+            "/inventory/reorder-points/bulk",
+            post(bulk_set_reorder_points),
+        )
         .route("/inventory/transfers", post(create_transfer))
         .route("/inventory/transfers/{id}/ship", post(ship_transfer))
         .route("/inventory/transfers/{id}/receive", post(receive_transfer))

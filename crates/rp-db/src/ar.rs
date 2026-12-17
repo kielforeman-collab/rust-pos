@@ -690,10 +690,24 @@ where
 /// without `ON CONFLICT` syntax differences.
 pub async fn upsert_reorder_point(pool: &AnyPool, point: &ReorderPoint) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
+    upsert_reorder_point_tx(&mut tx, point).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`upsert_reorder_point`] inside the caller's transaction, so
+/// the bulk min/max save (Wave 5 #9) writes every row atomically
+/// — a rejected batch leaves no partial levels behind. Takes the
+/// transaction itself (not a generic executor) because the
+/// delete + insert pair must run on one connection.
+pub async fn upsert_reorder_point_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    point: &ReorderPoint,
+) -> Result<(), DbError> {
     sqlx::query("DELETE FROM reorder_points WHERE store_id = $1 AND product_id = $2")
         .bind(uuid_str(point.store_id))
         .bind(uuid_str(point.product_id))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "INSERT INTO reorder_points (id, store_id, product_id, min_qty, max_qty, reorder_qty) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -704,9 +718,8 @@ pub async fn upsert_reorder_point(pool: &AnyPool, point: &ReorderPoint) -> Resul
     .bind(dec_str(point.min_qty))
     .bind(dec_str(point.max_qty))
     .bind(dec_str(point.reorder_qty))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 

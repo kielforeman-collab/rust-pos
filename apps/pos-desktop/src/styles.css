@@ -826,6 +826,33 @@ kbd { background: #eee; border: 1px solid #999; border-radius: 3px; padding: 0 5
 }
 
 
+/* --- Min/max levels + Wave 5 reports --- */
+/* Status badges for the min/max grid (below / at / ok) and the
+   never-purchased flag on lapsed customers. Theme tokens only. */
+.status-badge {
+  display: inline-block; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--chip);
+  color: var(--chip-ink); font-size: 0.8rem; font-weight: 700; white-space: nowrap;
+}
+.status-badge-below { border-color: var(--bad); color: var(--bad); background: transparent; }
+.status-badge-at { border-color: var(--warn); color: var(--warn); background: transparent; }
+.status-badge-ok { border-color: var(--good); color: var(--good); background: transparent; }
+/* Supply at or below min: the replenishment trigger rows. */
+.screen-table tbody tr.needs-reorder { background: var(--sel); }
+.screen-table tbody tr.needs-reorder td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+/* Unsaved grid edits. */
+.screen-table tbody tr.row-dirty td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.screen-table tbody tr.needs-reorder.row-dirty td:first-child { box-shadow: inset 3px 0 0 var(--bad), inset 6px 0 0 var(--accent); }
+.dirty-dot { color: var(--accent); font-weight: 700; }
+/* Long server errors (e.g. a bulk-save rows[<i>] rejection) must
+   stay readable — the slim banner normally truncates to one line. */
+.error-wrap span { white-space: normal; overflow: visible; text-overflow: clip; }
+.screen-check {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 0.9rem; color: var(--ink-2); cursor: pointer;
+}
+.screen-check input { min-height: 0; width: 16px; height: 16px; }
+
 /* --- Invoice history search + technical notes (Wave 4 #7) --- */
 .screen-error { color: var(--bad); margin: 6px 0; font-size: 0.92rem; }
 .invoice-history-filters {

@@ -69,6 +69,8 @@ pub use purchasing::{
 };
 pub use transfers::{CreateTransferRequest, Transfer, TransferLineView};
 
+use std::collections::{HashMap, HashSet};
+
 use rp_db::InventoryBalance;
 use rp_db::models::{InventoryLedgerEntry, ReorderPoint};
 use rp_domain::Money;
@@ -107,6 +109,92 @@ pub struct SetReorderPointRequest {
     /// Quantity to order when below minimum (before the shortfall
     /// is considered — see [`Edge::suggest_replenishment`]).
     pub reorder_qty: Decimal,
+}
+
+/// One row of a bulk min/max save (Wave 5 #9): the same fields
+/// as [`SetReorderPointRequest`] minus the store, which the bulk
+/// request carries once for the whole batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkReorderPointRow {
+    pub product_id: Uuid,
+    pub min_qty: Decimal,
+    pub max_qty: Decimal,
+    pub reorder_qty: Decimal,
+}
+
+/// Bulk min/max save (`POST /inventory/reorder-points/bulk`):
+/// set many products' reorder points at one store in one call —
+/// the back-office grid save the one-at-a-time endpoint could not
+/// serve. All rows are validated before any write, and the writes
+/// run in one transaction: a rejected batch changes nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkSetReorderPointsRequest {
+    pub store_id: Option<Uuid>,
+    pub rows: Vec<BulkReorderPointRow>,
+}
+
+/// Outcome of a bulk min/max save: the store written and the
+/// points as stored, in request order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkSetReorderPointsResponse {
+    pub store_id: Uuid,
+    pub updated: usize,
+    pub points: Vec<ReorderPoint>,
+}
+
+/// Where a product's supply sits against its minimum (Wave 5 #9).
+/// `supply <= min_qty` needs a reorder — the same trigger
+/// [`Edge::suggest_replenishment`] uses — split into below vs
+/// exactly at the minimum so the grid can show both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinMaxStatus {
+    /// Supply is below the minimum.
+    BelowMin,
+    /// Supply is exactly at the minimum (still reorders).
+    AtMin,
+    /// Supply is above the minimum.
+    Ok,
+}
+
+/// One row of the min/max levels view
+/// (`GET /inventory/min-max-levels`): a product that has a
+/// reorder point at the store, joined with its current stock
+/// position. `supply` is `on_hand + on_order`, the quantity the
+/// replenishment trigger compares against `min_qty`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MinMaxLevel {
+    pub product_id: Uuid,
+    pub sku: String,
+    pub name: String,
+    pub min_qty: Decimal,
+    pub max_qty: Decimal,
+    pub reorder_qty: Decimal,
+    pub on_hand: Decimal,
+    pub on_order: Decimal,
+    pub supply: Decimal,
+    pub status: MinMaxStatus,
+    /// `supply <= min_qty` — the replenishment trigger.
+    pub needs_reorder: bool,
+}
+
+/// The shared min/max quantity rules, as an error message (the
+/// single save reports it bare; the bulk save prefixes the row).
+fn validate_reorder_quantities(
+    min_qty: Decimal,
+    max_qty: Decimal,
+    reorder_qty: Decimal,
+) -> Result<(), String> {
+    if min_qty < Decimal::ZERO {
+        return Err(format!("min_qty must not be negative: {min_qty}"));
+    }
+    if max_qty < min_qty {
+        return Err(format!("max_qty {max_qty} is below min_qty {min_qty}"));
+    }
+    if reorder_qty <= Decimal::ZERO {
+        return Err(format!("reorder_qty must be positive: {reorder_qty}"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,24 +303,8 @@ impl Edge {
         &self,
         request: SetReorderPointRequest,
     ) -> Result<ReorderPoint, EdgeError> {
-        if request.min_qty < Decimal::ZERO {
-            return Err(EdgeError::InvalidInput(format!(
-                "min_qty must not be negative: {}",
-                request.min_qty
-            )));
-        }
-        if request.max_qty < request.min_qty {
-            return Err(EdgeError::InvalidInput(format!(
-                "max_qty {} is below min_qty {}",
-                request.max_qty, request.min_qty
-            )));
-        }
-        if request.reorder_qty <= Decimal::ZERO {
-            return Err(EdgeError::InvalidInput(format!(
-                "reorder_qty must be positive: {}",
-                request.reorder_qty
-            )));
-        }
+        validate_reorder_quantities(request.min_qty, request.max_qty, request.reorder_qty)
+            .map_err(EdgeError::InvalidInput)?;
         rp_db::get_product(self.pool(), request.product_id).await?;
         let point = ReorderPoint {
             id: Uuid::now_v7(),
@@ -244,6 +316,153 @@ impl Edge {
         };
         rp_db::upsert_reorder_point(self.pool(), &point).await?;
         Ok(point)
+    }
+
+    /// Bulk min/max save (Wave 5 #9): set many products' reorder
+    /// points at one store in one call. Every row is validated
+    /// first — the same quantity rules as
+    /// [`Edge::set_reorder_point`], the product must exist in
+    /// this org, and a product may appear only once per batch —
+    /// and any invalid row rejects the whole batch with a
+    /// row-identifying error (`rows[<index>]`, 0-based, matching
+    /// the request array). The writes then run in one
+    /// transaction, so a rejected or failed batch leaves no
+    /// partial levels behind.
+    pub async fn bulk_set_reorder_points(
+        &self,
+        request: BulkSetReorderPointsRequest,
+    ) -> Result<BulkSetReorderPointsResponse, EdgeError> {
+        if request.rows.is_empty() {
+            return Err(EdgeError::InvalidInput(
+                "rows must not be empty".to_string(),
+            ));
+        }
+        if request.rows.len() > 10_000 {
+            return Err(EdgeError::InvalidInput(format!(
+                "rows exceeds the 10,000-row bulk limit: {}",
+                request.rows.len()
+            )));
+        }
+        let store_id = self.store_or_default(request.store_id);
+        // Validate ALL rows before any write.
+        let mut seen: HashSet<Uuid> = HashSet::with_capacity(request.rows.len());
+        for (index, row) in request.rows.iter().enumerate() {
+            let row_err = |message: String| {
+                EdgeError::InvalidInput(format!(
+                    "rows[{index}] (product {}): {message}",
+                    row.product_id
+                ))
+            };
+            validate_reorder_quantities(row.min_qty, row.max_qty, row.reorder_qty)
+                .map_err(row_err)?;
+            if !seen.insert(row.product_id) {
+                return Err(row_err(
+                    "product appears more than once in this batch".to_string(),
+                ));
+            }
+            match rp_db::get_product(self.pool(), row.product_id).await {
+                Ok(product) if product.org_id == self.config().org_id => {}
+                Ok(_) => return Err(row_err("product not found in this org".to_string())),
+                Err(rp_db::DbError::NotFound(_)) => {
+                    return Err(row_err("product not found".to_string()));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let points: Vec<ReorderPoint> = request
+            .rows
+            .iter()
+            .map(|row| ReorderPoint {
+                id: Uuid::now_v7(),
+                store_id,
+                product_id: row.product_id,
+                min_qty: row.min_qty,
+                max_qty: row.max_qty,
+                reorder_qty: row.reorder_qty,
+            })
+            .collect();
+        let mut tx = self.pool().begin().await.map_err(rp_db::DbError::Sqlx)?;
+        for point in &points {
+            rp_db::upsert_reorder_point_tx(&mut tx, point).await?;
+        }
+        tx.commit().await.map_err(rp_db::DbError::Sqlx)?;
+        Ok(BulkSetReorderPointsResponse {
+            store_id,
+            updated: points.len(),
+            points,
+        })
+    }
+
+    /// Min/max levels view (Wave 5 #9): every product that has a
+    /// reorder point at the store, joined with SKU / name and its
+    /// current on-hand / on-order position from
+    /// [`Edge::inventory_balances`]. `supply = on_hand + on_order`;
+    /// `supply <= min_qty` needs a reorder (the
+    /// [`Edge::suggest_replenishment`] trigger). Sorted
+    /// below-minimum first, then at-minimum, then ok; within a
+    /// group, shortest against the minimum first, then SKU. A
+    /// reorder point whose product no longer exists is skipped —
+    /// there is nothing truthful to label it with.
+    pub async fn min_max_levels(&self, store_id: Uuid) -> Result<Vec<MinMaxLevel>, EdgeError> {
+        let points = self.list_reorder_points(store_id).await?;
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let balances = self.inventory_balances(store_id).await?;
+        let by_product: HashMap<Uuid, &InventoryBalance> = balances
+            .iter()
+            .map(|balance| (balance.product_id, balance))
+            .collect();
+        let mut levels: Vec<MinMaxLevel> = Vec::with_capacity(points.len());
+        for point in &points {
+            let (sku, name, on_hand, on_order) = match by_product.get(&point.product_id) {
+                Some(balance) => (
+                    balance.sku.clone(),
+                    balance.name.clone(),
+                    balance.on_hand,
+                    balance.on_order,
+                ),
+                None => match rp_db::get_product(self.pool(), point.product_id).await {
+                    Ok(product) => (product.sku, product.name, Decimal::ZERO, Decimal::ZERO),
+                    Err(_) => continue,
+                },
+            };
+            let supply = on_hand + on_order;
+            let status = if supply < point.min_qty {
+                MinMaxStatus::BelowMin
+            } else if supply == point.min_qty {
+                MinMaxStatus::AtMin
+            } else {
+                MinMaxStatus::Ok
+            };
+            levels.push(MinMaxLevel {
+                product_id: point.product_id,
+                sku,
+                name,
+                min_qty: point.min_qty,
+                max_qty: point.max_qty,
+                reorder_qty: point.reorder_qty,
+                on_hand,
+                on_order,
+                supply,
+                status,
+                needs_reorder: supply <= point.min_qty,
+            });
+        }
+        fn status_rank(status: MinMaxStatus) -> u8 {
+            match status {
+                MinMaxStatus::BelowMin => 0,
+                MinMaxStatus::AtMin => 1,
+                MinMaxStatus::Ok => 2,
+            }
+        }
+        levels.sort_by(|a, b| {
+            status_rank(a.status)
+                .cmp(&status_rank(b.status))
+                .then((a.supply - a.min_qty).cmp(&(b.supply - b.min_qty)))
+                .then(a.sku.cmp(&b.sku))
+        });
+        Ok(levels)
     }
 
     // --- shelf tags -----------------------------------------------------------

@@ -46,7 +46,9 @@ import type {
   PriceMatrixRow,
   PricingRuleRow,
   CreatePromotionRequest,
+  PriceExceptionReport,
   Promotion,
+  SalesReports,
   PrintBarcodeLabelsResponse,
   RevokeServiceTokenResponse,
   RevokeUserSessionsResponse,
@@ -519,6 +521,85 @@ export async function getCreditHoldCsv(params: { asOf?: string }): Promise<strin
     throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
   }
   return res.text()
+}
+
+/** CSV/text variant of `http` — same auth and error shape, raw body. */
+async function httpText(path: string): Promise<string> {
+  const res = await fetch(await apiUrl(path), {
+    headers: { ...authHeaders() },
+    credentials: 'include',
+  })
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSession()
+      notifyUnauthorized()
+      throw new UnauthorizedError()
+    }
+    const json = await res.json().catch(() => null)
+    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+  }
+  return res.text()
+}
+
+// Daily price exceptions (Wave 5 #18): `date` is one UTC day;
+// `from`/`to` a range. Passing both is a 400 server-side, so the UI
+// sends exactly one shape. Defaults to today when neither is given.
+export async function getPriceExceptions(params: {
+  date?: string
+  from?: string
+  to?: string
+  storeId?: string
+}): Promise<PriceExceptionReport> {
+  const q = new URLSearchParams()
+  if (params.date) q.set('date', params.date)
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.storeId) q.set('store_id', params.storeId)
+  return http(`/bi/price-exceptions?${q}`)
+}
+
+export async function getPriceExceptionsCsv(params: {
+  date?: string
+  from?: string
+  to?: string
+  storeId?: string
+}): Promise<string> {
+  const q = new URLSearchParams({ format: 'csv' })
+  if (params.date) q.set('date', params.date)
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.storeId) q.set('store_id', params.storeId)
+  return httpText(`/bi/price-exceptions?${q}`)
+}
+
+// Sales reports set (Wave 5 #14): completed sales only, returns
+// excluded; defaults month-to-date with a 12-month lapsed window.
+export async function getSalesReports(params: {
+  from?: string
+  to?: string
+  months?: number
+  storeId?: string
+}): Promise<SalesReports> {
+  const q = new URLSearchParams()
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.months !== undefined) q.set('months', String(params.months))
+  if (params.storeId) q.set('store_id', params.storeId)
+  return http(`/bi/sales-reports?${q}`)
+}
+
+export async function getSalesReportsCsv(params: {
+  from?: string
+  to?: string
+  months?: number
+  storeId?: string
+}): Promise<string> {
+  const q = new URLSearchParams({ format: 'csv' })
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.months !== undefined) q.set('months', String(params.months))
+  if (params.storeId) q.set('store_id', params.storeId)
+  return httpText(`/bi/sales-reports?${q}`)
 }
 
 export async function getEcoRemittanceCsv(start: string, end: string): Promise<string> {
