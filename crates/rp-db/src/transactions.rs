@@ -706,7 +706,7 @@ fn transaction_search_row_from_row(
 /// Amount range: `grand_total` is TEXT, so the range casts both
 /// sides with `CAST(... AS NUMERIC)`. On PostgreSQL that is exact
 /// decimal arithmetic. SQLite caveat: its NUMERIC cast routes
-/// decimal text through a REAL (f64), so the comparison is
+/// decimal text through a REAL (float), so the comparison is
 /// approximate at the boundary — a total within float epsilon of
 /// the bound can fall on either side. That is acceptable for a
 /// range filter (and why this is a range, never an exact-equality
