@@ -158,11 +158,19 @@ function cartToSaleInput(
         description: l.description,
         qty: l.qty,
         uom: l.uom,
-        // Per-line discount % has no field in SaleInput, so the
-        // discounted unit price is sent (exact decimal math); the
-        // server stays authoritative for tax, eco fees and totals.
+        // The discounted unit price is what gets priced (exact
+        // decimal math); the server stays authoritative for tax,
+        // eco fees and totals. list_unit_price/manual_discount_pct
+        // are the Wave 5 price-exception audit pair: the original
+        // unit price and the clerk's discount %, sent only when a
+        // manual discount was applied. This builder is shared by
+        // checkout, price preview, holds, quotes and layaways —
+        // only a completed sale records an exception, so carrying
+        // the audit fields on the others is harmless.
         unit_price: cad(discountedPrice(l.unit_price, l.discPct)),
         unit_cost: cad(l.unit_cost),
+        list_unit_price: Number(l.discPct) > 0 ? cad(l.unit_price) : null,
+        manual_discount_pct: Number(l.discPct) > 0 ? l.discPct : null,
       }),
     ),
     tenders: tenders.map(
@@ -646,9 +654,15 @@ export default function App() {
           description: l.description,
           qty: l.qty,
           uom: l.uom,
-          unit_price: l.unit_price.amount,
+          // Restore the pre-discount list price + discount % from
+          // the audit pair when the hold carried them, so the
+          // resumed ticket re-prices identically and a completed
+          // sale still records its price exception. Holds parked
+          // before Wave 5 have neither — the (already discounted)
+          // unit price stands with no discount, as before.
+          unit_price: l.list_unit_price?.amount ?? l.unit_price.amount,
           unit_cost: l.unit_cost.amount,
-          discPct: '0',
+          discPct: l.manual_discount_pct ?? '0',
           tint: null,
         })),
       )

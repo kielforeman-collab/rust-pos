@@ -331,7 +331,7 @@ customers' AR summaries through the unscoped staff AR routes).
 | `GET /pos/tills/{id}/closeout`, `/pos/tills/closeouts`, `/pos/tills/{id}/deposit-report` | `ReportView` | Close-out views + the bank deposit report for a closed till |
 | `POST /pos/transactions/{id}/void` | `PosVoid` | Manager/Admin only |
 | `GET /pos/tinting/colorants` | `PosCheckout` **or** `InventoryView` | Org colorant catalog (formula tracking) |
-| `GET /pos/reports/daily-usage`, `/pos/reports/low-stock`, `/bi/kpi`, `/bi/dashboard`, `/bi/eco`, `/bi/inquiry`, `/bi/email-outbox`, `/bi/accounting-export` | `ReportView` | |
+| `GET /pos/reports/daily-usage`, `/pos/reports/low-stock`, `/bi/kpi`, `/bi/dashboard`, `/bi/eco`, `/bi/inquiry`, `/bi/email-outbox`, `/bi/accounting-export`, `/bi/price-exceptions`, `/bi/sales-reports` | `ReportView` | |
 | `POST /bi/email-outbox/send` | `ReportView` | Sends queued mail over SMTP when `RP_SMTP_*` is configured; reports the queue untouched when it is not |
 | `POST /pos/reports/low-stock/thresholds`, `/pricing/rules` (GET+POST) | `PricingManage` | |
 | `/pricing/promotions` (GET+POST), `/pricing/promotions/{id}`, `/pricing/promotions/{id}/end` | `PricingManage` | Promotional pricing management (Manager/Admin only) |
@@ -342,10 +342,10 @@ customers' AR summaries through the unscoped staff AR routes).
 | `GET /pos/spiffs/accruals`, `/pos/commission/report` | `ReportView` | Spiff inquiry + per-rep commission report |
 | `POST /pos/commission/pay` | `ArPayment` | Record a commission payment; never more than the period's unpaid balance |
 | `POST /pos/inventory/import` | `PricingManage` | GUI product import (Manager/Admin only — Warehouse holds `InventoryAdjust` but not this); rows are parsed in the browser, posted as JSON, upserted by SKU |
-| `GET /inventory/balances`, `/inventory/reorder-points`, `/inventory/transfers`, `/inventory/counts`, `/inventory/shelf-tags`, `/purchasing/orders`, `/vendors`, `/vendors/{id}` | `InventoryView` | |
+| `GET /inventory/balances`, `/inventory/reorder-points`, `/inventory/min-max-levels`, `/inventory/transfers`, `/inventory/counts`, `/inventory/shelf-tags`, `/purchasing/orders`, `/vendors`, `/vendors/{id}` | `InventoryView` | |
 | `POST /inventory/labels/preview` | `InventoryView` | Expand a barcode-label run into per-label ZPL for the Avery 5160 sheet (read-only expansion, no printer touched) |
 | `POST /inventory/labels/print` | `InventoryAdjust` | Send the expanded run's ZPL to the configured ZPL label printer; 503 when none is configured |
-| `POST /inventory/reorder-points`, `/inventory/transfers*`, `/inventory/counts*` | `InventoryAdjust` | Includes transfer ship/receive, count scan/reconcile |
+| `POST /inventory/reorder-points`, `/inventory/reorder-points/bulk`, `/inventory/transfers*`, `/inventory/counts*` | `InventoryAdjust` | Includes transfer ship/receive, count scan/reconcile |
 | `POST /purchasing/orders`, `/vendors`, `/vendors/{id}` | `PoCreate` | Vendor create/update share the purchasing gate; `name` is the PO key and is never editable |
 | `POST /purchasing/orders/{id}/receive` | `PoReceive` | |
 | `POST /purchasing/replenishment/suggest` | `PoCreate` **or** `InventoryView` | |

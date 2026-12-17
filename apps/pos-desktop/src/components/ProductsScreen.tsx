@@ -1,5 +1,6 @@
 // Products — search, on-hand stock, detail (prices, price levels,
-// reorder point, warehouse stock) and the GUI product import.
+// reorder point, warehouse stock), the GUI product import, and the
+// pricing / promotions / min-max-levels sub-views.
 // The import parses the Benjamin Moore price list in the browser
 // (see productImport.ts) — the file itself is never uploaded — and
 // POSTs only the parsed rows, upserting by SKU.
@@ -36,6 +37,7 @@ import {
   importRowsInBatches,
   type ImportProgress,
 } from '../importBatches'
+import MinMaxLevelsPanel from './MinMaxLevelsPanel'
 import PricingRulesPanel from './PricingRulesPanel'
 import PromotionsPanel from './PromotionsPanel'
 import {
@@ -251,7 +253,7 @@ export default function ProductsScreen({
   const [reorderQty, setReorderQty] = useState('')
   const [savingPoint, setSavingPoint] = useState(false)
 
-  const [subView, setSubView] = useState<'catalog' | 'pricing' | 'promotions'>('catalog')
+  const [subView, setSubView] = useState<'catalog' | 'pricing' | 'promotions' | 'min-max'>('catalog')
   const [shelfTag, setShelfTag] = useState<ShelfTagResponse | null>(null)
   const [loadingTag, setLoadingTag] = useState(false)
 
@@ -593,6 +595,15 @@ export default function ProductsScreen({
           >
             Promotions
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'min-max'}
+            className={subView === 'min-max' ? 'active' : ''}
+            onClick={() => setSubView('min-max')}
+          >
+            Min / max levels
+          </button>
         </div>
         {subView === 'catalog' && (
           <div className="screen-actions">
@@ -624,6 +635,8 @@ export default function ProductsScreen({
         <PricingRulesPanel onToast={onToast} />
       ) : subView === 'promotions' ? (
         <PromotionsPanel onToast={onToast} />
+      ) : subView === 'min-max' ? (
+        <MinMaxLevelsPanel storeId={storeId} onToast={onToast} />
       ) : (
         <>
 

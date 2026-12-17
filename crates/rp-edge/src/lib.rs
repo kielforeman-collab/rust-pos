@@ -88,10 +88,11 @@ pub use hw::{
 };
 pub use inventory::{
     AgingCustomerRow, AgingView, ArCustomerSummary, BarcodeLabelItem, BarcodeLabelsRequest,
-    BarcodeLabelsResponse, BulkPricingRequest, CollectionsRow, CollectionsView, CountAdjustment,
-    CountLineView, CountReconcileResponse, CountSnapshotLine, CountVarianceReport,
-    CountVarianceSummary, CreatePoLineRequest, CreatePurchaseOrderRequest, CreateTransferRequest,
-    ImportProductsRequest, PhysicalCount, PoLineView, PricingRuleUpdate,
+    BarcodeLabelsResponse, BulkPricingRequest, BulkReorderPointRow, BulkSetReorderPointsRequest,
+    BulkSetReorderPointsResponse, CollectionsRow, CollectionsView, CountAdjustment, CountLineView,
+    CountReconcileResponse, CountSnapshotLine, CountVarianceReport, CountVarianceSummary,
+    CreatePoLineRequest, CreatePurchaseOrderRequest, CreateTransferRequest, ImportProductsRequest,
+    MinMaxLevel, MinMaxStatus, PhysicalCount, PoLineView, PricingRuleUpdate,
     PrintBarcodeLabelsResponse, PurchaseOrderView, ReceivePoLineRequest,
     ReceivePurchaseOrderRequest, ReconcileCountRequest, ReplenishmentSuggestRequest,
     ScanCountRequest, SetReorderPointRequest, ShelfTagResponse, StartCountRequest, SuggestedLine,

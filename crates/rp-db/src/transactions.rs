@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::codec::*;
 use crate::error::DbError;
-use crate::models::{ArLedgerEntry, InvoiceNote, SaleSignature, Transaction, TransactionLine};
+use crate::models::{
+    ArLedgerEntry, InvoiceNote, PriceException, SaleSignature, Transaction, TransactionLine,
+};
 
 pub(crate) fn transaction_from_row(row: &sqlx::any::AnyRow) -> Result<Transaction, DbError> {
     Ok(Transaction {
@@ -508,6 +510,95 @@ pub async fn list_invoice_notes(
     rows.iter().map(invoice_note_from_row).collect()
 }
 
+// --- price exceptions (Wave 5 #18) -----------------------------------------
+
+fn price_exception_from_row(row: &sqlx::any::AnyRow) -> Result<PriceException, DbError> {
+    Ok(PriceException {
+        id: uuid_col(row, "id")?,
+        org_id: uuid_col(row, "org_id")?,
+        store_id: uuid_col(row, "store_id")?,
+        transaction_id: uuid_col(row, "transaction_id")?,
+        doc_number: text_col(row, "doc_number")?,
+        cashier_id: opt_uuid_col(row, "cashier_id")?,
+        cashier_name: opt_text_col(row, "cashier_name")?,
+        product_id: uuid_col(row, "product_id")?,
+        sku: text_col(row, "sku")?,
+        description: text_col(row, "description")?,
+        qty: dec_col(row, "qty")?,
+        original_unit_price: dec_col(row, "original_unit_price")?,
+        edited_unit_price: dec_col(row, "edited_unit_price")?,
+        final_unit_price: dec_col(row, "final_unit_price")?,
+        unit_cost: dec_col(row, "unit_cost")?,
+        margin_amount: dec_col(row, "margin_amount")?,
+        margin_pct: opt_dec_col(row, "margin_pct")?,
+        discount_pct: dec_col(row, "discount_pct")?,
+        created_at: dt_col(row, "created_at")?,
+    })
+}
+
+/// Record one manually discounted sale line (migration `0032`).
+/// Executor-generic so checkout writes it in the same local
+/// transaction as the sale itself — a failed sale never leaves an
+/// exception behind, and an exception never lands without its sale.
+pub async fn insert_price_exception_exec<'e, E>(
+    executor: E,
+    exception: &PriceException,
+) -> Result<(), DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query(
+        "INSERT INTO price_exceptions (id, org_id, store_id, transaction_id, doc_number, cashier_id, cashier_name, product_id, sku, description, qty, original_unit_price, edited_unit_price, final_unit_price, unit_cost, margin_amount, margin_pct, discount_pct, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+    )
+    .bind(uuid_str(exception.id))
+    .bind(uuid_str(exception.org_id))
+    .bind(uuid_str(exception.store_id))
+    .bind(uuid_str(exception.transaction_id))
+    .bind(&exception.doc_number)
+    .bind(opt_uuid_str(exception.cashier_id))
+    .bind(&exception.cashier_name)
+    .bind(uuid_str(exception.product_id))
+    .bind(&exception.sku)
+    .bind(&exception.description)
+    .bind(dec_str(exception.qty))
+    .bind(dec_str(exception.original_unit_price))
+    .bind(dec_str(exception.edited_unit_price))
+    .bind(dec_str(exception.final_unit_price))
+    .bind(dec_str(exception.unit_cost))
+    .bind(dec_str(exception.margin_amount))
+    .bind(opt_dec_str(exception.margin_pct))
+    .bind(dec_str(exception.discount_pct))
+    .bind(dt_str(exception.created_at))
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Price exceptions for one org in `[from, to)` (RFC 3339 text
+/// bounds on `created_at`, stored as RFC 3339 text in both
+/// dialects, so the text range is the time range — the same
+/// convention as [`TransactionSearchFilter`]), oldest first.
+/// `store_id` narrows to one store; `None` is every store in the
+/// org.
+pub async fn list_price_exceptions(
+    pool: &AnyPool,
+    org_id: Uuid,
+    store_id: Option<Uuid>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<PriceException>, DbError> {
+    let rows = sqlx::query(
+        "SELECT * FROM price_exceptions WHERE org_id = $1 AND ($2 IS NULL OR store_id = $2) AND created_at >= $3 AND created_at < $4 ORDER BY created_at ASC, id ASC",
+    )
+    .bind(uuid_str(org_id))
+    .bind(opt_uuid_str(store_id))
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(price_exception_from_row).collect()
+}
+
 /// Filters for [`search_transactions_page`]. Every field is
 /// optional; `None` disables that clause except for `doc_type` /
 /// `status`, where `None` means the history defaults (sales +
@@ -615,7 +706,7 @@ fn transaction_search_row_from_row(
 /// Amount range: `grand_total` is TEXT, so the range casts both
 /// sides with `CAST(... AS NUMERIC)`. On PostgreSQL that is exact
 /// decimal arithmetic. SQLite caveat: its NUMERIC cast routes
-/// decimal text through a REAL (f64), so the comparison is
+/// decimal text through a REAL (float), so the comparison is
 /// approximate at the boundary — a total within float epsilon of
 /// the bound can fall on either side. That is acceptable for a
 /// range filter (and why this is a range, never an exact-equality

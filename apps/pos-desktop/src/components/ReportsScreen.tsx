@@ -1,6 +1,8 @@
 // Reports — operational & BI reports: daily usage, low stock,
-// PaintCare / Eco remittance (with CSV download), ad-hoc transaction
-// inquiry, credit-hold list, scheduled email outbox, and accounting journal exports
+// PaintCare / Eco remittance (with CSV download), slow-moving stock,
+// credit-hold list, daily price exceptions, the sales reports set
+// (by rep / hour, top + lapsed customers), ad-hoc transaction
+// inquiry, scheduled email outbox, and accounting journal exports
 // (QuickBooks / Xero CSV + IIF) with queued-mail sending.
 
 import { useCallback, useEffect, useState } from 'react'
@@ -12,6 +14,10 @@ import {
   getEcoRemittance,
   getEcoRemittanceCsv,
   getLowStockReport,
+  getPriceExceptions,
+  getPriceExceptionsCsv,
+  getSalesReports,
+  getSalesReportsCsv,
   getSlowStockCsv,
   getSlowStockReport,
   listEmailOutbox,
@@ -29,11 +35,22 @@ import type {
   EmailDelivery,
   InquiryRow,
   LowStockReport,
+  PriceExceptionReport,
+  SalesReports,
   SlowStockReport,
 } from '../backofficeTypes'
 import { fmtMoney, fmtQty } from '../types'
 
-type ReportTab = 'daily' | 'eco' | 'inquiry' | 'outbox' | 'accounting' | 'slow-stock' | 'credit-hold'
+type ReportTab =
+  | 'daily'
+  | 'eco'
+  | 'inquiry'
+  | 'outbox'
+  | 'accounting'
+  | 'slow-stock'
+  | 'credit-hold'
+  | 'price-exceptions'
+  | 'sales-reports'
 
 const ACCOUNTING_JOURNALS: [AccountingJournal, string][] = [
   ['daily-sales', 'Daily sales'],
@@ -48,6 +65,24 @@ function today(): string {
 
 function monthStart(): string {
   return `${today().slice(0, 7)}-01`
+}
+
+/** Decimal-string percent for display: "44.4444" -> "44.44%", "10" -> "10%". */
+function fmtPct(pct: string | null): string {
+  if (pct === null) return '—'
+  const n = Number(pct)
+  if (!Number.isFinite(n)) return '—'
+  return `${n.toFixed(2).replace(/\.?0+$/, '')}%`
+}
+
+function saveCsv(csv: string, filename: string) {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 export default function ReportsScreen({
@@ -69,6 +104,8 @@ export default function ReportsScreen({
   const [asOf, setAsOf] = useState(today())
   const [slowMonths, setSlowMonths] = useState(6)
   const [deadMonths, setDeadMonths] = useState(12)
+  const [priceDate, setPriceDate] = useState(today())
+  const [lapsedMonths, setLapsedMonths] = useState(12)
 
   const [daily, setDaily] = useState<DailyUsageReport | null>(null)
   const [lowStock, setLowStock] = useState<LowStockReport | null>(null)
@@ -77,6 +114,8 @@ export default function ReportsScreen({
   const [outbox, setOutbox] = useState<EmailDelivery[]>([])
   const [slowStock, setSlowStock] = useState<SlowStockReport | null>(null)
   const [creditHold, setCreditHold] = useState<CreditHoldReport | null>(null)
+  const [priceExceptions, setPriceExceptions] = useState<PriceExceptionReport | null>(null)
+  const [salesReports, setSalesReports] = useState<SalesReports | null>(null)
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -173,14 +212,59 @@ export default function ReportsScreen({
     }
   }, [asOf])
 
+  const loadPriceExceptions = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setPriceExceptions(
+        await getPriceExceptions({ date: priceDate, storeId: storeId ?? undefined }),
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [priceDate, storeId])
+
+  const loadSalesReports = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setSalesReports(
+        await getSalesReports({
+          from: start,
+          to: end,
+          months: lapsedMonths,
+          storeId: storeId ?? undefined,
+        }),
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [start, end, lapsedMonths, storeId])
+
   useEffect(() => {
     if (tab === 'daily') void loadDaily()
     else if (tab === 'eco') void loadEco()
     else if (tab === 'inquiry') void loadInquiry()
     else if (tab === 'slow-stock') void loadSlowStock()
     else if (tab === 'credit-hold') void loadCreditHold()
+    else if (tab === 'price-exceptions') void loadPriceExceptions()
+    else if (tab === 'sales-reports') void loadSalesReports()
     else void loadOutbox()
-  }, [tab, loadDaily, loadEco, loadInquiry, loadSlowStock, loadCreditHold, loadOutbox])
+  }, [
+    tab,
+    loadDaily,
+    loadEco,
+    loadInquiry,
+    loadSlowStock,
+    loadCreditHold,
+    loadPriceExceptions,
+    loadSalesReports,
+    loadOutbox,
+  ])
 
   async function downloadSlowStockCsv() {
     if (!storeId) return
@@ -212,6 +296,40 @@ export default function ReportsScreen({
       a.click()
       URL.revokeObjectURL(url)
       onToast('Credit-hold CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  async function downloadPriceExceptionsCsv() {
+    setError(null)
+    try {
+      const csv = await getPriceExceptionsCsv({
+        date: priceDate,
+        storeId: storeId ?? undefined,
+      })
+      const from = priceExceptions?.from ?? priceDate
+      const to = priceExceptions?.to ?? priceDate
+      saveCsv(csv, `price-exceptions-${from}-${to}.csv`)
+      onToast('Price exceptions CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  async function downloadSalesReportsCsv() {
+    setError(null)
+    try {
+      const csv = await getSalesReportsCsv({
+        from: start,
+        to: end,
+        months: lapsedMonths,
+        storeId: storeId ?? undefined,
+      })
+      const from = salesReports?.from ?? start
+      const to = salesReports?.to ?? end
+      saveCsv(csv, `sales-reports-${from}-${to}.csv`)
+      onToast('Sales reports CSV downloaded.')
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -292,6 +410,8 @@ export default function ReportsScreen({
               ['eco', 'PaintCare / Eco'],
               ['slow-stock', 'Slow-moving stock'],
               ['credit-hold', 'Credit hold'],
+              ['price-exceptions', 'Price exceptions'],
+              ['sales-reports', 'Sales reports'],
               ['inquiry', 'Ad-hoc inquiry'],
               ['outbox', 'Email outbox'],
               ['accounting', 'Accounting export'],
@@ -592,6 +712,285 @@ export default function ReportsScreen({
                 unallocated payments can leave overdue above the balance. Available credit is informational
                 while the hold stands — charging is blocked.
               </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'price-exceptions' && (
+        <div className="screen-panel">
+          <h3>Daily price exceptions</h3>
+          <div className="screen-form-row">
+            <label>
+              Date
+              <input
+                type="date"
+                className="screen-input"
+                value={priceDate}
+                onChange={(e) => setPriceDate(e.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="screen-btn screen-btn-primary"
+              disabled={loading}
+              onClick={() => void loadPriceExceptions()}
+            >
+              {loading ? 'Loading…' : 'Load'}
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={!priceExceptions}
+              onClick={() => void downloadPriceExceptionsCsv()}
+            >
+              Download CSV
+            </button>
+          </div>
+          {!priceExceptions ? (
+            <p className="screen-empty">No price exception report loaded.</p>
+          ) : (
+            <>
+              <p className="screen-meta">
+                {priceExceptions.summary.count} manually discounted line
+                {priceExceptions.summary.count === 1 ? '' : 's'}
+                {' · '}
+                total discount {fmtMoney(priceExceptions.summary.total_discount_amount)}
+              </p>
+              {priceExceptions.exceptions.length === 0 ? (
+                <p className="screen-empty">
+                  No manual discounts were applied on {priceExceptions.from}.
+                </p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th>Time (UTC)</th>
+                      <th>Doc #</th>
+                      <th>Clerk</th>
+                      <th>SKU</th>
+                      <th className="num">Qty</th>
+                      <th className="num">Original</th>
+                      <th className="num">Edited</th>
+                      <th className="num">Final</th>
+                      <th className="num">Cost</th>
+                      <th className="num">Margin</th>
+                      <th className="num">Discount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {priceExceptions.exceptions.map((r) => (
+                      <tr key={r.id}>
+                        <td className="mono">{r.created_at.slice(11, 19)}</td>
+                        <td className="mono">{r.doc_number}</td>
+                        <td>{r.cashier_name ?? '—'}</td>
+                        <td>
+                          <span className="mono">{r.sku}</span>
+                          <br />
+                          <span className="screen-note-inline">{r.description}</span>
+                        </td>
+                        <td className="num">{fmtQty(r.qty)}</td>
+                        <td className="num">{fmtMoney(r.original_unit_price)}</td>
+                        <td className="num">{fmtMoney(r.edited_unit_price)}</td>
+                        <td className="num">{fmtMoney(r.final_unit_price)}</td>
+                        <td className="num">{fmtMoney(r.unit_cost)}</td>
+                        <td className="num">
+                          {fmtMoney(r.margin_amount)} ({fmtPct(r.margin_pct)})
+                        </td>
+                        <td className="num">
+                          {fmtPct(r.discount_pct)} ({fmtMoney(r.discount_amount)})
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <p className="screen-meta">
+                One row per sale line where the clerk applied a manual discount %. Original is
+                the pre-discount unit price, edited is after the manual discount, and final is
+                what was actually charged (price-level or promo pricing may differ). Margin is
+                per unit at the final price. Dates and times are UTC.
+              </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'sales-reports' && (
+        <div className="screen-panel">
+          <h3>Sales reports</h3>
+          <div className="screen-form-row">
+            <label>
+              From
+              <input
+                type="date"
+                className="screen-input"
+                value={start}
+                onChange={(e) => setStart(e.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                className="screen-input"
+                value={end}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+            </label>
+            <label>
+              Lapsed after (months)
+              <input
+                type="number"
+                min={1}
+                max={120}
+                className="screen-input"
+                value={lapsedMonths}
+                onChange={(e) => setLapsedMonths(Number(e.target.value))}
+              />
+            </label>
+            <button
+              type="button"
+              className="screen-btn screen-btn-primary"
+              disabled={loading}
+              onClick={() => void loadSalesReports()}
+            >
+              {loading ? 'Loading…' : 'Load'}
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={!salesReports}
+              onClick={() => void downloadSalesReportsCsv()}
+            >
+              Download CSV
+            </button>
+          </div>
+          {!salesReports ? (
+            <p className="screen-empty">No sales reports loaded.</p>
+          ) : (
+            <>
+              <p className="screen-meta">
+                Completed sales only — returns are excluded, not netted — and totals are
+                subtotals (before tax and fees). Hours are UTC. Lapsed means no completed sale
+                in the {salesReports.months} months ending {salesReports.to}.
+              </p>
+
+              <h3>Sales by rep</h3>
+              {salesReports.by_rep.length === 0 ? (
+                <p className="screen-empty">No completed sales in this range.</p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th>Salesperson</th>
+                      <th className="num">Sales</th>
+                      <th className="num">Total sales</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {salesReports.by_rep.map((r) => (
+                      <tr key={r.salesperson_id ?? 'unassigned'}>
+                        <td>{r.salesperson_name}</td>
+                        <td className="num">{r.sale_count}</td>
+                        <td className="num">{fmtMoney(r.total_sales)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+
+              <h3>Sales by hour (UTC)</h3>
+              {salesReports.by_hour.every((r) => r.sale_count === 0) ? (
+                <p className="screen-empty">No completed sales in this range.</p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th>Hour (UTC)</th>
+                      <th className="num">Sales</th>
+                      <th className="num">Total sales</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {salesReports.by_hour
+                      .filter((r) => r.sale_count > 0)
+                      .map((r) => (
+                        <tr key={r.hour}>
+                          <td className="mono">{String(r.hour).padStart(2, '0')}:00</td>
+                          <td className="num">{r.sale_count}</td>
+                          <td className="num">{fmtMoney(r.total_sales)}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              )}
+
+              <h3>Top 50 customers</h3>
+              {salesReports.top_customers.length === 0 ? (
+                <p className="screen-empty">
+                  No account-customer sales in this range (walk-ins are excluded).
+                </p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th className="num">#</th>
+                      <th>Account</th>
+                      <th>Customer</th>
+                      <th className="num">Sales</th>
+                      <th className="num">Total sales</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {salesReports.top_customers.map((r, idx) => (
+                      <tr key={r.customer_id}>
+                        <td className="num">{idx + 1}</td>
+                        <td className="mono">{r.account_number}</td>
+                        <td>{r.customer_name}</td>
+                        <td className="num">{r.sale_count}</td>
+                        <td className="num">{fmtMoney(r.total_sales)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+
+              <h3>Lapsed customers ({salesReports.lapsed_customers.length})</h3>
+              {salesReports.lapsed_customers.length === 0 ? (
+                <p className="screen-empty">
+                  Every customer has purchased within the last {salesReports.months} months.
+                </p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th>Account</th>
+                      <th>Customer</th>
+                      <th>Contact</th>
+                      <th>Last purchase</th>
+                      <th className="num">Days since</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {salesReports.lapsed_customers.map((r) => (
+                      <tr key={r.customer_id}>
+                        <td className="mono">{r.account_number}</td>
+                        <td>{r.customer_name}</td>
+                        <td>{[r.email, r.phone].filter(Boolean).join(' · ') || '—'}</td>
+                        <td>
+                          {r.never_purchased ? (
+                            <span className="status-badge status-badge-at">Never purchased</span>
+                          ) : (
+                            <span className="mono">{r.last_purchase_date ?? '—'}</span>
+                          )}
+                        </td>
+                        <td className="num">{r.days_since_last_purchase ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </>
           )}
         </div>

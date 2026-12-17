@@ -341,3 +341,123 @@ pub(super) async fn bi_send_queued_mail(
         .map(Json)
         .map_err(err_response)
 }
+
+#[derive(Debug, Deserialize)]
+pub struct BiPriceExceptionsQuery {
+    pub store_id: Option<Uuid>,
+    pub date: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub format: Option<String>,
+}
+
+/// `GET /bi/price-exceptions?date=&from=&to=&store_id=` — manually
+/// discounted sale lines (Wave 5 #18). `date` is the daily report
+/// (that one UTC day); `from` / `to` are an inclusive range;
+/// neither defaults to today. `date` combined with `from` / `to`
+/// is a 400. `format=csv` downloads the exception list as CSV
+/// instead of JSON.
+pub(super) async fn bi_price_exceptions(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiPriceExceptionsQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let (from, to) = match &query.date {
+        Some(_) if query.from.is_some() || query.to.is_some() => {
+            return Err(bad_request(
+                "date cannot be combined with from/to".to_string(),
+            ));
+        }
+        Some(_) => {
+            let day = bi_date("date", &query.date, today)?;
+            (day, day)
+        }
+        None => (
+            bi_date("from", &query.from, today)?,
+            bi_date("to", &query.to, today)?,
+        ),
+    };
+    if from > to {
+        return Err(bad_request(format!("from {from} is after to {to}")));
+    }
+    let report = edge
+        .price_exception_report(store_or_default(&edge, query.store_id), from, to)
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_price_exceptions_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    format!("attachment; filename=\"price-exceptions-{from}-{to}.csv\""),
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BiSalesReportsQuery {
+    pub store_id: Option<Uuid>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub months: Option<String>,
+    pub format: Option<String>,
+}
+
+/// `GET /bi/sales-reports?from=&to=&months=&store_id=` — sales by
+/// rep, by UTC hour, top 50 customers, and lapsed customers
+/// (Wave 5 #14; completed sales only, returns excluded, walk-ins
+/// excluded from top customers). Defaults: month to date, lapsed
+/// window 12 months ending at `to`. `format=csv` downloads all
+/// four sections as one CSV (a `section` column) instead of JSON.
+pub(super) async fn bi_sales_reports(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiSalesReportsQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let from = bi_date("from", &query.from, month_start)?;
+    let to = bi_date("to", &query.to, today)?;
+    if from > to {
+        return Err(bad_request(format!("from {from} is after to {to}")));
+    }
+    let months = bi_months("months", &query.months, 12)?;
+    if months == 0 || months > 120 {
+        return Err(bad_request(format!(
+            "months must be between 1 and 120: {months}"
+        )));
+    }
+    let report = edge
+        .sales_reports(store_or_default(&edge, query.store_id), from, to, months)
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_sales_reports_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    format!("attachment; filename=\"sales-reports-{from}-{to}.csv\""),
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}

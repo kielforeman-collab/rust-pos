@@ -71,6 +71,21 @@ pub struct SaleLineInput {
     /// List / fallback unit price — matrix pricing may replace it.
     pub unit_price: Money,
     pub unit_cost: Money,
+    /// Pre-discount list unit price, when the clerk manually
+    /// discounted this line at the till (Wave 5 #18). Audit only:
+    /// pricing math never reads it — `unit_price` already carries
+    /// the discounted price. Checkout copies it into the line's
+    /// `price_exceptions` row as the original price. `None` (the
+    /// serde default, so older tills keep working) means no
+    /// manual edit was reported.
+    #[serde(default)]
+    pub list_unit_price: Option<Money>,
+    /// The manual discount percent the clerk applied at the till
+    /// (10 = 10% off), audit only like `list_unit_price`. When
+    /// greater than zero, checkout records a `price_exceptions`
+    /// row for the line; `None` / zero records nothing.
+    #[serde(default)]
+    pub manual_discount_pct: Option<Decimal>,
 }
 
 /// One tender as entered at the counter. `amount = None` means "the

@@ -1263,6 +1263,58 @@ export async function setReorderPoint(
   return http<ReorderPoint>('/inventory/reorder-points', body)
 }
 
+// --- min/max levels grid (Wave 5 #9) ---------------------------------------
+// Bulk save validates every row before writing any: one invalid row
+// rejects the whole batch with a `rows[<i>]` error and nothing is
+// written. The levels view only carries products that already have a
+// reorder point at the store (below-min first); the per-product save
+// above is still how a point is first created.
+
+export interface BulkReorderPointRow {
+  product_id: string
+  min_qty: string
+  max_qty: string
+  reorder_qty: string
+}
+
+export interface BulkReorderPointsResponse {
+  store_id: string
+  updated: number
+  points: ReorderPoint[]
+}
+
+export async function bulkSetReorderPoints(
+  storeId: string | null,
+  rows: BulkReorderPointRow[],
+): Promise<BulkReorderPointsResponse> {
+  return http<BulkReorderPointsResponse>('/inventory/reorder-points/bulk', {
+    store_id: storeId,
+    rows,
+  })
+}
+
+export type MinMaxStatus = 'below_min' | 'at_min' | 'ok'
+
+export interface MinMaxLevel {
+  product_id: string
+  sku: string
+  name: string
+  min_qty: string
+  max_qty: string
+  reorder_qty: string
+  on_hand: string
+  on_order: string
+  supply: string
+  status: MinMaxStatus
+  needs_reorder: boolean
+}
+
+export async function listMinMaxLevels(storeId: string): Promise<MinMaxLevel[]> {
+  return http<MinMaxLevel[]>(
+    `/inventory/min-max-levels?store_id=${encodeURIComponent(storeId)}`,
+  )
+}
+
 // --- vendors ---------------------------------------------------------------
 
 export interface Vendor {

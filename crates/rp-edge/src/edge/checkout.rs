@@ -5,7 +5,8 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
 use rp_db::DbError;
 use rp_db::models::{
-    ArLedgerEntry, InventoryLedgerEntry, PaymentRow, SaleSignature, Transaction, TransactionLine,
+    ArLedgerEntry, InventoryLedgerEntry, PaymentRow, PriceException, SaleSignature, Transaction,
+    TransactionLine,
 };
 use rp_delivery::pod::PodSignature;
 use rp_domain::Money;
@@ -345,6 +346,17 @@ impl Edge {
             let salesperson_id = self
                 .resolve_salesperson(input.salesperson_id, effective_cashier)
                 .await?;
+            // Cashier display-name snapshot for price exceptions
+            // (Wave 5 #18), resolved before the transaction opens.
+            // Best-effort: an unresolvable cashier (user data not
+            // synced yet) snapshots as `None`, never a failed sale.
+            let cashier_name = match effective_cashier {
+                Some(cashier_id) => rp_db::get_user_by_id(&self.pool, cashier_id)
+                    .await
+                    .ok()
+                    .map(|user| user.display_name),
+                None => None,
+            };
             let doc_number = format!(
                 "TX-{:06}",
                 rp_db::count_transactions_for_store(&self.pool, self.config.store_id).await? + 1
@@ -429,6 +441,52 @@ impl Edge {
                     },
                 )
                 .await?;
+                // Price exception (Wave 5 #18): one audit row per
+                // manually discounted line, in the same
+                // transaction as the sale. The till already folded
+                // the discount into `unit_price`; pricing may have
+                // moved the final price further (matrix / promo),
+                // so original / edited / final are all recorded.
+                if let Some(discount_pct) = input.lines[index].manual_discount_pct
+                    && discount_pct > Decimal::ZERO
+                {
+                    let entered = &input.lines[index];
+                    let final_price = line.unit_price.amount();
+                    let margin_amount = final_price - line.unit_cost.amount();
+                    let margin_pct = if final_price.is_zero() {
+                        None
+                    } else {
+                        Some((margin_amount / final_price * Decimal::from(100)).round_dp(4))
+                    };
+                    rp_db::insert_price_exception_exec(
+                        &mut *db_tx,
+                        &PriceException {
+                            id: Uuid::now_v7(),
+                            org_id: self.config.org_id,
+                            store_id: self.config.store_id,
+                            transaction_id: tx_id,
+                            doc_number: doc_number.clone(),
+                            cashier_id: effective_cashier,
+                            cashier_name: cashier_name.clone(),
+                            product_id: line.product_id,
+                            sku: line.sku.clone(),
+                            description: line.description.clone(),
+                            qty: line.qty,
+                            original_unit_price: entered
+                                .list_unit_price
+                                .unwrap_or(entered.unit_price)
+                                .amount(),
+                            edited_unit_price: entered.unit_price.amount(),
+                            final_unit_price: final_price,
+                            unit_cost: line.unit_cost.amount(),
+                            margin_amount,
+                            margin_pct,
+                            discount_pct,
+                            created_at: now,
+                        },
+                    )
+                    .await?;
+                }
                 accrual_lines.push(AccrualLine {
                     line_id,
                     product_id: line.product_id,

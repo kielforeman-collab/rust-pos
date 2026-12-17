@@ -699,6 +699,24 @@ impl Edge {
                     "line prices must use the store currency".to_string(),
                 ));
             }
+            // Manual-discount audit fields (Wave 5 #18): audit
+            // only, but a nonsense percent or a foreign-currency
+            // list price would poison the exception report, so
+            // refuse them up front like any other bad line.
+            if let Some(pct) = line.manual_discount_pct
+                && (pct < Decimal::ZERO || pct > Decimal::from(100))
+            {
+                return Err(EdgeError::InvalidInput(format!(
+                    "manual_discount_pct must be between 0 and 100: {pct}"
+                )));
+            }
+            if let Some(list) = line.list_unit_price
+                && list.currency() != self.currency()
+            {
+                return Err(EdgeError::InvalidInput(
+                    "line prices must use the store currency".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -890,6 +908,8 @@ pub(crate) mod test_support {
                 uom: "gal".to_string(),
                 unit_price: Money::from_units(100, Currency::Usd),
                 unit_cost: Money::from_units(50, Currency::Usd),
+                list_unit_price: None,
+                manual_discount_pct: None,
             }],
             tenders: vec![TenderInput {
                 kind: tender,
