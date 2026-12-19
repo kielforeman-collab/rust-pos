@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::Edge;
 use crate::error::EdgeError;
+use crate::fulfilment::{mode_is_queued, normalize_fulfilment_mode, validate_ship_to};
 use crate::hw::{ReceiptData, ReceiptLine};
 use crate::payments::{
     PaymentProvider, PaymentRequest, PaymentResult, PaymentStatus, TenderKind, compute_surcharge,
@@ -205,6 +206,11 @@ impl Edge {
         // are carried into the persist step, which stamps them with
         // the sale time and stores them in `sale_signatures` in the
         // same transaction as the sale.
+        // Fulfilment pick + temp ship-to (Wave 7 #21/#26):
+        // validated before pricing / authorization, like the
+        // signature, so a bad pick leaves nothing behind.
+        let fulfilment_mode = normalize_fulfilment_mode(input.fulfilment_mode.as_deref())?;
+        let ship_to = validate_ship_to(input.ship_to.as_ref())?;
         let signature_bytes: Option<(Vec<u8>, String)> = match &input.signature {
             None => None,
             Some(signature) => Some(validate_sale_signature(signature)?),
@@ -382,7 +388,7 @@ impl Edge {
                 pos_fee_total: pos_fee_total.amount(),
                 grand_total: grand_total.amount(),
                 deposit_paid: Money::zero(self.currency()).amount(),
-                fulfillment_mode: "counter".to_string(),
+                fulfillment_mode: fulfilment_mode.clone(),
                 scheduled_at: None,
                 completed_at: Some(now),
                 created_at: now,
@@ -390,6 +396,20 @@ impl Edge {
 
             let mut db_tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
             rp_db::insert_transaction(&mut *db_tx, &transaction).await?;
+            // Fulfilment queue stamp (#21/#26), same transaction
+            // as the sale: will-call / delivery / pickup enter
+            // the queue open; take-now is fulfilled on the spot
+            // and never queued.
+            let queued = mode_is_queued(&fulfilment_mode);
+            rp_db::set_transaction_fulfilment_exec(
+                &mut *db_tx,
+                tx_id,
+                input.required_by,
+                if queued { "open" } else { "fulfilled" },
+                if queued { None } else { Some(now) },
+                ship_to.as_ref(),
+            )
+            .await?;
             // Till-captured signature, in the same transaction as
             // the sale: a failed sale never leaves a signature
             // behind, and a signature never lands without its sale.
@@ -618,6 +638,10 @@ impl Edge {
                     "eco_fee_total": priced.eco_fee_total.amount().to_string(),
                     "pos_fee_total": pos_fee_total.amount().to_string(),
                     "grand_total": grand_total.amount().to_string(),
+                    "fulfillment_mode": fulfilment_mode.clone(),
+                    "required_by": input.required_by.map(|d| d.to_string()),
+                    "fulfilment_state": if mode_is_queued(&fulfilment_mode) { "open" } else { "fulfilled" },
+                    "ship_to": ship_to.clone(),
                 }),
             ));
             for entry in &outbox_entries {
@@ -684,6 +708,17 @@ impl Edge {
             change_due,
             payments,
             receipt_printed,
+            return_reason_code_id: None,
+            fulfilment_mode: Some(fulfilment_mode.clone()),
+            required_by: input.required_by,
+            fulfilment_state: Some(
+                if mode_is_queued(&fulfilment_mode) {
+                    "open"
+                } else {
+                    "fulfilled"
+                }
+                .to_string(),
+            ),
         })
     }
 

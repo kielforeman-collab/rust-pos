@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::edge::Edge;
 use crate::error::EdgeError;
+use crate::fulfilment::validate_ship_to;
 
 /// Customer types the setup form accepts.
 pub const CUSTOMER_TYPES: &[&str] = &["retail", "contractor", "commercial"];
@@ -57,6 +58,12 @@ pub struct CustomerInput {
     pub province: Option<String>,
     pub postal_code: Option<String>,
     pub notes: Option<String>,
+    /// Saved ship-to (Wave 7 #26), distinct from the billing
+    /// address above. `None` (omitted) leaves the stored
+    /// ship-to unchanged — older clients must not clear it by
+    /// accident; `Some` with every field blank clears it.
+    #[serde(default)]
+    pub ship_to: Option<rp_db::ShipToAddress>,
     pub price_level_id: Option<Uuid>,
     pub tax_exempt_cert: Option<String>,
     pub tax_exempt_expires: Option<NaiveDate>,
@@ -242,6 +249,10 @@ impl Edge {
         input: CustomerInput,
         allow_credit: bool,
     ) -> Result<Customer, EdgeError> {
+        let ship_to = match &input.ship_to {
+            Some(_) => Some(validate_ship_to(input.ship_to.as_ref())?),
+            None => None,
+        };
         let mut customer = Customer {
             id: Uuid::now_v7(),
             org_id: self.config().org_id,
@@ -284,6 +295,9 @@ impl Edge {
             customer.account_number = next_account_number(&existing);
         }
         rp_db::insert_customer(self.pool(), &customer).await?;
+        if let Some(ship_to) = &ship_to {
+            rp_db::set_customer_ship_to(self.pool(), customer.id, ship_to.as_ref()).await?;
+        }
         Ok(rp_db::get_customer(self.pool(), customer.id).await?)
     }
 
@@ -297,6 +311,10 @@ impl Edge {
         input: CustomerInput,
         allow_credit: bool,
     ) -> Result<Customer, EdgeError> {
+        let ship_to = match &input.ship_to {
+            Some(_) => Some(validate_ship_to(input.ship_to.as_ref())?),
+            None => None,
+        };
         let mut customer = rp_db::get_customer(self.pool(), id).await?;
         if customer.org_id != self.config().org_id {
             return Err(EdgeError::NotFound(format!("customer {id}")));
@@ -309,6 +327,9 @@ impl Edge {
             ));
         }
         rp_db::update_customer(self.pool(), &customer).await?;
+        if let Some(ship_to) = &ship_to {
+            rp_db::set_customer_ship_to(self.pool(), id, ship_to.as_ref()).await?;
+        }
         Ok(rp_db::get_customer(self.pool(), id).await?)
     }
 }

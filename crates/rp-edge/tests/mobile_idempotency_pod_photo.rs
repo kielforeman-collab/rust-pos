@@ -148,6 +148,9 @@ fn cash_sale_input() -> SaleInput {
         }],
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
         job_name: None,
         price_level_id: None,
     }

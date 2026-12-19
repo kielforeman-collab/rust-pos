@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::Edge;
 use super::checkout::void_authorized_cards;
 use crate::error::EdgeError;
+use crate::fulfilment::{normalize_fulfilment_mode, validate_ship_to};
 use crate::payments::{
     PaymentProvider, PaymentRequest, PaymentResult, PaymentStatus, TenderKind, compute_surcharge,
     surcharge_rule_for,
@@ -140,11 +141,23 @@ impl Edge {
                     .checked_add(priced.eco_fee_total)?
                     .amount(),
                 deposit_paid: Decimal::ZERO,
-                fulfillment_mode: "counter".to_string(),
+                fulfillment_mode: normalize_fulfilment_mode(input.fulfilment_mode.as_deref())?,
                 scheduled_at: None,
                 completed_at: None,
                 created_at: now,
             },
+        )
+        .await?;
+        // Required-by / temp ship-to ride along (#21/#26); a
+        // quote is not queued (doc_type filter) until it
+        // becomes a sale/order.
+        rp_db::set_transaction_fulfilment_exec(
+            &mut *db_tx,
+            tx_id,
+            input.required_by,
+            "open",
+            None,
+            validate_ship_to(input.ship_to.as_ref())?.as_ref(),
         )
         .await?;
         for (index, line) in priced.lines.iter().enumerate() {
@@ -324,11 +337,20 @@ impl Edge {
                     pos_fee_total: pos_fee_total.amount(),
                     grand_total: grand_total.amount(),
                     deposit_paid: tendered.amount(),
-                    fulfillment_mode: "counter".to_string(),
+                    fulfillment_mode: normalize_fulfilment_mode(input.fulfilment_mode.as_deref())?,
                     scheduled_at: None,
                     completed_at: None,
                     created_at: now,
                 },
+            )
+            .await?;
+            rp_db::set_transaction_fulfilment_exec(
+                &mut *db_tx,
+                tx_id,
+                input.required_by,
+                "open",
+                None,
+                validate_ship_to(input.ship_to.as_ref())?.as_ref(),
             )
             .await?;
             for (index, line) in priced.lines.iter().enumerate() {

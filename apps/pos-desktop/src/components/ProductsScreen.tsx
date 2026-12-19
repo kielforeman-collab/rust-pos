@@ -47,6 +47,7 @@ import {
 import MinMaxLevelsPanel from './MinMaxLevelsPanel'
 import PricingRulesPanel from './PricingRulesPanel'
 import PromotionsPanel from './PromotionsPanel'
+import ReturnReasonCodesPanel from './ReturnReasonCodesPanel'
 import {
   cad,
   discountedPrice,
@@ -676,7 +677,10 @@ export default function ProductsScreen({
       {subView === 'pricing' ? (
         <PricingRulesPanel onToast={onToast} />
       ) : subView === 'promotions' ? (
-        <PromotionsPanel onToast={onToast} />
+        <>
+          <PromotionsPanel onToast={onToast} />
+          <ReturnReasonCodesPanel onToast={onToast} />
+        </>
       ) : subView === 'min-max' ? (
         <MinMaxLevelsPanel storeId={storeId} onToast={onToast} />
       ) : (

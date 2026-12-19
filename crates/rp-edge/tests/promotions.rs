@@ -161,6 +161,9 @@ fn sale_input(qty: &str, price_level_id: Option<Uuid>) -> SaleInput {
         }],
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
         job_name: None,
         price_level_id,
     }

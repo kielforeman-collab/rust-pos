@@ -44,7 +44,14 @@
 //!   Admin; `SyncIngest`; 503 with no remote HQ configured)
 //! * `GET /pricing/levels` — the four seeded price levels
 //! * `POST /pos/transactions/{id}/void`
-//! * `POST /pos/transactions/{id}/return` — [`Vec<ReturnLineInput>`]
+//! * `POST /pos/transactions/{id}/return` — `{reason_code_id, lines}`
+//!   (Wave 7 #27: the reason pick is required; a bare
+//!   [`Vec<ReturnLineInput>`] body is rejected as missing it)
+//! * `GET /pos/return-reason-codes?include_inactive=` — return
+//!   reason pick list (seeds generic defaults; `PosCheckout`)
+//! * `POST /admin/return-reason-codes` + `POST
+//!   /admin/return-reason-codes/{id}` — create / update / retire
+//!   a reason code (Manager / Admin; `PricingManage`)
 //! * `POST /pos/holds` — [`SaleInput`](crate::types::SaleInput) (park; returns `{hold_id}`)
 //! * `GET /pos/holds` — `{hold_ids: [Uuid]}` (parked holds, in-memory)
 //! * `POST /pos/holds/{id}/resume` — returns the parked [`SaleInput`](crate::types::SaleInput)
@@ -109,12 +116,22 @@
 //! * `GET /bi/sales-reports?from=&to=&months=&store_id=&format=json|csv`
 //!   — sales by rep / UTC hour, top 50 customers, lapsed
 //!   customers (defaults: month to date, 12 months; Wave 5 #14)
+//! * `GET /bi/voided-orders?from=&to=&store_id=&format=json|csv`
+//!   — voided transactions with the void actor from the audit
+//!   trail (defaults to month to date; Wave 7 #27; `ReportView`)
+//! * `GET /bi/duplicate-invoices?from=&to=&store_id=&format=json|csv`
+//!   — suspected duplicate completed sales: same doc number, or
+//!   same customer/day/amount (Wave 7 #27; `ReportView`)
 //! * `GET /bi/inventory-valuation?store_id=&format=json|csv`
 //!   — inventory valuation + stock status: balances × cost and
 //!   × list, grouped by category/vendor, negative-stock flags
 //!   (Wave 6 #25; `ReportView`)
 //! * `GET /bi/eco?start=&end=&format=json|csv` — PaintCare/eco-fee
 //!   remittance by jurisdiction (defaults to the month to date)
+//! * `GET /bi/tax-remittance?start=&end=&format=json|csv` — tax
+//!   remittance by jurisdiction/tax code, exempt sales at zero
+//!   tax, preset rates labelled unverified (defaults to the
+//!   month to date; Wave 7 #24; `ReportView`)
 //! * `GET /bi/inquiry?store_id=&start=&end=&customer_id=&product_id=&doc_type=`
 //!   — ad-hoc inquiry over completed transactions
 //! * `GET /bi/email-outbox` — queued scheduled-email deliveries
@@ -240,6 +257,12 @@
 //! * `POST /deliveries/{id}/assign` — assign a driver
 //! * `POST /deliveries/{id}/status` — status transition (`delivered` only via POD)
 //! * `GET /deliveries/{id}/packing-slip` — packing slip + printable text
+//! * `GET /pos/fulfilment-queue?store_id=&today=` — open will-call /
+//!   delivery / pickup queue, overdue first (Wave 7 #21)
+//! * `POST /pos/orders/{id}/mark-fulfilled` — leave the queue; money untouched
+//! * `POST /pos/orders/{id}/fulfilment` — edit mode / required-by / temp ship-to
+//! * `GET /pos/orders/{id}/packing-slip` — order packing slip, ship-to destination
+//! * `GET|POST /pos/customers/{id}/ship-to` — saved customer ship-to (Wave 7 #26)
 //! * `POST /deliveries/{id}/pod` — submit proof of delivery (base64 signature + photo ref; optional `idempotency_key` — a replay returns the original close-out)
 //! * `GET /deliveries/{id}/pod` — the submitted POD, if any
 //! * `POST /deliveries/{id}/pod/photo` — upload a POD photo (base64 bytes + content type, 5 MB cap; returns the stored ref + SHA-256)
@@ -323,12 +346,14 @@ mod crm;
 mod delivery;
 mod edi;
 mod finance_charges;
+mod fulfilment;
 mod hardware;
 mod inventory;
 mod order_deposits;
 mod portal;
 mod pos;
 mod promotions;
+mod return_reason_codes;
 mod scheduling;
 mod spiffs;
 mod statements;
@@ -394,7 +419,7 @@ use auth::{
 use bi::{
     bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_inquiry,
     bi_inventory_valuation, bi_kpi, bi_price_exceptions, bi_sales_reports, bi_send_queued_mail,
-    bi_slow_stock, inventory_history,
+    bi_slow_stock, bi_tax_remittance, inventory_history,
 };
 use crm::{
     cancel_appointment, complete_activity, create_activity, create_appointment, create_saved_view,
@@ -413,6 +438,10 @@ use edi::{
     mark_price_application_applied, send_purchase_order, three_way_match,
 };
 use finance_charges::{finance_charge_journal, preview_finance_charges, run_finance_charges};
+use fulfilment::{
+    fulfilment_queue, get_customer_ship_to, mark_order_fulfilled, order_packing_slip,
+    set_customer_ship_to, update_order_fulfilment,
+};
 use hardware::run_hardware_diagnostics;
 use inventory::count_variance;
 use inventory::{
@@ -445,6 +474,10 @@ use pos::{
     sync_run, sync_state, update_customer, void_transaction,
 };
 use promotions::{create_promotion, end_promotion, list_promotions, update_promotion};
+use return_reason_codes::{
+    bi_duplicate_invoices, bi_voided_orders, create_return_reason_code, list_return_reason_codes,
+    update_return_reason_code,
+};
 use scheduling::{
     clock_in, clock_out, create_shift_template, create_staff_shift, labor_coverage, labor_forecast,
     list_shift_templates, list_staff_shifts, list_timeclock, set_shift_status,
@@ -788,6 +821,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
             get(list_invoice_notes).post(add_invoice_note),
         )
         .route("/pos/transactions/{id}/return", post(return_transaction))
+        .route("/pos/return-reason-codes", get(list_return_reason_codes))
         .route("/pos/products/search", get(search_products))
         .route("/pricing/levels", get(list_price_levels))
         .route("/pos/holds", post(park_hold).get(list_holds))
@@ -879,7 +913,10 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/bi/price-exceptions", get(bi_price_exceptions))
         .route("/bi/sales-reports", get(bi_sales_reports))
         .route("/bi/inventory-valuation", get(bi_inventory_valuation))
+        .route("/bi/voided-orders", get(bi_voided_orders))
+        .route("/bi/duplicate-invoices", get(bi_duplicate_invoices))
         .route("/bi/eco", get(bi_eco))
+        .route("/bi/tax-remittance", get(bi_tax_remittance))
         .route("/bi/inquiry", get(bi_inquiry))
         .route("/bi/email-outbox", get(bi_email_outbox))
         .route("/bi/email-outbox/send", post(bi_send_queued_mail))
@@ -890,6 +927,20 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
             get(get_order_deposit_reconciliation),
         )
         .route_layer(reports_gate);
+
+    // Return reason code management (Wave 7 #27): Manager /
+    // Admin (`PricingManage`, like promotions). The till pick
+    // list itself is `PosCheckout` (in `checkout_routes`).
+    let return_reason_code_routes = Router::new()
+        .route(
+            "/admin/return-reason-codes",
+            post(create_return_reason_code),
+        )
+        .route(
+            "/admin/return-reason-codes/{id}",
+            post(update_return_reason_code),
+        )
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
 
     let pricing_routes = Router::new()
         .route("/pos/reports/low-stock/thresholds", post(set_thresholds))
@@ -1045,6 +1096,10 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
             post(set_customer_price_level),
         )
         .route(
+            "/pos/customers/{id}/ship-to",
+            get(get_customer_ship_to).post(set_customer_ship_to),
+        )
+        .route(
             "/pos/customers/{id}/transactions",
             get(customer_transactions),
         )
@@ -1079,6 +1134,22 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/crm/saved-views/{id}/delete", post(delete_saved_view))
         .route("/crm/reports/lapsed", get(lapsed_report))
         .route_layer(customer_gate);
+
+    // Fulfilment queue + order paperwork (Wave 7 #21/#26):
+    // the delivery gate (PosCheckout or InventoryView), like
+    // the dispatch board below.
+    let fulfilment_routes = Router::new()
+        .route("/pos/fulfilment-queue", get(fulfilment_queue))
+        .route(
+            "/pos/orders/{id}/mark-fulfilled",
+            post(mark_order_fulfilled),
+        )
+        .route("/pos/orders/{id}/fulfilment", post(update_order_fulfilment))
+        .route("/pos/orders/{id}/packing-slip", get(order_packing_slip))
+        .route_layer(gate(AuthRule::AnyOf(vec![
+            Permission::PosCheckout,
+            Permission::InventoryView,
+        ])));
 
     let delivery_routes = Router::new()
         .route("/deliveries", post(create_delivery))
@@ -1199,6 +1270,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(hardware_routes)
         .merge(report_routes)
         .merge(pricing_routes)
+        .merge(return_reason_code_routes)
         .merge(product_import_routes)
         .merge(inventory_view_routes)
         .merge(inventory_history_routes)
@@ -1213,6 +1285,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(finance_charge_run_routes)
         .merge(finance_charge_read_routes)
         .merge(crm_routes)
+        .merge(fulfilment_routes)
         .merge(delivery_routes)
         .merge(edi_routes)
         .merge(portal_routes)

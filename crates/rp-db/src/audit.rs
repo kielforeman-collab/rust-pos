@@ -51,6 +51,9 @@ pub mod action {
     pub const PRODUCT_CREATE: &str = "product_create";
     pub const PRODUCT_UPDATE: &str = "product_update";
     pub const PRODUCT_IMPORT: &str = "product_import";
+    pub const ORDER_FULFILLED: &str = "order_fulfilled";
+    pub const ORDER_FULFILMENT_UPDATE: &str = "order_fulfilment_update";
+    pub const CUSTOMER_SHIP_TO_UPDATE: &str = "customer_ship_to_update";
 }
 
 /// One audit row to append. `id` and `created_at` are minted by

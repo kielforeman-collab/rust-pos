@@ -192,6 +192,16 @@ pub struct PackingSlipView {
     pub lines: Vec<PackingSlipLine>,
     pub text: String,
     pub zpl: String,
+    /// Effective ship-to destination printed on the slip
+    /// (Wave 7 #26), when the linked order / customer has one.
+    #[serde(default)]
+    pub ship_to: Option<rp_db::ShipToAddress>,
+    /// `temp` | `saved` | `billing` | `none`.
+    #[serde(default)]
+    pub ship_to_source: String,
+    /// External directions link for `ship_to`, when routable.
+    #[serde(default)]
+    pub directions_url: Option<String>,
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -393,10 +403,33 @@ impl Edge {
     /// re-printed.
     pub async fn packing_slip(&self, id: Uuid) -> Result<PackingSlipView, EdgeError> {
         let delivery = self.get_delivery_row(id).await?;
+        // Effective ship-to (#26): a stored slip rendered
+        // before the ship-to was entered must not keep
+        // printing the old destination — re-render when the
+        // stored text lacks the ship-to street line.
+        let (ship_to, ship_to_source) = match delivery.transaction_id {
+            Some(transaction_id) => rp_db::effective_ship_to(self.pool(), transaction_id).await?,
+            None => match delivery.customer_id {
+                Some(customer_id) => (
+                    rp_db::get_customer_ship_to(self.pool(), customer_id).await?,
+                    "saved".to_string(),
+                ),
+                None => (None, "none".to_string()),
+            },
+        };
         let stored: PackingSlipRow =
             match rp_db::get_packing_slip_for_delivery(self.pool(), id).await? {
-                Some(row) => row,
-                None => {
+                Some(row)
+                    if ship_to.as_ref().is_none_or(|address| {
+                        address
+                            .address_line1
+                            .as_deref()
+                            .is_none_or(|line1| row.rendered_text.contains(line1))
+                    }) =>
+                {
+                    row
+                }
+                _ => {
                     rp_db::render_and_store_packing_slip(self.pool(), id, &self.config().store_name)
                         .await?
                 }
@@ -426,6 +459,9 @@ impl Edge {
             lines,
             text: stored.rendered_text,
             zpl: stored.rendered_zpl,
+            directions_url: ship_to.as_ref().and_then(|a| a.directions_url()),
+            ship_to,
+            ship_to_source,
         })
     }
 

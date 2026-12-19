@@ -48,6 +48,10 @@ import type {
   CommissionReport,
   PayCommissionResponse,
   ProductSearchResult,
+  ReturnReasonCode,
+  FulfilmentQueueEntry,
+  OrderPackingSlip,
+  ShipToAddress,
   SaleInput,
   Salesperson,
   SpiffAccrual,
@@ -263,11 +267,43 @@ export async function recordLayaway(
   return http('/pos/layaways', { sale, deposit })
 }
 
+/** Return reason pick list (Wave 7 #27); seeds generic defaults
+ * server-side for a fresh org. `includeInactive` also lists
+ * retired codes for the management panel. */
+export async function listReturnReasonCodes(
+  includeInactive = false,
+): Promise<ReturnReasonCode[]> {
+  return http(
+    `/pos/return-reason-codes${includeInactive ? '?include_inactive=true' : ''}`,
+  )
+}
+
+export async function createReturnReasonCode(input: {
+  code: string
+  name: string
+  sort_order?: number
+}): Promise<ReturnReasonCode> {
+  return http('/admin/return-reason-codes', input)
+}
+
+export async function updateReturnReasonCode(
+  id: string,
+  input: { code?: string; name?: string; active?: boolean; sort_order?: number },
+): Promise<ReturnReasonCode> {
+  return http(`/admin/return-reason-codes/${id}`, input)
+}
+
+/** Record a return; the reason pick is required (Wave 7 #27) —
+ * the server rejects a missing/unknown/retired code. */
 export async function recordReturn(
   transaction_id: string,
   lines: { product_id: string; qty: string }[],
+  reason_code_id: string,
 ): Promise<CompletedSale> {
-  return http(`/pos/transactions/${transaction_id}/return`, lines)
+  return http(`/pos/transactions/${transaction_id}/return`, {
+    reason_code_id,
+    lines,
+  })
 }
 
 export async function voidTransaction(
@@ -485,10 +521,14 @@ interface RawInvoice {
     name?: string | null
     account_number?: string | null
     email?: string | null
+    billing_address?: ShipToAddress | null
   } | null
   job_name?: string | null
   po_number?: string | null
   fulfilment_mode?: string | null
+  required_by?: string | null
+  ship_to?: ShipToAddress | null
+  ship_to_source?: string | null
   signature?: {
     signer_name: string
     captured_at: string
@@ -525,11 +565,15 @@ export function mapInvoice(raw: RawInvoice): InvoiceData {
           name: raw.customer.name ?? 'Walk-in',
           account_number: raw.customer.account_number ?? null,
           email: raw.customer.email ?? null,
+          billing_address: raw.customer.billing_address ?? null,
         }
       : null,
     job_name: raw.job_name ?? null,
     po_number: raw.po_number ?? null,
     fulfilment_mode: raw.fulfilment_mode ?? null,
+    required_by: raw.required_by ?? null,
+    ship_to: raw.ship_to ?? null,
+    ship_to_source: raw.ship_to_source ?? null,
     sale_number: raw.invoice_number ?? null,
     clerk: null,
     terms: null,
@@ -1488,4 +1532,57 @@ export async function payCommission(req: {
   note?: string
 }): Promise<PayCommissionResponse> {
   return http<PayCommissionResponse>('/pos/commission/pay', req)
+}
+
+// --- Fulfilment queue + ship-to (Wave 7 #21/#26) ---------------------------
+
+/** Local YYYY-MM-DD (the store's today, for queue buckets). */
+export function localToday(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+export async function listFulfilmentQueue(
+  storeId?: string | null,
+): Promise<FulfilmentQueueEntry[]> {
+  const params = new URLSearchParams({ today: localToday() })
+  if (storeId) params.set('store_id', storeId)
+  return http(`/pos/fulfilment-queue?${params.toString()}`)
+}
+
+export async function markOrderFulfilled(transactionId: string): Promise<unknown> {
+  return http(`/pos/orders/${transactionId}/mark-fulfilled`, {})
+}
+
+export async function updateOrderFulfilment(
+  transactionId: string,
+  body: {
+    fulfilment_mode?: string | null
+    required_by?: string | null
+    clear_required_by?: boolean
+    ship_to?: ShipToAddress | null
+    clear_ship_to?: boolean
+  },
+): Promise<unknown> {
+  return http(`/pos/orders/${transactionId}/fulfilment`, body)
+}
+
+export async function getOrderPackingSlip(
+  transactionId: string,
+): Promise<OrderPackingSlip> {
+  return http(`/pos/orders/${transactionId}/packing-slip`)
+}
+
+export async function getCustomerShipTo(
+  customerId: string,
+): Promise<ShipToAddress | null> {
+  return http(`/pos/customers/${customerId}/ship-to`)
+}
+
+export async function setCustomerShipTo(
+  customerId: string,
+  shipTo: ShipToAddress | null,
+): Promise<ShipToAddress | null> {
+  return http(`/pos/customers/${customerId}/ship-to`, shipTo)
 }

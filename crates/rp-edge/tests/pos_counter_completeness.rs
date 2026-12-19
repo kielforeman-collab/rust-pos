@@ -105,6 +105,9 @@ fn sale_input(qty: &str, tenders: Vec<TenderInput>) -> SaleInput {
         tenders,
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
     }
 }
 
@@ -206,6 +209,7 @@ async fn http_pos_routes_stamp_real_signed_in_cashier_id() {
     assert_eq!(stored_sale.cashier_id, Some(cashier_id));
 
     // 2. Return processed by Manager -> stamps Manager's user_id (not original cashier).
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let manager_id = users.manager.user.id;
     let manager_tok = users.manager.token.clone();
     let res = app
@@ -217,7 +221,11 @@ async fn http_pos_routes_stamp_real_signed_in_cashier_id() {
                 .header("authorization", format!("Bearer {manager_tok}"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!([{ "product_id": Uuid::from_u128(PRODUCT_ID), "qty": "1" }]).to_string(),
+                    json!({
+                        "reason_code_id": reason_code_id,
+                        "lines": [{ "product_id": Uuid::from_u128(PRODUCT_ID), "qty": "1" }],
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
@@ -406,6 +414,7 @@ async fn card_return_refunds_provider_and_void_voids_card_payment() {
 
     // Partial return of 1 gallon -> issues provider refund against `orig_card_ref`
     // and persists a negative refund `PaymentRow` on the return transaction.
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let ret = edge
         .record_return(
             sale.transaction_id,
@@ -413,6 +422,7 @@ async fn card_return_refunds_provider_and_void_voids_card_payment() {
                 product_id: Uuid::from_u128(PRODUCT_ID),
                 qty: dec("1"),
             }],
+            Some(reason_code_id),
         )
         .await
         .unwrap();

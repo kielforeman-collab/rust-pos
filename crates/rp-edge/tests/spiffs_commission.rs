@@ -364,10 +364,14 @@ async fn spiffs_and_commission_end_to_end() {
 
     // (e) Return 1 Regal: the open accrual halves to $2.00 and net
     // sales drop by the $100 line.
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let (status, _) = post(
         &edge,
         &format!("/pos/transactions/{tx_id}/return"),
-        serde_json::json!([{"product_id": Uuid::from_u128(PRODUCT_ID).to_string(), "qty": "1"}]),
+        serde_json::json!({
+            "reason_code_id": reason_code_id.to_string(),
+            "lines": [{"product_id": Uuid::from_u128(PRODUCT_ID).to_string(), "qty": "1"}],
+        }),
         Some(cashier),
     )
     .await;

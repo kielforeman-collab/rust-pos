@@ -10,6 +10,7 @@ import {
   isTauri,
   lastReceiptText,
   listHolds,
+  listReturnReasonCodes,
   listSalespeople,
   openTill,
   parkHold,
@@ -47,6 +48,7 @@ const CommissionScreen = lazy(() => import('./components/CommissionScreen'))
 import CustomerFormModal from './components/CustomerFormModal'
 const DashboardsScreen = lazy(() => import('./components/DashboardsScreen'))
 const DeliveriesScreen = lazy(() => import('./components/DeliveriesScreen'))
+const FulfilmentQueueScreen = lazy(() => import('./components/FulfilmentQueueScreen'))
 const LabelsScreen = lazy(() => import('./components/LabelsScreen'))
 const InvoiceHistoryScreen = lazy(() => import('./components/InvoiceHistoryScreen'))
 const OrderDepositsScreen = lazy(() => import('./components/OrderDepositsScreen'))
@@ -82,10 +84,12 @@ import type {
   PriceLevel,
   PricePreview,
   ProductSearchResult,
+  ReturnReasonCode,
   SaleInput,
   Salesperson,
   SaleLineInput,
   SaleSignatureInput,
+  ShipToAddress,
   SyncState,
   TenderInput,
   TenderKind,
@@ -146,6 +150,9 @@ function cartToSaleInput(
     jobId?: string | null
     salespersonId?: string | null
     signature?: SaleSignatureInput | null
+    fulfilmentMode?: FulfilmentMode
+    requiredBy?: string
+    shipTo?: ShipToAddress
   },
 ): SaleInput {
   return {
@@ -184,6 +191,17 @@ function cartToSaleInput(
     job_name: opts.jobName?.trim() || null,
     salesperson_id: opts.salespersonId ?? null,
     signature: opts.signature ?? null,
+    fulfilment_mode: opts.fulfilmentMode ?? null,
+    required_by:
+      opts.fulfilmentMode && opts.fulfilmentMode !== 'take_now'
+        ? opts.requiredBy?.trim() || null
+        : null,
+    ship_to:
+      opts.fulfilmentMode === 'delivery' &&
+      opts.shipTo &&
+      Object.values(opts.shipTo).some((v) => v?.trim())
+        ? opts.shipTo
+        : null,
   }
 }
 
@@ -202,6 +220,8 @@ function fallbackInvoice(
   saleNote: string,
   clerk: string,
   jobName: string,
+  requiredBy?: string,
+  shipTo?: ShipToAddress,
 ): InvoiceData {
   const zero = cad('0.0000')
   const discounts = lines.reduce((acc, l) => {
@@ -243,6 +263,10 @@ function fallbackInvoice(
     po_number: null,
     fulfilment_mode:
       fulfilment === 'delivery' ? 'Delivery' : fulfilment === 'will_call' ? 'Will call' : 'Take now',
+    required_by: requiredBy?.trim() || null,
+    ship_to:
+      shipTo && Object.values(shipTo).some((v) => v?.trim()) ? shipTo : null,
+    ship_to_source: shipTo?.address_line1?.trim() ? 'temp' : null,
     clerk,
     terms: customer?.payment_terms ?? null,
     note: saleNote.trim() || null,
@@ -330,6 +354,8 @@ export default function App() {
   const [jobs, setJobs] = useState<CustomerJob[]>([])
   const [jobId, setJobId] = useState<string | null>(null)
   const [fulfilment, setFulfilment] = useState<FulfilmentMode>('take_now')
+  const [requiredBy, setRequiredBy] = useState('')
+  const [shipTo, setShipTo] = useState<ShipToAddress>({})
   const [deliveryFee, setDeliveryFee] = useState('0.00')
   const [saleNote, setSaleNote] = useState('')
   const [internalNote, setInternalNote] = useState('')
@@ -361,6 +387,18 @@ export default function App() {
   const [returnTxId, setReturnTxId] = useState('')
   const [returnSku, setReturnSku] = useState('')
   const [returnQty, setReturnQty] = useState('1')
+  // Return reason pick (Wave 7 #27): required — the Record
+  // return button stays disabled until one is chosen, and the
+  // server rejects a missing/retired code.
+  const [returnReasonCodes, setReturnReasonCodes] = useState<ReturnReasonCode[]>([])
+  const [returnReasonCodeId, setReturnReasonCodeId] = useState('')
+
+  useEffect(() => {
+    if (!session) return
+    listReturnReasonCodes()
+      .then(setReturnReasonCodes)
+      .catch(() => setReturnReasonCodes([]))
+  }, [session])
   const [layawayDeposit, setLayawayDeposit] = useState('')
   const [layawayKind, setLayawayKind] = useState<TenderKind>('Cash')
 
@@ -483,7 +521,10 @@ export default function App() {
   }
 
   function saleInput(tenders: TenderRow[], signature?: SaleSignatureInput | null): SaleInput {
-    return cartToSaleInput(lines, tenders, customerId, poNumber, { priceLevelId, jobName, jobId, salespersonId, signature })
+    return cartToSaleInput(lines, tenders, customerId, poNumber, {
+      priceLevelId, jobName, jobId, salespersonId, signature,
+      fulfilmentMode: fulfilment, requiredBy, shipTo,
+    })
   }
 
   function addSnapshot(snapshot: LineSnapshot) {
@@ -592,6 +633,12 @@ export default function App() {
       setLastSale(sale)
       setCompletedSales((prev) => [sale, ...prev])
       setLines([])
+      // A temp ship-to / required-by belongs to that order
+      // only — never leak it onto the next customer's sale.
+      setRequiredBy('')
+      setShipTo({})
+      setFulfilment('take_now')
+      setDeliveryFee('0.00')
       setSalespersonId('')
       const text = await lastReceiptText()
       setReceiptText(text)
@@ -618,6 +665,8 @@ export default function App() {
             saleNote,
             clerkName,
             jobName,
+            requiredBy,
+            shipTo,
           ),
         reprint: false,
       })
@@ -672,6 +721,11 @@ export default function App() {
         setCustomerIdOnly(input.customer_id)
       }
       if (input.price_level_id) setPriceLevelId(input.price_level_id)
+      if (input.fulfilment_mode === 'will_call' || input.fulfilment_mode === 'delivery') {
+        setFulfilment(input.fulfilment_mode)
+      }
+      setRequiredBy(input.required_by ?? '')
+      setShipTo(input.ship_to ?? {})
       if (input.job_name) setJobName(input.job_name)
       if (input.job_id) setJobId(input.job_id)
       setHolds((prev) => prev.filter((h) => h !== holdId))
@@ -734,13 +788,15 @@ export default function App() {
   }
 
   async function doReturn() {
-    if (!returnTxId.trim() || !returnSku.trim()) return
+    if (!returnTxId.trim() || !returnSku.trim() || !returnReasonCodeId) return
     try {
       const found = await searchProducts({ sku: returnSku.trim(), limit: 1 })
       if (found.length === 0) throw new Error(`Unknown SKU: ${returnSku.trim()}`)
-      const ret = await recordReturn(returnTxId.trim(), [
-        { product_id: found[0].product_id, qty: returnQty },
-      ])
+      const ret = await recordReturn(
+        returnTxId.trim(),
+        [{ product_id: found[0].product_id, qty: returnQty }],
+        returnReasonCodeId,
+      )
       setLastSale(ret)
       say(`Return ${ret.doc_number} recorded — ${fmtMoney(ret.grand_total)}.`)
       await refreshStatus()
@@ -1090,6 +1146,8 @@ export default function App() {
         <Suspense fallback={<div className="screen-loading">Loading screen…</div>}>
         {activeNav === 'Invoice history' ? (
           <InvoiceHistoryScreen onToast={say} />
+        ) : activeNav === 'Fulfilment queue' ? (
+          <FulfilmentQueueScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Deliveries' ? (
           <DeliveriesScreen onToast={say} />
         ) : activeNav === 'Deposits' ? (
@@ -1376,6 +1434,10 @@ export default function App() {
             deliveryFee={deliveryFee}
             onDeliveryFee={setDeliveryFee}
             onFulfilment={selectFulfilment}
+            requiredBy={requiredBy}
+            onRequiredBy={setRequiredBy}
+            shipTo={shipTo}
+            onShipTo={setShipTo}
             showFulfilment={txnTab === 'sale'}
             grandDue={grandDue}
             tillOpen={!!tillId}
@@ -1416,7 +1478,22 @@ export default function App() {
                 Qty
                 <input value={returnQty} onChange={(e) => setReturnQty(e.target.value)} inputMode="decimal" />
               </label>
-              <button type="button" onClick={() => void doReturn()} disabled={!returnTxId.trim() || !returnSku.trim()}>Record return</button>
+              <label>
+                Reason (required)
+                <select
+                  value={returnReasonCodeId}
+                  onChange={(e) => setReturnReasonCodeId(e.target.value)}
+                  required
+                >
+                  <option value="">Select a reason…</option>
+                  {returnReasonCodes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.code})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button type="button" onClick={() => void doReturn()} disabled={!returnTxId.trim() || !returnSku.trim() || !returnReasonCodeId}>Record return</button>
             </div>
             <div className="layaway">
               <label>

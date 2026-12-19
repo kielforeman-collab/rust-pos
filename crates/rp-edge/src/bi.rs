@@ -14,6 +14,8 @@
 //!   customers, tint, low stock).
 //! * [`Edge::eco_remittance`] — org-wide PaintCare/eco-fee
 //!   remittance by jurisdiction.
+//! * [`Edge::tax_remittance`] — org-wide tax remittance by
+//!   jurisdiction/tax code (Wave 7 #24).
 //! * [`Edge::ad_hoc_inquiry`] — completed transactions filtered
 //!   by date range + optional customer / product / doc type.
 //! * [`Edge::slow_stock_report`] — slow-moving / dead stock plus
@@ -49,7 +51,7 @@ use rp_mail::SendQueuedSummary;
 use rp_reports::{
     AdHocInquiry, CreditHoldReport, DashboardAggregate, EcoRemittanceReport, EmailDelivery,
     InquiryRow, InventoryHistoryFilter, InventoryHistoryReport, InventoryValuationReport,
-    KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport,
+    KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport, TaxRemittanceReport,
 };
 use uuid::Uuid;
 
@@ -105,6 +107,24 @@ impl Edge {
         end: NaiveDate,
     ) -> Result<EcoRemittanceReport, EdgeError> {
         Ok(rp_reports::eco_remittance_report(
+            self.pool(),
+            self.config().org_id,
+            start,
+            end,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Org-wide tax remittance for `[start, end]` (Wave 7 #24):
+    /// stored line tax split by jurisdiction/tax code, exempt
+    /// sales at zero tax, preset rates labelled unverified.
+    pub async fn tax_remittance(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<TaxRemittanceReport, EdgeError> {
+        Ok(rp_reports::tax_remittance_report(
             self.pool(),
             self.config().org_id,
             start,

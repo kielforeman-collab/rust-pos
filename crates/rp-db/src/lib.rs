@@ -94,6 +94,7 @@ pub mod crm;
 pub mod crm_reports;
 pub mod delivery;
 pub mod error;
+pub mod fulfilment;
 pub mod inventory;
 pub mod mobile_idempotency;
 pub mod models;
@@ -103,12 +104,14 @@ pub mod product_import;
 pub mod promotions;
 pub mod purchase_orders;
 pub mod repos;
+pub mod return_reason_codes;
 pub mod scheduling;
 pub mod spiffs;
 pub mod till_closeout;
 pub mod tint;
 pub mod transactions;
 pub mod vendors;
+pub mod voided_duplicates;
 
 pub use ar::*;
 pub use audit::{
@@ -120,6 +123,7 @@ pub use crm::*;
 pub use crm_reports::*;
 pub use delivery::*;
 pub use error::DbError;
+pub use fulfilment::*;
 pub use inventory::*;
 pub use mobile_idempotency::*;
 pub use models::*;
@@ -129,6 +133,7 @@ pub use product_import::*;
 pub use promotions::*;
 pub use purchase_orders::*;
 pub use repos::*;
+pub use return_reason_codes::*;
 pub use scheduling::*;
 pub use spiffs::*;
 pub use sqlx::AnyPool;
@@ -136,6 +141,7 @@ pub use till_closeout::*;
 pub use tint::*;
 pub use transactions::*;
 pub use vendors::*;
+pub use voided_duplicates::*;
 
 /// Which migration set to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

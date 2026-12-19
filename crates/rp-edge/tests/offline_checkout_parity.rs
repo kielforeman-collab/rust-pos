@@ -220,6 +220,9 @@ fn sale_input(qty: &str, tender: TenderKind, customer: Option<Uuid>) -> SaleInpu
         }],
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
         job_name: None,
         price_level_id: None,
     }
@@ -364,6 +367,7 @@ async fn offline_return_reverses_ledger() {
     assert_eq!(hq.ar_balance(customer_id()), dec("173.2088"));
 
     // Return 1 gal after sync.
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let ret = edge
         .record_return(
             sale.transaction_id,
@@ -371,6 +375,7 @@ async fn offline_return_reverses_ledger() {
                 product_id: product_id(),
                 qty: dec("1"),
             }],
+            Some(reason_code_id),
         )
         .await
         .unwrap();

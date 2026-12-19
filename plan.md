@@ -14,9 +14,9 @@
 | **Current release** | `v1.6.0` (Dec 17, 2026, PR #17) |
 | **Workspace** | 22 `rp-*` crates, Rust `1.85+` (2024 edition), Apache-2.0 OR MIT |
 | **Frontends** | `pos-desktop` (absorbed `web-backoffice`), `mobile-pwa`, `web-portal`, `web-storefront`, plus `shared-themes` |
-| **Database migrations** | `0001`–`0032` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0033`** |
-| **Feature parity** | **19 done / 4 partial / 6 not started** (10 remaining of 29 Decor Enterprise ideas; Wave 6 done locally Dec 19, 2026 — PR pending) |
-| **Remote branches** | `origin/main` only (`muse/wave-5` already deleted) |
+| **Database migrations** | `0001`–`0035` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0036`** |
+| **Feature parity** | **23 done / 2 partial (`#19`, `#23`) / 4 not started (`#12`, `#15`, `#28`, `#29`)** (6 remaining of 29 Decor Enterprise ideas; Wave 7 done locally Dec 19, 2026 — PR pending) |
+| **Remote branches** | `origin/main` (`4b44890`, Wave 6 merged PR #19) + `muse/wave-7` (Wave 7, PR pending Kiel's merge) |
 
 ### Standing Scope Decisions
 - **Benjamin Moore COLORx** is deferred post-v1.0 — no COLORx code in any wave.
@@ -24,7 +24,7 @@
 - **Money invariant:** `rust_decimal::Decimal` only — zero `f32`/`f64` in non-test Rust (enforced by CI).
 
 ### Standing Verification Caveats
-- **PostgreSQL:** `0030`–`0032` and Wave 4/5 search & report SQL have not been run against a live PG server; PG columns remain `TEXT` (native UUID/NUMERIC/TIMESTAMPTZ deferred).
+- **PostgreSQL:** `0030`–`0035` and Wave 4/5/6/7 search & report SQL have not been run against a live PG server; PG columns remain `TEXT` (native UUID/NUMERIC/TIMESTAMPTZ deferred).
 - **Hardware:** Physical ESC/POS printer, cash drawer kick, USB HID barcode scanner, ZPL label printer, Stripe Terminal live sale/refund, and Moneris live terminal still need counter-PC sign-off.
 - **Native desktop shell:** Verified via CI builds/releases (`v1.6.0`); local headless Linux dev path uses `rp-server edge :8080` + `npm run dev :1420`.
 - **Tax / eco-fee presets:** Sample values (e.g., BC `$1.00`/gal) must be verified against official provincial/state schedules before live filing.
@@ -38,7 +38,7 @@ Do these before or alongside Wave 6 so shipped features don't accumulate drift.
 | Priority | Item | Status | Owner / Notes |
 |---|---|---|---|
 | P0 | **RPM upgrade packaging** | ⬜ Open | Add `Obsoletes: decor-pos` (and `Conflicts: decor-pos`) so upgrading from Decor POS v1.4.x doesn't hit a file-conflict error on `/usr/bin/pos-desktop`. Check Tauri bundler support or post-process RPM in release workflow; ship in `v1.6.1`. |
-| P0 | **Live PostgreSQL check (`0030`–`0032`)** | ⬜ Open | Run `rp-server migrate schema` and smoke-test Wave 4/5 search + report SQL (`promotions`, `invoice_notes`, `price_exceptions`, `sales_reports`) against a live PG instance. |
+| P0 | **Live PostgreSQL check (`0030`–`0035`)** | ⬜ Open | Run `rp-server migrate schema` and smoke-test Wave 4/5/6/7 search + report SQL (`promotions`, `invoice_notes`, `price_exceptions`, `sales_reports`, return reason codes, fulfilment queue, ship-to) against a live PG instance. |
 | P1 | **Mobile PWA `#18` audit parity** | ⬜ Open | Send `list_unit_price` + `manual_discount_pct` in `apps/mobile-pwa`'s `SaleLineInput` so manually discounted mobile sales record price exceptions. |
 | P1 | **Fedora desktop install (`v1.6.0`)** | ⬜ Open | Remove `decor-pos-1.4.3` first, then install `Rust.POS-1.6.0-1.x86_64.rpm` (Dell laptop already on `v1.6.0`). |
 | P1 | **Live UI smoke check (Wave 4 & 5)** | ⬜ Open | Visually exercise Promotions, Invoice History + Notes, Credit Hold, Min/Max Levels, Price Exceptions, and Sales Reports in a running app (build/types verified only). |
@@ -62,26 +62,26 @@ Synced with [`docs/security-review-v1.0.md`](docs/security-review-v1.0.md) (fixe
 
 ---
 
-## Sequenced Roadmap — 10 Remaining Features (Wave 6 done, PR pending)
+## Sequenced Roadmap — 6 Remaining Features (Waves 6–7 done)
 
 Ordered by **dependency, risk, and operational payoff** rather than legacy decompile ID. Each wave should end with: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, targeted + neighbour tests green, `pos-desktop` `npm run build` clean, and live PG verification if a migration is added.
 
-### Wave 6 — Trust the Numbers — ✅ DONE Dec 19, 2026 (PR pending)
-**Theme:** Read-mostly ledger visibility + audit trail foundation. Zero/minimal migration risk; `#22` unblocks safe `#12` merges and `#27` void-actor tracking. **All three items implemented locally Dec 19, 2026 with no migration (next free is still `0033`); push/PR pending — see Detailed progress below.**
+### Wave 6 — Trust the Numbers — ✅ DONE Dec 19, 2026 (merged PR #19)
+**Theme:** Read-mostly ledger visibility + audit trail foundation. Zero/minimal migration risk; `#22` unblocks safe `#12` merges and `#27` void-actor tracking. **All three items implemented locally Dec 19, 2026 with no migration (next free is still `0033`); merged as PR #19 — see Detailed progress below.**
 
-#### 1. `#20` Inventory transaction history — ✅ Done (Wave 6, PR pending) · Effort: S · Risk: Low · Migration: None
+#### 1. `#20` Inventory transaction history — ✅ Done (Wave 6, PR #19) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `frmInventoryTransaction`, `FrmReportingInventoryTransaction`
 - **Gap:** Append-only inventory ledger and balances exist, but no per-product movement API or UI screen.
 - **Scope:** Read-only endpoint + CSV over the ledger filtered by product/store/date/movement type; add Product Drawer tab and Reports view showing receipt, sale, transfer, adjustment, clerk, date, and reason.
 - **Exit criteria:** Sale, receipt, transfer, and count adjustment all appear chronologically with exact running/net deltas; CSV matches JSON; RBAC gated (`InventoryView` / `ReportView`).
 
-#### 2. `#22` User log / audit trail — ✅ Done (Wave 6, PR pending) · Effort: M · Risk: Low · Migration: None (existing `audit_logs` schema sufficed)
+#### 2. `#22` User log / audit trail — ✅ Done (Wave 6, PR #19) · Effort: M · Risk: Low · Migration: None (existing `audit_logs` schema sufficed)
 - **Legacy:** `frmPosUserLog`, `frmSysLog`
 - **Gap:** `audit_logs` table has existed since `0001`, but writer coverage and an admin viewer are missing (`#18` only covers manual discounts).
 - **Scope:** Central audit writer hooked into login/logout, override, void, refund, till open/close, price edit, and customer/product edits; admin-only filterable viewer (actor, action, entity, date range).
 - **Exit criteria:** Every listed choke point writes an append-only row with session-derived actor ID (never request body); Cashier gets `403` on the viewer.
 
-#### 3. `#25` Inventory valuation + stock status — ✅ Done (Wave 6, PR pending) · Effort: S · Risk: Low · Migration: None
+#### 3. `#25` Inventory valuation + stock status — ✅ Done (Wave 6, PR #19) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `FrmReportInvValuation`, `FrmReportInvStockStatus`
 - **Gap:** Dashboards show sales and turns, not total stock value on hand.
 - **Scope:** Read-only report over balances × cost and × list price, grouped by category/vendor; negative-stock flags; summary totals; CSV export.
@@ -99,48 +99,60 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 
 ---
 
-### Wave 7 — Compliance & Operations
-**Theme:** Filing readiness and daily counter/warehouse execution. Pairs naturally once Wave 6's audit trail is in place.
+### Wave 7 — Compliance & Operations — ✅ DONE Dec 19, 2026 (PR pending)
+**Theme:** Filing readiness and daily counter/warehouse execution. Pairs naturally once Wave 6's audit trail is in place. **All four items implemented locally Dec 19, 2026 (migrations `0033`–`0035`, both dialects; next free `0036`); push/PR pending — see Detailed progress below.**
 
-#### 4. `#24` Eco-fee & tax remittance reports — 🔄 Partial · Effort: S · Risk: Low · Migration: None
+#### 4. `#24` Eco-fee & tax remittance reports — ✅ Done (Wave 7, PR pending) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `FrmReportingEcoFeeRemittance`, `FrmReportingTaxRemittance`
 - **Gap:** Eco remittance report + CSV exist (`rp-reports/src/eco.rs`). Tax remittance report is missing, and BC eco-fee preset (`$1.00`/gal) still needs confirmation against the official schedule.
 - **Scope:** Tax collected by jurisdiction/code/period mirroring `eco.rs`, JSON + CSV with `TOTAL` row. Verify sample eco-fee rate before declaring filing-ready.
 - **Exit criteria:** Tax totals match completed sales less returns over the period; exempt customers show `$0.00` tax; CSV matches JSON.
 
-#### 5. `#27` Return reason codes + voided/duplicate reports — ⬜ Not started · Effort: M · Risk: Medium · Migration: Yes (`0033+`)
+#### 5. `#27` Return reason codes + voided/duplicate reports — ✅ Done (Wave 7, PR pending) · Effort: M · Risk: Medium · Migration: `0033`
 - **Legacy:** `FrmMiscellaneousReturnCodeGroups`, `FrmReportingVoidedOrders`, `FrmReportingInvoiceDuplicates`
 - **Gap:** Returns are uncoded; no voided-orders or duplicate-invoice reports exist. (`reason_code` in auth is unrelated override metadata.)
 - **Dependencies:** `#22` for reliable void actor attribution.
 - **Scope:** Reason-code table + required pick on returns; read-only voided-orders report and duplicate-invoice detector (same customer/date/amount or duplicate doc).
 - **Exit criteria:** Return rejects missing/inactive reason code; voided report shows actor from audit trail; duplicate report catches seeded duplicates without false positives on distinct orders.
 
-#### 6. `#21` Order fulfilment queue — 🔄 Partial · Effort: M · Risk: Medium · Migration: Yes (`0033+`)
+#### 6. `#21` Order fulfilment queue — ✅ Done (Wave 7, PR pending) · Effort: M · Risk: Medium · Migration: `0034`
 - **Legacy:** `FrmReportingDailyOrderFulFillment`
 - **Gap:** Till has fulfilment mode dropdown (`Take now` / `Will call` / `Delivery`) only — no required-by date or queue view.
 - **Dependencies:** Pairs directly with `#26` ship-to addresses.
 - **Scope:** Add `required_by` date and fulfilment state on orders; queue screen sorted by required date with `Mark fulfilled` action.
 - **Exit criteria:** Overdue/due-today orders sort to the top; marking fulfilled removes from open queue without altering financial totals.
 
-#### 7. `#26` Delivery directions + ship-to addresses — ⬜ Not started · Effort: M · Risk: Low · Migration: Yes (`0033+`)
+#### 7. `#26` Delivery directions + ship-to addresses — ✅ Done (Wave 7, PR pending) · Effort: M · Risk: Low · Migration: `0035`
 - **Legacy:** `frmTempShipTo`, `frmMapQuest`
 - **Gap:** Delivery fulfilment + fee exist, but zero alternate ship-to fields exist on orders or customers.
 - **Dependencies:** Pairs with `#21`.
 - **Scope:** Per-order temporary ship-to + saved customer ship-to fields; print on delivery packing slips/paperwork; external map directions link-out (no embedded maps SDK dependency).
 - **Exit criteria:** Order with alternate ship-to prints the alternate address on packing slip while preserving customer billing address on invoices/AR.
 
+
+#### Wave 7 — Detailed progress (Dec 19, 2026)
+
+- **`#24` Eco-fee & tax remittance reports — done.** New `rp-reports/src/tax_remittance.rs` mirroring `eco.rs`; `GET /bi/tax-remittance` (JSON + CSV with `TOTAL` row, `ReportView`-gated). Completed sales less returns over `[start, end]`, grouped by store jurisdiction `(country_code, region_code)` and tax code: each line's stored `tax_amount` (authoritative, one blended amount per line — no per-component column exists) is split across the jurisdiction preset's components (GST/PST, HST, SALES, …) proportionally to preset rates, last component taking the remainder so rows sum back to stored tax exactly. No-preset jurisdictions report under `UNSPECIFIED`, zero-component presets under `NONE`, and valid-cert tax-exempt customers under `EXEMPT` with their actual stored tax shown, never zeroed. Every report carries `preset_rates_unverified` + notes: preset tax rates and the BC eco-fee preset (`$1.00`/gal) are sample values, still unverified against official schedules — verify before filing. No migration. Reports screen tab in `pos-desktop`.
+- **`#27` Return reason codes + voided/duplicate reports — done.** Migration `0033_return_reason_codes` (both dialects): org-scoped `return_reason_codes` (unique `(org_id, code)`, `active` retire flag, no delete) + `transactions.return_reason_code_id`. Generic defaults seeded per org on first use only when the org has no codes (retiring every default sticks). Returns must name an existing, org-owned, active code or are rejected before any refund; `GET /pos/return-reason-codes` (till pick list) + admin management `POST /admin/return-reason-codes`, `POST /admin/return-reason-codes/{id}` (`PricingManage`). Read-only `GET /bi/voided-orders` (void actor from the Wave 6 audit trail) and `GET /bi/duplicate-invoices` (same customer/date/amount or duplicate doc detector). Admin `ReturnReasonCodesPanel` + Reports `VoidedDuplicatesPanel` in `pos-desktop`; till return flow requires the pick.
+- **`#21` Order fulfilment queue — done.** Migration `0034_order_fulfilment_queue` (both dialects): `transactions.required_by` (YYYY-MM-DD, NULL = no date promised), `fulfilment_state` (`open`/`fulfilled`, default `open`; new take-now sales stamped `fulfilled` at checkout), `fulfilled_at`. `GET /pos/fulfilment-queue` (will-call/delivery/pickup open orders, overdue/due-today first, undated last), `POST /pos/orders/{id}/mark-fulfilled` (flips state + timestamp only — financial totals, status, and AR untouched), `POST /pos/orders/{id}/fulfilment` (set required-by/state). `FulfilmentQueueScreen` in `pos-desktop`; checkout accepts `required_by`.
+- **`#26` Delivery directions + ship-to addresses — done.** Migration `0035_ship_to_addresses` (both dialects): per-order temporary `ship_to_*` on `transactions` + saved `ship_to_*` on `customers`, distinct from billing/mailing address. Effective destination = order temp ship-to, else saved customer ship-to, else billing; packing slips / delivery paperwork print the effective ship-to while invoices and AR always use billing. `GET/POST /pos/customers/{id}/ship-to`, `GET /pos/orders/{id}/packing-slip`; checkout accepts a per-order ship-to; delivery view carries `ship_to`, `ship_to_source`, and an external map directions link-out built from address text (no maps SDK, no stored coordinates). Customer form + Deliveries screen + till ship-to entry in `pos-desktop`.
+- **Feature-parity recount:** **23 done / 2 partial (`#19` in-app email, `#23` tax-exempt groups) / 4 not started (`#12`, `#15`, `#28`, `#29`)** — 6 remaining of 29. Waves 8–9 not started; their migration labels renumbered `0033+` → `0036+`.
+- **Verification (Dec 19, 2026, local, integrated tree):** `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo check --workspace --all-targets` clean; `cargo test -p rp-reports` 46/46; Wave 7 edge integration tests 3/3 (`wave7_tax_remittance`, `wave7_return_reason_codes`, `wave7_fulfilment_ship_to` — RBAC, JSON/CSV reconciliation, reason-code rejection, voided/duplicate detection, queue ordering, mark-fulfilled, ship-to precedence); `pos-desktop` `npm run build` clean (tsc + Vite); float grep (`f32`/`f64`, comments included) clean across all `crates/*/src` except the pre-existing non-money `share_pct: f64` percentage in `rp-reports/src/dashboard.rs` (unchanged by Wave 7).
+- **Unverified:** live PostgreSQL (no PG server in the VM — migrations `0033`–`0035` and Wave 7 SQL are SQLite-verified only, same standing caveat as Waves 4–6); live UI (build/types verified, not visually exercised in a running app); **checkout does not honour customer tax exemption at the till** — `crates/rp-edge/src/pricing.rs` calls `compute_tax(rule, taxable, false)` unconditionally, so an exempt customer is still charged tax; the `#24` report surfaces this on its `EXEMPT` row rather than hiding it, but honouring exemption at checkout (and the `#23` group/expiry work) is a follow-up still needed; saved customer ship-to is not included in reference-snapshot sync (per-order ship-to syncs via the transaction payload; a saved customer ship-to edited on one node does not propagate by snapshot).
+- **Migrations:** `0033` return reason codes, `0034` order fulfilment queue, `0035` ship-to addresses (sqlite + postgres) — **next free is `0036`**.
+
 ---
 
 ### Wave 8 — Customer & Merchandising
 **Theme:** Revenue/UX enhancements with clear business decisions needed before implementation.
 
-#### 8. `#23` Tax-exempt groups — 🔄 Partial · Effort: M · Risk: Medium · Migration: Yes (`0033+`)
+#### 8. `#23` Tax-exempt groups — 🔄 Partial · Effort: M · Risk: Medium · Migration: Yes (`0036+`)
 - **Legacy:** `FrmMiscellaneousTaxExemptGroups`
 - **Gap:** Per-customer `tax_exempt_cert` + `tax_exempt_expires` and tax-skip logic exist in `rp-domain`; no group entity or expiry warning report.
 - **Scope:** Exempt-group table + membership, cert/expiry inherited or overridden per customer, upcoming-expiry warning report.
 - **Exit criteria:** Group member skips tax at till when cert is valid and resumes taxing (or warns) when expired.
 
-#### 9. `#15` Discount / loyalty cards — ⬜ Not started · Effort: M · Risk: Medium · Migration: Yes (`0033+`)
+#### 9. `#15` Discount / loyalty cards — ⬜ Not started · Effort: M · Risk: Medium · Migration: Yes (`0036+`)
 - **Legacy:** `FrmMiscellaneousDiscountCard`
 - **Gap:** Nothing exists. Must define stacking rules with price levels and promotions (`#5`).
 - **Open decisions (confirm before coding):**
@@ -149,7 +161,7 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 - **Scope:** Card table (`number`, `discount_pct`, optional `customer_id`, `active`), till scan/type entry, discount named on invoice.
 - **Exit criteria:** Active card applies deterministically through `price_lines`; inactive/expired card rejected; invoice names applied card discount.
 
-#### 10. `#28` Item prompts at the till — ⬜ Not started · Effort: M · Risk: Low · Migration: Yes (`0033+`)
+#### 10. `#28` Item prompts at the till — ⬜ Not started · Effort: M · Risk: Low · Migration: Yes (`0036+`)
 - **Legacy:** `FrmMiscellaneousPromptGroups`
 - **Gap:** Formulas exist, but nothing prompts at moment of sale (e.g., colour/formula prompt on tintable bases, note prompt on special items).
 - **Scope:** Prompt groups assigned to products/categories, till modal on add-to-cart, response persisted on line/invoice note.
@@ -205,14 +217,14 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 | 17 | Price-list matrix | ✅ Done | Wave 1 · PR #2 |
 | 18 | Daily price exception report | ✅ Done | Wave 5 · PR #16 · `0032` |
 | 19 | In-app email | 🔄 Partial | **Wave 8** (needs SMTP creds) |
-| 20 | Inventory transaction history | ✅ Done | Wave 6 · PR pending |
-| 21 | Order fulfilment queue | 🔄 Partial | **Wave 7** |
-| 22 | User log / audit trail | ✅ Done | Wave 6 · PR pending |
+| 20 | Inventory transaction history | ✅ Done | Wave 6 · PR #19 |
+| 21 | Order fulfilment queue | ✅ Done | Wave 7 · PR pending · `0034` |
+| 22 | User log / audit trail | ✅ Done | Wave 6 · PR #19 |
 | 23 | Tax-exempt groups | 🔄 Partial | **Wave 8** |
-| 24 | Eco-fee + tax remittance reports | 🔄 Partial | **Wave 7** |
-| 25 | Inventory valuation + stock status | ✅ Done | Wave 6 · PR pending |
-| 26 | Delivery directions + ship-to | ⬜ Not started | **Wave 7** |
-| 27 | Return reason codes + voided/duplicate reports | ⬜ Not started | **Wave 7** |
+| 24 | Eco-fee + tax remittance reports | ✅ Done | Wave 7 · PR pending |
+| 25 | Inventory valuation + stock status | ✅ Done | Wave 6 · PR #19 |
+| 26 | Delivery directions + ship-to | ✅ Done | Wave 7 · PR pending · `0035` |
+| 27 | Return reason codes + voided/duplicate reports | ✅ Done | Wave 7 · PR pending · `0033` |
 | 28 | Item prompts at the till | ⬜ Not started | **Wave 8** |
 | 29 | Same-store sales + new accounts | ⬜ Not started | **Wave 8** |
 

@@ -205,14 +205,36 @@ pub(super) async fn void_transaction(
     }))
 }
 
+/// Return body (Wave 7 #27): the reason pick plus the lines.
+/// A bare lines array (the pre-#27 shape) still parses so it can
+/// be rejected with the plain "return reason code is required"
+/// error instead of a deserialization failure.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ReturnTransactionRequest {
+    WithReason {
+        #[serde(default)]
+        reason_code_id: Option<Uuid>,
+        lines: Vec<ReturnLineInput>,
+    },
+    LinesOnly(Vec<ReturnLineInput>),
+}
+
 pub(super) async fn return_transaction(
     State(edge): State<Arc<Edge>>,
     Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
-    Json(lines): Json<Vec<ReturnLineInput>>,
+    Json(body): Json<ReturnTransactionRequest>,
 ) -> HandlerResult<CompletedSale> {
+    let (reason_code_id, lines) = match body {
+        ReturnTransactionRequest::WithReason {
+            reason_code_id,
+            lines,
+        } => (reason_code_id, lines),
+        ReturnTransactionRequest::LinesOnly(lines) => (None, lines),
+    };
     let sale = edge
-        .record_return_as(id, lines, Some(auth.user_id))
+        .record_return_as(id, lines, reason_code_id, Some(auth.user_id))
         .await
         .map_err(err_response)?;
     audit::record(
@@ -222,6 +244,9 @@ pub(super) async fn return_transaction(
                 "return_transaction_id": sale.transaction_id.to_string(),
                 "doc_number": sale.doc_number,
                 "grand_total": sale.grand_total.amount().to_string(),
+                "return_reason_code_id": sale
+                    .return_reason_code_id
+                    .map(|code_id| code_id.to_string()),
             }),
         ),
     )
