@@ -32,13 +32,20 @@ fn migrate_schema_applies_once_then_reports_up_to_date() {
     let first: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(first["status"], "migrated");
     assert_eq!(first["dialect"], "sqlite");
-    assert_eq!(
-        first["newly_applied"],
-        serde_json::json!([
-            1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33
-        ])
-    );
+    // Expected set derived from the migration files on disk, so adding
+    // a migration never breaks this test with a stale hardcoded list.
+    let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rp-db/migrations/sqlite");
+    let mut expected: Vec<i64> = std::fs::read_dir(&migrations_dir)
+        .expect("read sqlite migrations dir")
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.get(..4)?.parse::<i64>().ok()
+        })
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(first["newly_applied"], serde_json::json!(expected));
     // Second run, this time via DATABASE_URL: no changes, exit 0.
     let (code, stdout, stderr) = run_schema(&db, true);
     assert_eq!(code, 0, "{stderr}");
