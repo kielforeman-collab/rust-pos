@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { listStores, type Store } from '../api'
+import AuditLogPanel from './AuditLogPanel'
 import {
   createAdminServiceToken,
   createAdminUser,
@@ -38,7 +39,7 @@ import type {
   ReplicaStatus,
 } from '../backofficeApi'
 
-type AdminTab = 'store' | 'hardware' | 'users' | 'tokens' | 'backups'
+type AdminTab = 'store' | 'hardware' | 'users' | 'tokens' | 'backups' | 'audit'
 
 const ROLES = [
   'Cashier',
@@ -582,6 +583,7 @@ export default function AdminScreen({
               ['users', 'Staff & users'],
               ['tokens', 'Service tokens'],
               ['backups', 'Backups'],
+              ['audit', 'User log'],
             ] as [AdminTab, string][]
           ).map(([id, label]) => (
             <button
@@ -1717,6 +1719,19 @@ export default function AdminScreen({
           </>
         )
       )}
+      {tab === 'audit' &&
+        (!isAdmin ? (
+          <div className="screen-panel">
+            <h3>User log</h3>
+            <p className="screen-note">
+              Signed in as <strong>{userRole}</strong>. The audit trail requires the{' '}
+              <strong>Admin</strong> role.
+            </p>
+          </div>
+        ) : (
+          <AuditLogPanel onToast={onToast} />
+        ))}
+
     </section>
   )
 }

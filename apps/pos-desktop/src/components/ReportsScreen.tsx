@@ -1,7 +1,9 @@
 // Reports — operational & BI reports: daily usage, low stock,
 // PaintCare / Eco remittance (with CSV download), slow-moving stock,
 // credit-hold list, daily price exceptions, the sales reports set
-// (by rep / hour, top + lapsed customers), ad-hoc transaction
+// (by rep / hour, top + lapsed customers), inventory transaction
+// history (Wave 6 #20), inventory valuation + stock status
+// (Wave 6 #25), ad-hoc transaction
 // inquiry, scheduled email outbox, and accounting journal exports
 // (QuickBooks / Xero CSV + IIF) with queued-mail sending.
 
@@ -9,6 +11,10 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   getAccountingExport,
   getCreditHoldCsv,
+  getInventoryHistory,
+  getInventoryHistoryCsv,
+  getInventoryValuation,
+  getInventoryValuationCsv,
   getCreditHoldReport,
   getDailyUsageReport,
   getEcoRemittance,
@@ -34,12 +40,21 @@ import type {
   EcoRemittanceReport,
   EmailDelivery,
   InquiryRow,
+  InventoryHistoryReport,
+  InventoryMovementType,
+  InventoryValuationGroup,
+  InventoryValuationReport,
+  StockStatus,
   LowStockReport,
   PriceExceptionReport,
   SalesReports,
   SlowStockReport,
 } from '../backofficeTypes'
-import { fmtMoney, fmtQty } from '../types'
+import { listStores, searchProducts, type Store } from '../api'
+import { fmtMoney, fmtQty, type ProductSearchResult } from '../types'
+import InventoryHistoryTable, {
+  MOVEMENT_TYPE_LABELS,
+} from './InventoryHistoryTable'
 
 type ReportTab =
   | 'daily'
@@ -51,6 +66,8 @@ type ReportTab =
   | 'credit-hold'
   | 'price-exceptions'
   | 'sales-reports'
+  | 'inventory-history'
+  | 'inventory-valuation'
 
 const ACCOUNTING_JOURNALS: [AccountingJournal, string][] = [
   ['daily-sales', 'Daily sales'],
@@ -58,6 +75,12 @@ const ACCOUNTING_JOURNALS: [AccountingJournal, string][] = [
   ['ar-payments', 'AR payments'],
   ['cogs', 'COGS'],
 ]
+
+const STOCK_STATUS_LABELS: Record<StockStatus, string> = {
+  in_stock: 'In stock',
+  out_of_stock: 'Out of stock',
+  negative: 'Negative',
+}
 
 function today(): string {
   return new Date().toISOString().slice(0, 10)
@@ -115,7 +138,19 @@ export default function ReportsScreen({
   const [slowStock, setSlowStock] = useState<SlowStockReport | null>(null)
   const [creditHold, setCreditHold] = useState<CreditHoldReport | null>(null)
   const [priceExceptions, setPriceExceptions] = useState<PriceExceptionReport | null>(null)
+  // Inventory history filters (Wave 6 #20): store '' = all stores
+  // (defaults to the current store once known), product picked
+  // from search, movement type '' = all.
+  const [historyStoreId, setHistoryStoreId] = useState<string | null>(null)
+  const [stores, setStores] = useState<Store[]>([])
+  const [historyType, setHistoryType] = useState<'' | InventoryMovementType>('')
+  const [historyProduct, setHistoryProduct] = useState<ProductSearchResult | null>(null)
+  const [historyProductQ, setHistoryProductQ] = useState('')
+  const [historyProductResults, setHistoryProductResults] = useState<ProductSearchResult[]>([])
+  const [inventoryHistory, setInventoryHistory] = useState<InventoryHistoryReport | null>(null)
   const [salesReports, setSalesReports] = useState<SalesReports | null>(null)
+  const [valuation, setValuation] = useState<InventoryValuationReport | null>(null)
+  const [valuationStatus, setValuationStatus] = useState<'' | StockStatus>('')
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -245,6 +280,61 @@ export default function ReportsScreen({
     }
   }, [start, end, lapsedMonths, storeId])
 
+  const loadInventoryHistory = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setInventoryHistory(
+        await getInventoryHistory({
+          storeId: (historyStoreId ?? storeId) || undefined,
+          productId: historyProduct?.product_id,
+          from: start,
+          to: end,
+          movementType: historyType || undefined,
+        }),
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [historyStoreId, storeId, historyProduct, start, end, historyType])
+
+  const loadValuation = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setValuation(await getInventoryValuation({ storeId: storeId ?? undefined }))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [storeId])
+
+  // Store picker for the history tab; a failed list just leaves
+  // the current-store default.
+  useEffect(() => {
+    if (tab !== 'inventory-history' || stores.length > 0) return
+    listStores()
+      .then(setStores)
+      .catch(() => setStores([]))
+  }, [tab, stores.length])
+
+  // Debounced product search for the history product filter.
+  useEffect(() => {
+    if (!historyProductQ.trim()) {
+      setHistoryProductResults([])
+      return
+    }
+    const h = setTimeout(() => {
+      searchProducts({ q: historyProductQ.trim(), limit: 8 })
+        .then(setHistoryProductResults)
+        .catch(() => setHistoryProductResults([]))
+    }, 200)
+    return () => clearTimeout(h)
+  }, [historyProductQ])
+
   useEffect(() => {
     if (tab === 'daily') void loadDaily()
     else if (tab === 'eco') void loadEco()
@@ -253,6 +343,8 @@ export default function ReportsScreen({
     else if (tab === 'credit-hold') void loadCreditHold()
     else if (tab === 'price-exceptions') void loadPriceExceptions()
     else if (tab === 'sales-reports') void loadSalesReports()
+    else if (tab === 'inventory-history') void loadInventoryHistory()
+    else if (tab === 'inventory-valuation') void loadValuation()
     else void loadOutbox()
   }, [
     tab,
@@ -263,6 +355,8 @@ export default function ReportsScreen({
     loadCreditHold,
     loadPriceExceptions,
     loadSalesReports,
+    loadInventoryHistory,
+    loadValuation,
     loadOutbox,
   ])
 
@@ -330,6 +424,34 @@ export default function ReportsScreen({
       const to = salesReports?.to ?? end
       saveCsv(csv, `sales-reports-${from}-${to}.csv`)
       onToast('Sales reports CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  async function downloadInventoryHistoryCsv() {
+    setError(null)
+    try {
+      const csv = await getInventoryHistoryCsv({
+        storeId: (historyStoreId ?? storeId) || undefined,
+        productId: historyProduct?.product_id,
+        from: start,
+        to: end,
+        movementType: historyType || undefined,
+      })
+      saveCsv(csv, `inventory-history-${start}-${end}.csv`)
+      onToast('Inventory history CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  async function downloadValuationCsv() {
+    setError(null)
+    try {
+      const csv = await getInventoryValuationCsv({ storeId: storeId ?? undefined })
+      saveCsv(csv, 'inventory-valuation.csv')
+      onToast('Inventory valuation CSV downloaded.')
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -412,6 +534,8 @@ export default function ReportsScreen({
               ['credit-hold', 'Credit hold'],
               ['price-exceptions', 'Price exceptions'],
               ['sales-reports', 'Sales reports'],
+              ['inventory-history', 'Inventory history'],
+              ['inventory-valuation', 'Inventory valuation'],
               ['inquiry', 'Ad-hoc inquiry'],
               ['outbox', 'Email outbox'],
               ['accounting', 'Accounting export'],
@@ -980,7 +1104,7 @@ export default function ReportsScreen({
                         <td>{[r.email, r.phone].filter(Boolean).join(' · ') || '—'}</td>
                         <td>
                           {r.never_purchased ? (
-                            <span className="status-badge status-badge-at">Never purchased</span>
+                            <span className="status-badge status-badge-below">Never purchased</span>
                           ) : (
                             <span className="mono">{r.last_purchase_date ?? '—'}</span>
                           )}
@@ -991,6 +1115,315 @@ export default function ReportsScreen({
                   </tbody>
                 </table>
               )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'inventory-history' && (
+        <div className="screen-panel">
+          <h3>Inventory transaction history</h3>
+          <div className="screen-form-row">
+            <label>
+              From
+              <input
+                type="date"
+                className="screen-input"
+                value={start}
+                onChange={(e) => setStart(e.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                className="screen-input"
+                value={end}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+            </label>
+            <label>
+              Store
+              <select
+                className="screen-input"
+                value={historyStoreId ?? storeId ?? ''}
+                aria-label="Store"
+                onChange={(e) => setHistoryStoreId(e.target.value)}
+              >
+                <option value="">All stores</option>
+                {stores.map((store) => (
+                  <option key={store.id} value={store.id}>
+                    {store.code} — {store.name}
+                  </option>
+                ))}
+                {stores.length === 0 && storeId && (
+                  <option value={storeId}>Current store</option>
+                )}
+              </select>
+            </label>
+            <label>
+              Movement type
+              <select
+                className="screen-input"
+                value={historyType}
+                aria-label="Movement type"
+                onChange={(e) =>
+                  setHistoryType(e.target.value as '' | InventoryMovementType)
+                }
+              >
+                <option value="">All movements</option>
+                {MOVEMENT_TYPE_LABELS.map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="screen-btn screen-btn-primary"
+              disabled={loading}
+              onClick={() => void loadInventoryHistory()}
+            >
+              {loading ? 'Loading…' : 'Load'}
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={!inventoryHistory}
+              onClick={() => void downloadInventoryHistoryCsv()}
+            >
+              Download CSV
+            </button>
+          </div>
+          <div className="screen-form-row">
+            <label>
+              Product (optional)
+              <input
+                type="search"
+                className="screen-input"
+                value={historyProductQ}
+                placeholder="Search SKU or name…"
+                aria-label="Search product"
+                onChange={(e) => setHistoryProductQ(e.target.value)}
+              />
+            </label>
+            {historyProduct && (
+              <span className="screen-note-inline">
+                {historyProduct.sku} — {historyProduct.name}{' '}
+                <button
+                  type="button"
+                  className="screen-btn screen-btn-ghost"
+                  onClick={() => setHistoryProduct(null)}
+                >
+                  Clear product
+                </button>
+              </span>
+            )}
+          </div>
+          {historyProductQ.trim() && historyProductResults.length > 0 && (
+            <table className="screen-table screen-table-clickable">
+              <tbody>
+                {historyProductResults.map((r) => (
+                  <tr
+                    key={r.product_id}
+                    onClick={() => {
+                      setHistoryProduct(r)
+                      setHistoryProductQ('')
+                      setHistoryProductResults([])
+                    }}
+                  >
+                    <td className="mono">{r.sku}</td>
+                    <td>{r.name}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {!inventoryHistory ? (
+            <p className="screen-empty">No inventory history loaded.</p>
+          ) : (
+            <InventoryHistoryTable
+              report={inventoryHistory}
+              showProduct={!historyProduct}
+              showStore={(historyStoreId ?? storeId ?? '') === ''}
+            />
+          )}
+        </div>
+      )}
+
+      {tab === 'inventory-valuation' && (
+        <div className="screen-panel">
+          <h3>Inventory valuation &amp; stock status</h3>
+          <div className="screen-form-row">
+            <label>
+              Status
+              <select
+                className="screen-input"
+                value={valuationStatus}
+                aria-label="Stock status"
+                onChange={(e) => setValuationStatus(e.target.value as '' | StockStatus)}
+              >
+                <option value="">All statuses</option>
+                <option value="in_stock">In stock</option>
+                <option value="out_of_stock">Out of stock</option>
+                <option value="negative">Negative</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              className="screen-btn screen-btn-primary"
+              disabled={loading}
+              onClick={() => void loadValuation()}
+            >
+              {loading ? 'Loading…' : 'Load'}
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={!valuation}
+              onClick={() => void downloadValuationCsv()}
+            >
+              Download CSV
+            </button>
+          </div>
+          {!valuation ? (
+            <p className="screen-empty">No inventory valuation loaded.</p>
+          ) : (
+            <>
+              <p className="screen-meta">
+                {valuation.summary.row_count} product
+                {valuation.summary.row_count === 1 ? '' : 's'} with a stock balance of{' '}
+                {valuation.summary.total_products} in the catalog
+                {' · '}
+                {valuation.summary.in_stock_count} in stock
+                {' · '}
+                {valuation.summary.out_of_stock_count} out of stock
+                {' · '}
+                {valuation.summary.negative_count} negative
+                {' · '}
+                qty {fmtQty(valuation.summary.total_qty)}
+                {' · '}
+                cost {fmtMoney(valuation.summary.total_extended_cost)}
+                {' · '}
+                retail {fmtMoney(valuation.summary.total_extended_retail)}
+                {' · '}
+                potential margin {fmtMoney(valuation.summary.potential_margin)}
+              </p>
+              <div className="screen-split">
+                {(
+                  [
+                    ['By category', valuation.by_category],
+                    ['By vendor', valuation.by_vendor],
+                  ] as [string, InventoryValuationGroup[]][]
+                ).map(([label, groups]) => (
+                  <div key={label}>
+                    <h3>{label}</h3>
+                    {groups.length === 0 ? (
+                      <p className="screen-empty">Nothing to value.</p>
+                    ) : (
+                      <table className="screen-table">
+                        <thead>
+                          <tr>
+                            <th>{label === 'By category' ? 'Category' : 'Vendor'}</th>
+                            <th className="num">Products</th>
+                            <th className="num">Qty</th>
+                            <th className="num">Cost</th>
+                            <th className="num">Retail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {groups.map((g) => (
+                            <tr key={g.group}>
+                              <td>
+                                {g.group}
+                                {g.negative_count > 0 && (
+                                  <>
+                                    {' '}
+                                    <span className="status-badge status-badge-below">
+                                      {g.negative_count} negative
+                                    </span>
+                                  </>
+                                )}
+                              </td>
+                              <td className="num">{g.product_count}</td>
+                              <td className="num">{fmtQty(g.total_qty)}</td>
+                              <td className="num">{fmtMoney(g.extended_cost)}</td>
+                              <td className="num">{fmtMoney(g.extended_retail)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <h3>Stock status</h3>
+              {valuation.rows.filter(
+                (r) => valuationStatus === '' || r.status === valuationStatus,
+              ).length === 0 ? (
+                <p className="screen-empty">
+                  {valuation.rows.length === 0
+                    ? 'No stock balances at this store.'
+                    : `No ${STOCK_STATUS_LABELS[valuationStatus as StockStatus].toLowerCase()} lines.`}
+                </p>
+              ) : (
+                <table className="screen-table">
+                  <thead>
+                    <tr>
+                      <th>SKU</th>
+                      <th>Name</th>
+                      <th>Category</th>
+                      <th>Vendor</th>
+                      <th>Status</th>
+                      <th className="num">On hand</th>
+                      <th className="num">Committed</th>
+                      <th className="num">On order</th>
+                      <th className="num">In transit</th>
+                      <th className="num">Available</th>
+                      <th className="num">Unit cost</th>
+                      <th className="num">List</th>
+                      <th className="num">Extended cost</th>
+                      <th className="num">Extended retail</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {valuation.rows
+                      .filter((r) => valuationStatus === '' || r.status === valuationStatus)
+                      .map((r) => (
+                        <tr key={r.product_id}>
+                          <td className="mono">{r.sku}</td>
+                          <td>{r.name}</td>
+                          <td>{r.category ?? 'Uncategorized'}</td>
+                          <td>{r.vendor_name ?? 'No vendor'}</td>
+                          <td>
+                            {r.negative_stock ? (
+                              <span className="status-badge status-badge-below">Negative</span>
+                            ) : (
+                              STOCK_STATUS_LABELS[r.status]
+                            )}
+                          </td>
+                          <td className="num">{fmtQty(r.on_hand)}</td>
+                          <td className="num">{fmtQty(r.committed)}</td>
+                          <td className="num">{fmtQty(r.on_order)}</td>
+                          <td className="num">{fmtQty(r.in_transit)}</td>
+                          <td className="num">{fmtQty(r.available)}</td>
+                          <td className="num">{fmtMoney(r.unit_cost)}</td>
+                          <td className="num">{fmtMoney(r.list_price)}</td>
+                          <td className="num">{fmtMoney(r.extended_cost)}</td>
+                          <td className="num">{fmtMoney(r.extended_retail)}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              )}
+              <p className="screen-meta">
+                Valued at on-hand × average cost and on-hand × list price for the current
+                store. Negative lines are valued with their sign, never clamped — they
+                usually mean a sale posted before its receipt or a count still owed.
+                Products with no stock balance anywhere are counted in the catalog total
+                but not listed. The CSV carries a TOTAL row matching these totals.
+              </p>
             </>
           )}
         </div>

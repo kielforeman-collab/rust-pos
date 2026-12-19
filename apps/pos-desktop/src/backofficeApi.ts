@@ -11,6 +11,7 @@ import {
 } from './auth'
 import type {
   AdminUserSummary,
+  AuditLogEntry,
   Appointment,
   BarcodeLabelsRequest,
   BarcodeLabelsResponse,
@@ -36,6 +37,9 @@ import type {
   HardwareSettingsResponse,
   HqSyncConflict,
   InquiryRow,
+  InventoryHistoryReport,
+  InventoryMovementType,
+  InventoryValuationReport,
   IntakeResponse,
   LapsedReport,
   LowStockReport,
@@ -602,6 +606,59 @@ export async function getSalesReportsCsv(params: {
   return httpText(`/bi/sales-reports?${q}`)
 }
 
+// Inventory transaction history (Wave 6 #20): all filters optional —
+// no storeId is every store, no from/to is the full history (the
+// product drawer sends productId + storeId only).
+export interface InventoryHistoryParams {
+  storeId?: string
+  productId?: string
+  from?: string
+  to?: string
+  movementType?: InventoryMovementType
+}
+
+function inventoryHistoryQuery(params: InventoryHistoryParams, csv: boolean): URLSearchParams {
+  const q = new URLSearchParams()
+  if (csv) q.set('format', 'csv')
+  if (params.storeId) q.set('store_id', params.storeId)
+  if (params.productId) q.set('product_id', params.productId)
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.movementType) q.set('movement_type', params.movementType)
+  return q
+}
+
+export async function getInventoryHistory(
+  params: InventoryHistoryParams,
+): Promise<InventoryHistoryReport> {
+  return http(`/inventory/history?${inventoryHistoryQuery(params, false)}`)
+}
+
+export async function getInventoryHistoryCsv(
+  params: InventoryHistoryParams,
+): Promise<string> {
+  return httpText(`/inventory/history?${inventoryHistoryQuery(params, true)}`)
+}
+
+// Inventory valuation + stock status (Wave 6 #25): one store's balances
+// valued at cost and list, grouped by category/vendor, negative stock
+// flagged. ReportView-gated server-side (it exposes cost).
+export async function getInventoryValuation(params: {
+  storeId?: string
+}): Promise<InventoryValuationReport> {
+  const q = new URLSearchParams()
+  if (params.storeId) q.set('store_id', params.storeId)
+  return http(`/bi/inventory-valuation?${q}`)
+}
+
+export async function getInventoryValuationCsv(params: {
+  storeId?: string
+}): Promise<string> {
+  const q = new URLSearchParams({ format: 'csv' })
+  if (params.storeId) q.set('store_id', params.storeId)
+  return httpText(`/bi/inventory-valuation?${q}`)
+}
+
 export async function getEcoRemittanceCsv(start: string, end: string): Promise<string> {
   const q = new URLSearchParams({ start, end, format: 'csv' })
   const res = await fetch(await apiUrl(`/bi/eco?${q}`), {
@@ -938,4 +995,27 @@ export interface HardwareDiagnosticsReport {
 
 export async function runHardwareDiagnostics(scannerSamples: string[]): Promise<HardwareDiagnosticsReport> {
   return http<HardwareDiagnosticsReport>('/pos/hardware/diagnostics', { scanner_samples: scannerSamples })
+}
+
+// User log / audit trail viewer (Wave 6 #22): Admin only server-side
+// (Cashier/Manager get 403). Dates are YYYY-MM-DD whole UTC days,
+// `to` inclusive; omitted filters match everything, newest first.
+export async function getAuditLogs(params: {
+  actorUserId?: string
+  action?: string
+  entityType?: string
+  entityId?: string
+  from?: string
+  to?: string
+  limit?: number
+}): Promise<AuditLogEntry[]> {
+  const q = new URLSearchParams()
+  if (params.actorUserId) q.set('actor_user_id', params.actorUserId)
+  if (params.action) q.set('action', params.action)
+  if (params.entityType) q.set('entity_type', params.entityType)
+  if (params.entityId) q.set('entity_id', params.entityId)
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.limit !== undefined) q.set('limit', String(params.limit))
+  return http(`/admin/audit-logs?${q}`)
 }

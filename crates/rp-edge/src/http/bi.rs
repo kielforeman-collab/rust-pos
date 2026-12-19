@@ -461,3 +461,134 @@ pub(super) async fn bi_sales_reports(
             .unwrap()),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct InventoryHistoryQuery {
+    pub store_id: Option<Uuid>,
+    pub product_id: Option<Uuid>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub movement_type: Option<String>,
+    pub format: Option<String>,
+}
+
+/// An optional `YYYY-MM-DD` query date: omitted stays omitted
+/// (unbounded), malformed is a 400.
+fn bi_optional_date(
+    label: &str,
+    text: &Option<String>,
+) -> Result<Option<NaiveDate>, (StatusCode, Json<ErrorResponse>)> {
+    match text {
+        None => Ok(None),
+        Some(text) => NaiveDate::from_str(text)
+            .map(Some)
+            .map_err(|_| bad_request(format!("{label} must be YYYY-MM-DD, got {text:?}"))),
+    }
+}
+
+/// `GET /inventory/history?store_id=&product_id=&from=&to=&movement_type=`
+/// — inventory transaction history (Wave 6 #20): every
+/// append-only-ledger movement (receipt / sale / transfer /
+/// adjustment, plus return / order / migration / other) with
+/// clerk, reason, signed qty delta and the exact running
+/// on-hand balance per (store, product), oldest first. All
+/// filters optional: no `store_id` is every store, no dates is
+/// the full history (the product drawer sends `product_id` +
+/// `store_id` only; the Reports view sends a date range).
+/// `movement_type` takes a category (`receipt`, `sale`,
+/// `transfer`, `adjustment`, …) or a raw ledger `reason_type`
+/// alias (`po_receive`, `count_adj`); unknown values are a 400.
+/// `format=csv` downloads the same rows as CSV. Gated
+/// `InventoryView` **or** `ReportView` in the router — the
+/// drawer is an inventory screen, the report is a report.
+pub(super) async fn inventory_history(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<InventoryHistoryQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let from = bi_optional_date("from", &query.from)?;
+    let to = bi_optional_date("to", &query.to)?;
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(bad_request(format!("from {from} is after to {to}")));
+        }
+    }
+    let movement_type = match &query.movement_type {
+        None => None,
+        Some(text) => Some(
+            rp_reports::InventoryMovementType::parse(text)
+                .map_err(|err| bad_request(err.to_string()))?,
+        ),
+    };
+    let report = edge
+        .inventory_history_report(&rp_reports::InventoryHistoryFilter {
+            store_id: query.store_id,
+            product_id: query.product_id,
+            from,
+            to,
+            movement_type,
+        })
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_inventory_history_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    "attachment; filename=\"inventory-history.csv\"",
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BiInventoryValuationQuery {
+    pub store_id: Option<Uuid>,
+    pub format: Option<String>,
+}
+
+/// `GET /bi/inventory-valuation?store_id=` — inventory
+/// valuation + stock status for one store (Wave 6 #25):
+/// on-hand balances valued at cost (`avg_cost`) and at list
+/// price, grouped by category/vendor, negative-stock lines
+/// flagged, summary totals. `format=csv` downloads the listing
+/// as CSV with a `TOTAL` row instead of JSON. Gated
+/// `ReportView` with the other BI reports — valuation exposes
+/// cost, so it is not an inventory-floor screen.
+pub(super) async fn bi_inventory_valuation(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiInventoryValuationQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let report = edge
+        .inventory_valuation_report(store_or_default(&edge, query.store_id))
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_inventory_valuation_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    "attachment; filename=\"inventory-valuation.csv\"",
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}

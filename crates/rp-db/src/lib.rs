@@ -87,6 +87,7 @@
 //! `physical_counts`) are still enforced in SQLite.
 
 pub mod ar;
+pub mod audit;
 pub mod auth;
 pub mod codec;
 pub mod crm;
@@ -110,6 +111,10 @@ pub mod transactions;
 pub mod vendors;
 
 pub use ar::*;
+pub use audit::{
+    AuditLogEntry, AuditLogFilter, NewAuditLog, insert_audit_log_exec, list_audit_logs,
+    record_audit_log,
+};
 pub use auth::*;
 pub use crm::*;
 pub use crm_reports::*;

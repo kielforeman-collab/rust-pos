@@ -12,7 +12,8 @@ use rp_auth::OverrideCredential;
 use rp_auth_http::{
     AuthSession, LoginResponse, LogoutResponse, OverrideVerifyResponse, SetupRequest,
     SetupStatusResponse, clear_session_and_csrf_cookies, generate_csrf_token, login_error,
-    set_session_and_csrf_cookies, setup_admin_response, setup_status_response,
+    presented_session_token, set_session_and_csrf_cookies, setup_admin_response,
+    setup_status_response,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -192,6 +193,7 @@ pub(super) async fn edge_logout(
 
 pub(super) async fn edge_override_verify(
     State(edge): State<Arc<Edge>>,
+    headers: HeaderMap,
     Json(body): Json<EdgeOverrideVerifyRequest>,
 ) -> AuthResult<OverrideVerifyResponse> {
     if body.reason_code.trim().is_empty() {
@@ -214,10 +216,28 @@ pub(super) async fn edge_override_verify(
     let user = rp_db::get_user_by_id(edge.pool(), user_id)
         .await
         .map_err(|_| login_error(rp_auth::AuthError::InvalidCredentials))?;
-    rp_db::verify_manager_override(edge.pool(), &user.email, &OverrideCredential::Pin(body.pin))
-        .await
-        .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
-        .map_err(login_error)
+    // Wave 6 #22 audit actor: the signed-in session user who
+    // asked for the override, resolved from the presented token
+    // (the route itself stays public — a manager can approve at
+    // a locked till). A body-supplied actor id is never read;
+    // with no live session the verified approver is the actor.
+    let actor_user_id = match presented_session_token(&headers) {
+        Some(token) => rp_db::validate_session_token(edge.pool(), &token)
+            .await
+            .ok()
+            .map(|session| session.user_id),
+        None => None,
+    };
+    rp_db::verify_manager_override(
+        edge.pool(),
+        &user.email,
+        &OverrideCredential::Pin(body.pin),
+        &body.reason_code,
+        actor_user_id,
+    )
+    .await
+    .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
+    .map_err(login_error)
 }
 
 // --- account theme preference (shared themes) --------------------------

@@ -21,6 +21,15 @@
 //! * [`credit_hold_report`] — every customer on credit hold
 //!   (Wave 4 #16), ledger-sum balance plus allocation-aware
 //!   overdue / aging (JSON + [`render_credit_hold_csv`]).
+//! * [`inventory_history_report`] — Wave 6 #20: every
+//!   `inventory_ledger` movement (receipt / sale / transfer /
+//!   adjustment) with exact running on-hand balance, clerk,
+//!   reason and CSV ([`render_inventory_history_csv`]).
+//! * [`inventory_valuation_report`] — Wave 6 #25: stock
+//!   valuation (on-hand × `avg_cost` and × list price) grouped
+//!   by category/vendor, negative-stock flags, stock status
+//!   and CSV with a `TOTAL` row
+//!   ([`render_inventory_valuation_csv`]).
 //! * [`eco_remittance_report`] — Phase 6: PaintCare/eco-fee
 //!   remittance by jurisdiction (JSON + [`render_eco_csv`]).
 //! * [`deliver_to_outbox`] — Phase 6: scheduled email delivery
@@ -51,6 +60,8 @@ pub mod daily;
 pub mod dashboard;
 pub mod eco;
 pub mod error;
+pub mod inventory_history;
+pub mod inventory_valuation;
 pub mod kpi;
 pub mod low_stock;
 pub mod outbox;
@@ -69,6 +80,15 @@ pub use dashboard::{
 };
 pub use eco::{EcoJurisdictionRow, EcoRemittanceReport, eco_remittance_report, render_eco_csv};
 pub use error::ReportError;
+pub use inventory_history::{
+    InventoryHistoryFilter, InventoryHistoryReport, InventoryHistoryRow, InventoryHistorySummary,
+    InventoryMovementType, inventory_history_report, render_inventory_history_csv,
+};
+pub use inventory_valuation::{
+    InventoryValuationGroup, InventoryValuationReport, InventoryValuationRow,
+    InventoryValuationSummary, StockStatus, inventory_valuation_report,
+    render_inventory_valuation_csv,
+};
 pub use kpi::{
     AdHocInquiry, FormulaColorUsage, FormulaUsage, InquiryRow, KpiDashboard, KpiInventory,
     KpiMargin, KpiSales, kpi_dashboard, render_kpi_dashboard_pdf, render_kpi_dashboard_typst,

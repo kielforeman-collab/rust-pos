@@ -343,6 +343,7 @@ customers' AR summaries through the unscoped staff AR routes).
 | `POST /pos/commission/pay` | `ArPayment` | Record a commission payment; never more than the period's unpaid balance |
 | `POST /pos/inventory/import` | `PricingManage` | GUI product import (Manager/Admin only — Warehouse holds `InventoryAdjust` but not this); rows are parsed in the browser, posted as JSON, upserted by SKU |
 | `GET /inventory/balances`, `/inventory/reorder-points`, `/inventory/min-max-levels`, `/inventory/transfers`, `/inventory/counts`, `/inventory/shelf-tags`, `/purchasing/orders`, `/vendors`, `/vendors/{id}` | `InventoryView` | |
+| `GET /inventory/history` | `InventoryView` **or** `ReportView` | Inventory transaction history (Wave 6 #20): product-drawer tab + Reports view share the one read-only endpoint; Cashier holds neither and gets 403 |
 | `POST /inventory/labels/preview` | `InventoryView` | Expand a barcode-label run into per-label ZPL for the Avery 5160 sheet (read-only expansion, no printer touched) |
 | `POST /inventory/labels/print` | `InventoryAdjust` | Send the expanded run's ZPL to the configured ZPL label printer; 503 when none is configured |
 | `POST /inventory/reorder-points`, `/inventory/reorder-points/bulk`, `/inventory/transfers*`, `/inventory/counts*` | `InventoryAdjust` | Includes transfer ship/receive, count scan/reconcile |
@@ -359,6 +360,7 @@ customers' AR summaries through the unscoped staff AR routes).
 | `POST /scheduling/templates`, `/scheduling/shifts`, `/scheduling/shifts/{id}/status` | `SchedulingManage` | Manager/Admin only |
 | `GET /pos/sync/dead-letters`, `POST /pos/sync/dead-letters/{id}/requeue\|dismiss`, `GET /admin/store` | `SyncIngest` | Manager/Admin only — dead-letter queue triage (F8) and read-only store/tax profile |
 | `POST /admin/store` | `SystemAdmin` | Admin only — update store profile, currency, timezone, and tax/eco-fee jurisdiction |
+| `GET /admin/audit-logs` | `SystemAdmin` | Admin only — user log / audit trail viewer (Wave 6 #22), filterable by actor/action/entity/date range; choke points append rows with the session actor, never a body-supplied id |
 | `GET/POST /admin/users`, `POST /admin/users/{id}`, `POST /admin/users/{id}/revoke-sessions` | `UserManage` | Admin only — staff/portal account CRUD, password/PIN/badge rotation, session revocation (hashes never returned; self-deactivate/self-demote rejected) |
 | `GET/POST /admin/service-tokens`, `POST /admin/service-tokens/{id}/revoke` | `UserManage` | Admin only — issue, list (metadata only), and revoke store `rss_` sync tokens |
 | `GET /ws/v1/store/{store_id}` | any live session | `?token=` accepted (browsers cannot set WS headers) |
