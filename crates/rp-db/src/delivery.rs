@@ -273,7 +273,21 @@ pub async fn close_out_delivery(
     // Auto-close the linked order (only when it is still open).
     if let Some(transaction_id) = row.transaction_id {
         sqlx::query(
-            "UPDATE transactions SET status = 'completed', completed_at = $1 WHERE id = $2 AND status IN ('open', 'parked')",
+            "UPDATE transactions SET status = 'completed', completed_at = $1, \
+             fulfilment_state = 'fulfilled', fulfilled_at = $1 \
+             WHERE id = $2 AND status IN ('open', 'parked')",
+        )
+        .bind(dt_str(at))
+        .bind(uuid_str(transaction_id))
+        .execute(&mut *tx)
+        .await?;
+    }
+    // A delivered order leaves the fulfilment queue (#21)
+    // even when the sale itself was already completed.
+    if let Some(transaction_id) = row.transaction_id {
+        sqlx::query(
+            "UPDATE transactions SET fulfilment_state = 'fulfilled', fulfilled_at = $1 \
+             WHERE id = $2 AND fulfilment_state = 'open'",
         )
         .bind(dt_str(at))
         .bind(uuid_str(transaction_id))
@@ -362,7 +376,34 @@ pub async fn render_and_store_packing_slip(
         },
         None => "Customer".to_string(),
     };
-    let address_lines = address_lines_from_json(&delivery.address_json);
+    // Ship-to (#26): the linked order's effective destination
+    // (temp ship-to, else saved customer ship-to) prints on the
+    // packing slip ahead of the delivery row's own address
+    // JSON. A billing-only fallback does not override the
+    // delivery address the dispatcher entered.
+    let ship_to = match delivery.transaction_id {
+        Some(transaction_id) => match crate::effective_ship_to(pool, transaction_id).await {
+            Ok((Some(address), source)) if source != "billing" => Some(address),
+            _ => None,
+        },
+        None => match delivery.customer_id {
+            Some(customer_id) => crate::get_customer_ship_to(pool, customer_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        },
+    };
+    let (customer_name, address_lines) = match &ship_to {
+        Some(address) => (
+            address.name.clone().unwrap_or(customer_name),
+            address.lines(),
+        ),
+        None => (
+            customer_name,
+            address_lines_from_json(&delivery.address_json),
+        ),
+    };
     let mut slip = PackingSlip::new(
         delivery_id,
         store_name,

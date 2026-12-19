@@ -5,7 +5,7 @@
 //! for the local HTTP API as well as the Rust API (`SaleInput` is the
 //! `POST /pos/transactions` body verbatim).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rp_domain::{Currency, Money};
 use rp_payments::SurchargeRule;
 use rust_decimal::Decimal;
@@ -148,6 +148,23 @@ pub struct SaleInput {
     /// Holds, quotes and layaways ignore it.
     #[serde(default)]
     pub signature: Option<SaleSignatureInput>,
+    /// Till fulfilment pick (Wave 7 #21): `take_now` (default,
+    /// also `counter`), `will_call`, `delivery` or `pickup`.
+    /// Will-call / delivery / pickup sales enter the open
+    /// fulfilment queue; take-now sales never do.
+    #[serde(default)]
+    pub fulfilment_mode: Option<String>,
+    /// Date a will-call / delivery order is required by
+    /// (Wave 7 #21). `None` = no date promised; undated orders
+    /// sort after dated ones in the queue.
+    #[serde(default)]
+    pub required_by: Option<NaiveDate>,
+    /// Temporary per-order ship-to (Wave 7 #26): where this
+    /// order goes when it differs from the customer's saved
+    /// ship-to / billing address. Prints on the packing slip;
+    /// billing on the invoice / AR is untouched.
+    #[serde(default)]
+    pub ship_to: Option<rp_db::ShipToAddress>,
 }
 
 /// One returned line: a quantity of a product from the original sale.
@@ -172,6 +189,21 @@ pub struct CompletedSale {
     /// False when no printer was configured (the sale still succeeds)
     /// or the printer failed; true when the receipt printed.
     pub receipt_printed: bool,
+    /// The return reason code picked for this document (Wave 7
+    /// #27); `None` on sales. Returns always carry one — the
+    /// return path rejects a missing/inactive pick.
+    #[serde(default)]
+    pub return_reason_code_id: Option<Uuid>,
+    /// Stored fulfilment mode (Wave 7 #21): `counter` for
+    /// take-now, else `will_call` / `delivery` / `pickup`.
+    #[serde(default)]
+    pub fulfilment_mode: Option<String>,
+    /// Required-by date stamped on the order, when given.
+    #[serde(default)]
+    pub required_by: Option<NaiveDate>,
+    /// `open` (queued) | `fulfilled` (take-now, or marked).
+    #[serde(default)]
+    pub fulfilment_state: Option<String>,
 }
 
 /// One priced line in a [`PricePreview`].

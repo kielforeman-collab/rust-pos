@@ -549,6 +549,9 @@ fn sale_input(qty: &str, tender: TenderKind, customer: Option<Uuid>) -> SaleInpu
         }],
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
         job_name: None,
         price_level_id: None,
     }

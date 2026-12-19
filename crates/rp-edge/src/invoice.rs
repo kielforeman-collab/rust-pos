@@ -151,6 +151,19 @@ pub struct InvoiceView {
     pub job_name: Option<String>,
     pub po_number: Option<String>,
     pub fulfilment_mode: String,
+    /// Required-by date for a will-call / delivery order
+    /// (Wave 7 #21); `None` when no date was promised.
+    #[serde(default)]
+    pub required_by: Option<chrono::NaiveDate>,
+    /// Effective ship-to destination (Wave 7 #26: temp →
+    /// saved → billing). Shown on the invoice as "Ship to"
+    /// only when it differs from billing; the packing slip
+    /// always prints it as the destination.
+    #[serde(default)]
+    pub ship_to: Option<rp_db::ShipToAddress>,
+    /// `temp` | `saved` | `billing` | `none`.
+    #[serde(default)]
+    pub ship_to_source: String,
     pub lines: Vec<InvoiceLine>,
     pub tenders: Vec<InvoiceTender>,
     pub totals: InvoiceTotals,
@@ -169,6 +182,11 @@ pub struct InvoiceCustomer {
     pub email: Option<String>,
     pub phone: Option<String>,
     pub payment_terms: String,
+    /// Billing / mailing address — the invoice and AR
+    /// address, preserved exactly as stored however the
+    /// order's ship-to is set (Wave 7 #26).
+    #[serde(default)]
+    pub billing_address: Option<rp_db::ShipToAddress>,
 }
 
 /// Split a stored BC tax total into GST (5%) and PST (7%): GST is
@@ -299,6 +317,8 @@ impl Edge {
             });
 
         let notes = self.invoice_note_views(id).await?;
+        let fulfilment = rp_db::get_transaction_fulfilment(self.pool(), id).await?;
+        let (ship_to, ship_to_source) = rp_db::effective_ship_to(self.pool(), id).await?;
 
         Ok(InvoiceView {
             id,
@@ -321,6 +341,20 @@ impl Edge {
                     email: customer.email.clone(),
                     phone: customer.phone.clone(),
                     payment_terms: customer.payment_terms.clone(),
+                    billing_address: {
+                        let billing = rp_db::ShipToAddress {
+                            name: None,
+                            address_line1: customer.address_line1.clone(),
+                            address_line2: customer.address_line2.clone(),
+                            city: customer.city.clone(),
+                            province: customer.province.clone(),
+                            postal_code: customer.postal_code.clone(),
+                            phone: None,
+                            instructions: None,
+                        }
+                        .normalized();
+                        billing.is_present().then_some(billing)
+                    },
                 },
                 None => InvoiceCustomer {
                     name: None,
@@ -328,11 +362,15 @@ impl Edge {
                     email: None,
                     phone: None,
                     payment_terms: "NET30".to_string(),
+                    billing_address: None,
                 },
             },
             job_name: tx.job_name.clone(),
             po_number: tx.po_number.clone(),
             fulfilment_mode: tx.fulfillment_mode.clone(),
+            required_by: fulfilment.required_by,
+            ship_to,
+            ship_to_source,
             lines: invoice_lines,
             tenders,
             totals: InvoiceTotals {

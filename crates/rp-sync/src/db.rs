@@ -346,6 +346,41 @@ impl DbHq {
                     .await
                     .map_err(db_err)?;
             }
+            // Return reason pick (Wave 7 #27): stamp it when the
+            // payload carries one. Idempotent, so a same-content
+            // re-send also backfills a row stored before the
+            // field existed. No FK on the column, so a code row
+            // that has not synced yet cannot block ingest.
+            if let Some(reason_code_id) = payload_opt_uuid(&entry.payload, "return_reason_code_id")
+            {
+                rp_db::set_transaction_return_reason_code(&mut **tx, candidate.id, reason_code_id)
+                    .await
+                    .map_err(db_err)?;
+            }
+            // Fulfilment + temp ship-to (Wave 7 #21/#26): stamp
+            // when the payload carries them, same idempotent
+            // backfill rule as the return reason above. Older
+            // payloads without the keys leave the defaults
+            // (required_by NULL, state open, no temp ship-to).
+            if entry.payload.get("fulfilment_state").is_some()
+                || entry.payload.get("ship_to").is_some()
+            {
+                let state = payload_str(&entry.payload, "fulfilment_state").unwrap_or("open");
+                let ship_to: Option<rp_db::ShipToAddress> = entry
+                    .payload
+                    .get("ship_to")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                rp_db::set_transaction_fulfilment_exec(
+                    &mut **tx,
+                    candidate.id,
+                    payload_opt_date(&entry.payload, "required_by"),
+                    state,
+                    None,
+                    ship_to.as_ref(),
+                )
+                .await
+                .map_err(db_err)?;
+            }
             report.applied += 1;
         } else {
             report.duplicates += 1;
@@ -744,7 +779,9 @@ fn transaction_from_payload(
         pos_fee_total: payload_decimal(payload, "pos_fee_total")?,
         grand_total: payload_decimal(payload, "grand_total")?,
         deposit_paid: payload_decimal(payload, "deposit_paid").unwrap_or(Decimal::ZERO),
-        fulfillment_mode: "counter".to_string(),
+        fulfillment_mode: payload_str(payload, "fulfillment_mode")
+            .unwrap_or("counter")
+            .to_string(),
         scheduled_at: None,
         completed_at: if status == "completed" {
             Some(entry.created_at)

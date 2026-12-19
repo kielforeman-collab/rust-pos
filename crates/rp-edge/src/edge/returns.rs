@@ -1,5 +1,8 @@
 //! Sale returns: inventory, AR, and card-provider refund reversal with
-//! outbox recording.
+//! outbox recording. Every return must pick an active return
+//! reason code (Wave 7 #27, migration `0033`); the pick is
+//! validated before any refund is issued and stamped on the
+//! return transaction.
 
 use chrono::Utc;
 use rp_db::DbError;
@@ -24,13 +27,17 @@ impl Edge {
     /// Record a return against a completed sale: negative-qty lines
     /// reversing inventory, AR credit memo when originally charged,
     /// and card provider refund via the default payment provider when
-    /// the original sale was paid by card.
+    /// the original sale was paid by card. `reason_code_id` is the
+    /// required reason pick (Wave 7 #27): `None`, an unknown code,
+    /// or a retired code is rejected before any money moves.
     pub async fn record_return(
         &self,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
-        self.record_return_as(original_tx_id, lines, None).await
+        self.record_return_as(original_tx_id, lines, reason_code_id, None)
+            .await
     }
 
     /// Same as [`Edge::record_return`], stamping the signed-in
@@ -40,11 +47,18 @@ impl Edge {
         &self,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
         let provider = self.default_provider();
-        self.record_return_inner(original_tx_id, lines, provider.as_deref(), cashier_id)
-            .await
+        self.record_return_inner(
+            original_tx_id,
+            lines,
+            reason_code_id,
+            provider.as_deref(),
+            cashier_id,
+        )
+        .await
     }
 
     /// Record a return using an explicit [`PaymentProvider`] (useful
@@ -53,20 +67,31 @@ impl Edge {
         &self,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
         provider: &dyn PaymentProvider,
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
-        self.record_return_inner(original_tx_id, lines, Some(provider), cashier_id)
-            .await
+        self.record_return_inner(
+            original_tx_id,
+            lines,
+            reason_code_id,
+            Some(provider),
+            cashier_id,
+        )
+        .await
     }
 
     async fn record_return_inner(
         &self,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
         provider: Option<&dyn PaymentProvider>,
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
+        // Reason pick first: a rejected return must not reach the
+        // card-refund step below.
+        let reason_code = self.require_return_reason_code(reason_code_id).await?;
         if lines.is_empty() {
             return Err(EdgeError::InvalidInput("return has no lines".to_string()));
         }
@@ -222,6 +247,7 @@ impl Edge {
 
         let mut db_tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
         rp_db::insert_transaction(&mut *db_tx, &transaction).await?;
+        rp_db::set_transaction_return_reason_code(&mut *db_tx, tx_id, reason_code.id).await?;
         let mut outbox_entries: Vec<OutboxEntry> = Vec::new();
         for (index, line) in priced.iter().enumerate() {
             rp_db::insert_transaction_line(
@@ -369,6 +395,8 @@ impl Edge {
                 "eco_fee_total": eco_fee_total.amount().to_string(),
                 "pos_fee_total": "0.0000",
                 "grand_total": grand_total.amount().to_string(),
+                "return_reason_code_id": reason_code.id.to_string(),
+                "return_reason_code": reason_code.code.clone(),
             }),
         ));
         for entry in &outbox_entries {
@@ -407,6 +435,8 @@ impl Edge {
                 "doc_number": doc_number,
                 "doc_type": "return",
                 "grand_total": grand_total.amount().to_string(),
+                "return_reason_code_id": reason_code.id.to_string(),
+                "return_reason_code": reason_code.code.clone(),
             })
             .to_string(),
         );
@@ -421,6 +451,10 @@ impl Edge {
             change_due: zero,
             payments: refund_payments,
             receipt_printed,
+            return_reason_code_id: Some(reason_code.id),
+            fulfilment_mode: None,
+            required_by: None,
+            fulfilment_state: None,
         })
     }
 }

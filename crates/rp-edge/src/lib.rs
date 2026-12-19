@@ -49,6 +49,7 @@ pub mod delivery;
 pub mod edge;
 pub mod edi;
 pub mod error;
+pub mod fulfilment;
 pub mod http;
 pub mod hw;
 pub mod inventory;
@@ -57,6 +58,7 @@ pub mod payments;
 pub mod portal;
 pub mod pricing;
 pub mod promotions;
+pub mod return_reason_codes;
 pub mod scheduling;
 pub mod spiffs;
 pub mod till_closeout;
@@ -82,6 +84,9 @@ pub use edi::{
     MarkPriceApplicationAppliedRequest, SendPoRequest, SendPoResponse,
 };
 pub use error::EdgeError;
+pub use fulfilment::{
+    FulfilmentQueueEntry, OrderFulfilmentView, OrderPackingSlipView, UpdateOrderFulfilmentRequest,
+};
 pub use hw::{
     MockPrinter, PaymentSummary, Printer, ReceiptBuilder, ReceiptData, ReceiptLine, TcpPrinter,
     drawer_kick_bytes,
@@ -109,6 +114,7 @@ pub use payments::{
 };
 pub use portal::{BopisOrderResponse, BopisOrderView, PortalCustomerView, PortalReorderResponse};
 pub use promotions::{CreatePromotionRequest, UpdatePromotionRequest};
+pub use return_reason_codes::{CreateReturnReasonCodeRequest, UpdateReturnReasonCodeRequest};
 pub use rp_ar::{CollectionsEntry, FinanceChargePosted, Statement};
 pub use rp_db::models::TillSession;
 pub use rp_edi::{

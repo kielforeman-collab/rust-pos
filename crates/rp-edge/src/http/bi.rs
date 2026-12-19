@@ -255,6 +255,46 @@ pub(super) async fn bi_eco(
     }
 }
 
+/// `GET /bi/tax-remittance?start=&end=` — tax remittance by
+/// jurisdiction/tax code (Wave 7 #24; defaults to the month to
+/// date, like eco). `format=csv` downloads the same rows as CSV
+/// with a `TOTAL` row instead of JSON. Gated `ReportView` with
+/// the other BI reports in the router.
+pub(super) async fn bi_tax_remittance(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiEcoQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let (start, end) = bi_range(&query.start, &query.end, month_start, today)?;
+    if start > end {
+        return Err(bad_request(format!("start {start} is after end {end}")));
+    }
+    let report = edge
+        .tax_remittance(start, end)
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_tax_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    format!("attachment; filename=\"tax-remittance-{start}-{end}.csv\""),
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}
+
 pub(super) async fn bi_inquiry(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiInquiryQuery>,

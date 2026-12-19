@@ -402,6 +402,13 @@ export default function DeliveriesScreen({
               {packingSlip && (
                 <div className="screen-sub">
                   <h4>Packing slip ({packingSlip.lines.length} lines)</h4>
+                  {packingSlip.directions_url && (
+                    <p>
+                      <a href={packingSlip.directions_url} target="_blank" rel="noreferrer">
+                        Directions to ship-to
+                      </a>
+                    </p>
+                  )}
                   <pre className="screen-pre">{packingSlip.text}</pre>
                 </div>
               )}

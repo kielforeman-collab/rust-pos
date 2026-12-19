@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { TENDER_LABELS, fmtMoney, type InvoiceData } from '../types'
+import { TENDER_LABELS, fmtMoney, shipToLines, type InvoiceData } from '../types'
 
 interface InvoiceViewProps {
   invoice: InvoiceData
@@ -97,6 +97,9 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
               <span>BILL TO</span>
               <strong>{invoice.customer?.name ?? 'Walk-in'}</strong>
               {invoice.customer?.account_number && <div>{invoice.customer.account_number}</div>}
+              {shipToLines(invoice.customer?.billing_address).map((line) => (
+                <div key={line}>{line}</div>
+              ))}
               {invoice.customer?.email && <div>{invoice.customer.email}</div>}
             </div>
             <div>
@@ -104,6 +107,15 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
               <strong>{invoice.job_name ?? '—'}</strong>
               {invoice.po_number && <div>PO {invoice.po_number}</div>}
               {invoice.fulfilment_mode && <div>{invoice.fulfilment_mode}</div>}
+              {invoice.required_by && <div>Required by {invoice.required_by}</div>}
+              {invoice.ship_to && invoice.ship_to_source !== 'billing' && (
+                <>
+                  <div>SHIP TO</div>
+                  {shipToLines(invoice.ship_to).map((line) => (
+                    <div key={line}>{line}</div>
+                  ))}
+                </>
+              )}
             </div>
           </div>
           <table className="sheet-table">

@@ -535,6 +535,15 @@ impl Edge {
         let now = Utc::now();
         let mut db_tx = self.pool().begin().await.map_err(DbError::Sqlx)?;
         rp_db::complete_transaction(&mut *db_tx, order_id, now).await?;
+        // Pickup collected: leaves the fulfilment queue (#21).
+        sqlx::query(
+            "UPDATE transactions SET fulfilment_state = 'fulfilled', fulfilled_at = $1 WHERE id = $2",
+        )
+        .bind(now.to_rfc3339())
+        .bind(order_id.to_string())
+        .execute(&mut *db_tx)
+        .await
+        .map_err(DbError::Sqlx)?;
         for line in &lines {
             rp_db::set_transaction_line_fulfilled(&mut *db_tx, line.id, line.qty).await?;
             let delta_id = Uuid::now_v7();

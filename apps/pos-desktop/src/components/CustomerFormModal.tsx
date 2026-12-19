@@ -4,9 +4,9 @@
 // (roles holding ArPayment); cashiers can still create and edit
 // contact, address, pricing, tax-exempt, and counter rules.
 
-import { useState, type FormEvent } from 'react'
-import { createCustomer, updateCustomer } from '../api'
-import type { CustomerInputPayload, CustomerSearchResult, PriceLevel } from '../types'
+import { useEffect, useState, type FormEvent } from 'react'
+import { createCustomer, getCustomerShipTo, updateCustomer } from '../api'
+import type { CustomerInputPayload, CustomerSearchResult, PriceLevel, ShipToAddress } from '../types'
 
 const CUSTOMER_TYPES = [
   { value: 'retail', label: 'Retail' },
@@ -50,6 +50,18 @@ export default function CustomerFormModal({
   const [city, setCity] = useState(customer?.city ?? '')
   const [province, setProvince] = useState(customer?.province ?? '')
   const [postalCode, setPostalCode] = useState(customer?.postal_code ?? '')
+
+  // Saved ship-to (Wave 7 #26): loaded separately (it is not
+  // part of the customer row payload); blank clears it.
+  const [shipTo, setShipTo] = useState<ShipToAddress>({})
+  useEffect(() => {
+    if (!customer) return
+    let cancelled = false
+    void getCustomerShipTo(customer.id)
+      .then((saved) => { if (!cancelled && saved) setShipTo(saved) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [customer])
 
   const [priceLevelId, setPriceLevelId] = useState(customer?.price_level_id ?? '')
   const [taxExemptCert, setTaxExemptCert] = useState(customer?.tax_exempt_cert ?? '')
@@ -99,6 +111,7 @@ export default function CustomerFormModal({
       province: province.trim() || null,
       postal_code: postalCode.trim() || null,
       notes: notes.trim() || null,
+      ship_to: shipTo,
       price_level_id: priceLevelId || null,
       tax_exempt_cert: taxExemptCert.trim() || null,
       tax_exempt_expires: taxExemptExpires.trim() || null,
@@ -297,6 +310,61 @@ export default function CustomerFormModal({
                   disabled={busy}
                   onChange={(e) => setPostalCode(e.target.value)}
                 />
+              </label>
+            </div>
+          </div>
+
+          <div className="screen-sub">
+            <h4>Saved ship-to (delivery destination)</h4>
+            <p className="hint">
+              Where deliveries usually go, when it differs from billing. Packing
+              slips print this; invoices and the account keep the billing address.
+              Leave blank for none.
+            </p>
+            <div className="screen-form-row">
+              <label>
+                Ship-to name
+                <input type="text" className="screen-input" value={shipTo.name ?? ''} disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, name: e.target.value })} />
+              </label>
+              <label>
+                Address line 1
+                <input type="text" className="screen-input" value={shipTo.address_line1 ?? ''} disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, address_line1: e.target.value })} />
+              </label>
+              <label>
+                Address line 2
+                <input type="text" className="screen-input" value={shipTo.address_line2 ?? ''} placeholder="Suite / Unit" disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, address_line2: e.target.value })} />
+              </label>
+            </div>
+            <div className="screen-form-row">
+              <label>
+                City
+                <input type="text" className="screen-input" value={shipTo.city ?? ''} disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, city: e.target.value })} />
+              </label>
+              <label>
+                Province / State
+                <input type="text" className="screen-input" value={shipTo.province ?? ''} placeholder="BC" disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, province: e.target.value })} />
+              </label>
+              <label>
+                Postal / ZIP
+                <input type="text" className="screen-input" value={shipTo.postal_code ?? ''} placeholder="V6B 1A1" disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, postal_code: e.target.value })} />
+              </label>
+            </div>
+            <div className="screen-form-row">
+              <label>
+                Phone
+                <input type="tel" className="screen-input" value={shipTo.phone ?? ''} disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, phone: e.target.value })} />
+              </label>
+              <label>
+                Delivery instructions
+                <input type="text" className="screen-input" value={shipTo.instructions ?? ''} placeholder="e.g. Leave at back door" disabled={busy}
+                  onChange={(e) => setShipTo({ ...shipTo, instructions: e.target.value })} />
               </label>
             </div>
           </div>

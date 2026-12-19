@@ -135,6 +135,9 @@ fn sale_input(qty: &str, tender: TenderKind, tender_amount: Option<&str>) -> Sal
         }],
         po_number: None,
         signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
         job_name: None,
         price_level_id: None,
     }
@@ -329,6 +332,7 @@ async fn return_reverses_inventory_and_totals() {
         )
         .await
         .unwrap();
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let ret = edge
         .record_return(
             sale.transaction_id,
@@ -336,6 +340,7 @@ async fn return_reverses_inventory_and_totals() {
                 product_id: Uuid::from_u128(PRODUCT_ID),
                 qty: dec("1"),
             }],
+            Some(reason_code_id),
         )
         .await
         .unwrap();
@@ -361,6 +366,7 @@ async fn return_reverses_inventory_and_totals() {
                 product_id: Uuid::from_u128(PRODUCT_ID),
                 qty: dec("3"),
             }],
+            Some(reason_code_id),
         )
         .await
         .is_err()

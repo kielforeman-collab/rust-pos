@@ -324,17 +324,18 @@ customers' AR summaries through the unscoped staff AR routes).
 | `GET /health` | public | Liveness only |
 | `POST /pos/auth/login`, `/counter-switch`, `/portal-login`, `/override-verify` | public | How a session is obtained |
 | `POST /pos/auth/logout` | any live session | Revokes the caller's session |
-| `POST /pos/carts/price-preview`, `/pos/transactions`, `/pos/transactions/{id}/return`, `/pos/holds*`, `/pos/quotes`, `/pos/layaways`, `/pos/sync/*`, `GET/POST /pos/tinting/formulas`, `GET /pos/tinting/colors`, `POST /bopis/orders/{id}/complete-pickup` | `PosCheckout` | Checkout surface; BOPIS pickup completion needs staff auth even though order placement is public |
+| `POST /pos/carts/price-preview`, `/pos/transactions`, `/pos/transactions/{id}/return`, `GET /pos/return-reason-codes`, `/pos/holds*`, `/pos/quotes`, `/pos/layaways`, `/pos/sync/*`, `GET/POST /pos/tinting/formulas`, `GET /pos/tinting/colors`, `POST /bopis/orders/{id}/complete-pickup` | `PosCheckout` | Checkout surface; BOPIS pickup completion needs staff auth even though order placement is public |
 | `POST /pos/tills/open`, `/pos/tills/{id}/close` | `PosTillManage` | Close now accepts an optional denomination breakdown, retained float, and notes, and returns the full close-out view |
 | `GET /pos/tills/current`, `/pos/tills/payout-codes`, `/pos/tills/{id}/cash-on-hand`, `/pos/tills/{id}/payouts`, `/pos/tills/{id}/petty-cash` | `PosTillManage` | Till close-out reads; the payout-code list seeds the six standard codes on first use |
 | `POST /pos/tills/payout-codes`, `/pos/tills/payout-codes/{id}/active`, `/pos/tills/{id}/payouts`, `/pos/tills/{id}/petty-cash` | `PosTillManage` | Payout-code management, payouts (never more than the cash in the drawer), and petty-cash entries |
 | `GET /pos/tills/{id}/closeout`, `/pos/tills/closeouts`, `/pos/tills/{id}/deposit-report` | `ReportView` | Close-out views + the bank deposit report for a closed till |
 | `POST /pos/transactions/{id}/void` | `PosVoid` | Manager/Admin only |
 | `GET /pos/tinting/colorants` | `PosCheckout` **or** `InventoryView` | Org colorant catalog (formula tracking) |
-| `GET /pos/reports/daily-usage`, `/pos/reports/low-stock`, `/bi/kpi`, `/bi/dashboard`, `/bi/eco`, `/bi/inquiry`, `/bi/email-outbox`, `/bi/accounting-export`, `/bi/price-exceptions`, `/bi/sales-reports` | `ReportView` | |
+| `GET /pos/reports/daily-usage`, `/pos/reports/low-stock`, `/bi/kpi`, `/bi/dashboard`, `/bi/eco`, `/bi/inquiry`, `/bi/email-outbox`, `/bi/accounting-export`, `/bi/price-exceptions`, `/bi/sales-reports`, `/bi/voided-orders`, `/bi/duplicate-invoices` | `ReportView` | Voided/duplicate reports are Wave 7 #27 |
 | `POST /bi/email-outbox/send` | `ReportView` | Sends queued mail over SMTP when `RP_SMTP_*` is configured; reports the queue untouched when it is not |
 | `POST /pos/reports/low-stock/thresholds`, `/pricing/rules` (GET+POST) | `PricingManage` | |
 | `/pricing/promotions` (GET+POST), `/pricing/promotions/{id}`, `/pricing/promotions/{id}/end` | `PricingManage` | Promotional pricing management (Manager/Admin only) |
+| `POST /admin/return-reason-codes`, `/admin/return-reason-codes/{id}` | `PricingManage` | Return reason code management (Wave 7 #27; retire is `active: false`, no delete; the till pick list is `PosCheckout` above) |
 | `GET /pricing/matrix` | `InventoryView` | Price-list matrix read (products × price levels, server-paged) |
 | `POST /pricing/matrix/products/{id}`, `/pricing/matrix/bulk-preview`, `/pricing/matrix/bulk-update` | `PricingManage` | Matrix inline edit + bulk cost/price updates; min-margin guardrail enforced, bulk apply skips bad rows with reasons |
 | `GET /pos/spiffs/salespeople`, `/pos/spiffs/rules` | `PosCheckout` / `PricingManage` / `ReportView` | Till picker + management reads; cashiers see the rep list at the till |
@@ -353,6 +354,8 @@ customers' AR summaries through the unscoped staff AR routes).
 | `GET /ar/customers/{id}/summary`, `/ar/aging`, `/ar/collections` | `ArView` | |
 | `/crm/*` | `CustomerManage` | Activities, appointments, reminders, saved views, lapsed report |
 | `/deliveries*` | `PosCheckout` **or** `InventoryView` | Create/dispatch/assign/status/packing-slip/POD |
+| `GET /pos/fulfilment-queue`, `POST /pos/orders/{id}/mark-fulfilled`, `/pos/orders/{id}/fulfilment`, `GET /pos/orders/{id}/packing-slip` | `PosCheckout` **or** `InventoryView` | Fulfilment queue + order paperwork (Wave 7 #21/#26), same gate as deliveries |
+| `GET/POST /pos/customers/{id}/ship-to` | `CustomerManage` | Saved customer ship-to (Wave 7 #26), like customer edit |
 | `/edi/*` | `ReportView` | Send, intake, documents, acks, three-way match, price applications, transport, catalog import — all read/write under one permission; no separate vendor-config permission exists yet |
 | `/portal/*` | `PortalContractor` + customer scope (see below) | |
 | `GET /mobile/kpis` | `PosCheckout` **or** `InventoryView` **or** `ArView` | |

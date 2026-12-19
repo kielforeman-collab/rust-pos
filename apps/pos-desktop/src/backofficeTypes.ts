@@ -381,6 +381,9 @@ export interface PackingSlipView {
   lines: PackingSlipLine[]
   text: string
   zpl: string
+  ship_to?: import('./types').ShipToAddress | null
+  ship_to_source?: string
+  directions_url?: string | null
 }
 
 // --- EDI intake, 832 price review & catalog CSV ----------------------------
@@ -491,6 +494,38 @@ export interface EcoRemittanceReport {
   currency: 'Usd' | 'Cad'
   rows: EcoJurisdictionRow[]
   total: Money
+}
+
+// Tax remittance (Wave 7 #24): stored line tax split by
+// jurisdiction/tax code; exempt sales report at zero tax.
+// Preset rates (and the BC eco-fee preset) are unverified —
+// the report carries that warning in `notes`.
+export interface TaxJurisdictionRow {
+  country_code: string
+  region_code: string
+  store_id: string
+  store_code: string
+  tax_code: string
+  /** Preset rate fraction as a decimal string; null = UNSPECIFIED. */
+  rate: string | null
+  transaction_count: number
+  line_count: number
+  base_amount: Money
+  tax_collected: Money
+}
+
+export interface TaxRemittanceReport {
+  org_id: string
+  start: string
+  end: string
+  currency: 'Usd' | 'Cad'
+  rows: TaxJurisdictionRow[]
+  taxable_sales_total: Money
+  exempt_sales_total: Money
+  exempt_tax_total: Money
+  total: Money
+  preset_rates_unverified: boolean
+  notes: string[]
 }
 
 export interface InquiryRow {
@@ -1106,4 +1141,65 @@ export interface AuditLogEntry {
   before_json: Record<string, unknown> | null
   after_json: Record<string, unknown> | null
   created_at: string
+}
+
+// --- Voided orders + duplicate invoices (Wave 7 #27) ----------------------
+// Void actor fields come from the audit trail and are null for voids
+// recorded before it existed. Duplicate groups carry their reasons:
+// 'duplicate_doc_number' and/or 'same_customer_date_amount'.
+export interface VoidedOrderRow {
+  transaction_id: string
+  store_id: string
+  doc_number: string
+  doc_type: string
+  customer_id: string | null
+  customer_name: string | null
+  cashier_id: string | null
+  grand_total: Money
+  created_at: string
+  voided_at: string | null
+  voided_by_user_id: string | null
+  voided_by_name: string | null
+  voided_by_email: string | null
+  approver_user_id: string | null
+  approver_name: string | null
+}
+
+export interface VoidedOrdersReport {
+  org_id: string
+  store_id: string | null
+  from: string
+  to: string
+  voided: VoidedOrderRow[]
+  summary: { count: number; total_grand_total: Money }
+}
+
+export interface DuplicateInvoiceRow {
+  transaction_id: string
+  store_id: string
+  doc_number: string
+  customer_id: string | null
+  customer_name: string | null
+  cashier_id: string | null
+  grand_total: Money
+  created_at: string
+}
+
+export interface DuplicateInvoiceGroup {
+  reasons: string[]
+  doc_number: string | null
+  customer_id: string | null
+  customer_name: string | null
+  date: string | null
+  grand_total: Money | null
+  transactions: DuplicateInvoiceRow[]
+}
+
+export interface DuplicateInvoicesReport {
+  org_id: string
+  store_id: string | null
+  from: string
+  to: string
+  groups: DuplicateInvoiceGroup[]
+  summary: { group_count: number; transaction_count: number }
 }

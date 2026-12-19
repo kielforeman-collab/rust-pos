@@ -9,6 +9,7 @@ import {
   type PriceLevel,
   type PricePreview,
   type Salesperson,
+  type ShipToAddress,
   type ZReport,
 } from '../types'
 
@@ -52,6 +53,12 @@ interface TillPanelProps {
   /** Called when the fulfilment dropdown changes. The parent
    * (counter) also resets the delivery fee for the new mode. */
   onFulfilment: (mode: FulfilmentMode) => void
+  /** Required-by date for will-call / delivery (Wave 7 #21). */
+  requiredBy?: string
+  onRequiredBy?: (v: string) => void
+  /** Temporary per-order ship-to (Wave 7 #26). */
+  shipTo?: ShipToAddress
+  onShipTo?: (v: ShipToAddress) => void
   /** Show the fulfilment dropdown. Sale tab only — the old
    * button row above the ticket never rendered on the other
    * transaction tabs either. */
@@ -89,7 +96,7 @@ export default function TillPanel(props: TillPanelProps) {
     customer, summary, onSelectCustomer, priceLevels, priceLevelId, onPriceLevel,
     salespeople, salespersonId, onSalespersonId,
     emailInvoices, onEmailInvoices, onHistory, preview, discountsTotal, paintItemCount,
-    fulfilment, deliveryFee, onDeliveryFee, onFulfilment, showFulfilment, grandDue, tillOpen, openingFloat, onOpeningFloat,
+    fulfilment, deliveryFee, onDeliveryFee, onFulfilment, showFulfilment, requiredBy, onRequiredBy, shipTo, onShipTo, grandDue, tillOpen, openingFloat, onOpeningFloat,
     onOpenTill, countedCash, onCountedCash, onCloseTill, onComplete, completeDisabled,
     onHold, onQuote, onVoid, onOpenDrawer, pendingSync, onSync, provider, providerSwitchable,
     onProvider, zReport, saleEmpty, jobs: jobsProp, jobId: jobIdProp, onJobId,
@@ -170,6 +177,47 @@ export default function TillPanel(props: TillPanelProps) {
   // Fulfilment dropdown (Totals section, above the delivery fee
   // input). Shown on the Sale tab only; the counter passes
   // selectFulfilment, which also resets the delivery fee.
+  const shipField = (key: keyof ShipToAddress, label: string, placeholder?: string) => (
+    <label className="total-row">
+      <span>{label}</span>
+      <input
+        value={shipTo?.[key] ?? ''}
+        placeholder={placeholder}
+        aria-label={label}
+        onChange={(e) => onShipTo?.({ ...(shipTo ?? {}), [key]: e.target.value })}
+      />
+    </label>
+  )
+  const fulfilmentFields = showFulfilment && fulfilment !== 'take_now' ? (
+    <>
+      <label className="total-row">
+        <span>Required by</span>
+        <input
+          type="date"
+          value={requiredBy ?? ''}
+          aria-label="Required by"
+          onChange={(e) => onRequiredBy?.(e.target.value)}
+        />
+      </label>
+      {fulfilment === 'delivery' && (
+        <details>
+          <summary>Ship to (this order only)</summary>
+          <p className="hint">
+            Blank uses the customer&apos;s saved ship-to, then billing. Billing on the
+            invoice / account never changes.
+          </p>
+          {shipField('name', 'Ship-to name')}
+          {shipField('address_line1', 'Street')}
+          {shipField('address_line2', 'Suite / unit')}
+          {shipField('city', 'City')}
+          {shipField('province', 'Province')}
+          {shipField('postal_code', 'Postal code')}
+          {shipField('phone', 'Phone')}
+          {shipField('instructions', 'Instructions', 'e.g. Leave at back door')}
+        </details>
+      )}
+    </>
+  ) : null
   const fulfilmentSelect = showFulfilment ? (
     <div className="total-row">
       <span>Fulfilment</span>
@@ -342,6 +390,7 @@ export default function TillPanel(props: TillPanelProps) {
             )}
             <div className="total-row"><span>Eco fees ({paintItemCount} paint item{paintItemCount === 1 ? '' : 's'})</span><strong>{fmtMoney(preview.eco_fee_total)}</strong></div>
             {fulfilmentSelect}
+            {fulfilmentFields}
             <div className="total-row">
               <span>Delivery</span>
               <input
@@ -362,6 +411,7 @@ export default function TillPanel(props: TillPanelProps) {
         ) : (
           <>
             {fulfilmentSelect}
+            {fulfilmentFields}
             <p className="hint">Add lines to see totals — tax, eco fees and the total come from the server.</p>
           </>
         )}

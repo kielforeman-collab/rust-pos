@@ -1,5 +1,6 @@
 // Reports — operational & BI reports: daily usage, low stock,
-// PaintCare / Eco remittance (with CSV download), slow-moving stock,
+// PaintCare / Eco remittance (with CSV download), tax remittance
+// by jurisdiction/code (Wave 7 #24), slow-moving stock,
 // credit-hold list, daily price exceptions, the sales reports set
 // (by rep / hour, top + lapsed customers), inventory transaction
 // history (Wave 6 #20), inventory valuation + stock status
@@ -26,6 +27,8 @@ import {
   getSalesReportsCsv,
   getSlowStockCsv,
   getSlowStockReport,
+  getTaxRemittance,
+  getTaxRemittanceCsv,
   listEmailOutbox,
   runInquiry,
   sendQueuedMail,
@@ -49,16 +52,19 @@ import type {
   PriceExceptionReport,
   SalesReports,
   SlowStockReport,
+  TaxRemittanceReport,
 } from '../backofficeTypes'
 import { listStores, searchProducts, type Store } from '../api'
 import { fmtMoney, fmtQty, type ProductSearchResult } from '../types'
 import InventoryHistoryTable, {
   MOVEMENT_TYPE_LABELS,
 } from './InventoryHistoryTable'
+import VoidedDuplicatesPanel from './VoidedDuplicatesPanel'
 
 type ReportTab =
   | 'daily'
   | 'eco'
+  | 'tax-remittance'
   | 'inquiry'
   | 'outbox'
   | 'accounting'
@@ -68,6 +74,7 @@ type ReportTab =
   | 'sales-reports'
   | 'inventory-history'
   | 'inventory-valuation'
+  | 'voided-duplicates'
 
 const ACCOUNTING_JOURNALS: [AccountingJournal, string][] = [
   ['daily-sales', 'Daily sales'],
@@ -96,6 +103,17 @@ function fmtPct(pct: string | null): string {
   const n = Number(pct)
   if (!Number.isFinite(n)) return '—'
   return `${n.toFixed(2).replace(/\.?0+$/, '')}%`
+}
+
+/** Exact decimal-string rate fraction to percent: "0.09975" -> "9.975%". */
+function fmtRate(rate: string | null): string {
+  if (rate === null) return '—'
+  const [int, frac = ''] = rate.split('.')
+  const digits = `${int}${frac.padEnd(2, '0')}`
+  const point = int.length + 2
+  const whole = digits.slice(0, point).replace(/^0+(?=\d)/, '')
+  const trimmed = digits.slice(point).replace(/0+$/, '')
+  return trimmed ? `${whole}.${trimmed}%` : `${whole}%`
 }
 
 function saveCsv(csv: string, filename: string) {
@@ -133,6 +151,7 @@ export default function ReportsScreen({
   const [daily, setDaily] = useState<DailyUsageReport | null>(null)
   const [lowStock, setLowStock] = useState<LowStockReport | null>(null)
   const [eco, setEco] = useState<EcoRemittanceReport | null>(null)
+  const [taxRemittance, setTaxRemittance] = useState<TaxRemittanceReport | null>(null)
   const [inquiryRows, setInquiryRows] = useState<InquiryRow[]>([])
   const [outbox, setOutbox] = useState<EmailDelivery[]>([])
   const [slowStock, setSlowStock] = useState<SlowStockReport | null>(null)
@@ -174,6 +193,18 @@ export default function ReportsScreen({
     setError(null)
     try {
       setEco(await getEcoRemittance(start, end))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [start, end])
+
+  const loadTaxRemittance = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setTaxRemittance(await getTaxRemittance(start, end))
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -338,6 +369,7 @@ export default function ReportsScreen({
   useEffect(() => {
     if (tab === 'daily') void loadDaily()
     else if (tab === 'eco') void loadEco()
+    else if (tab === 'tax-remittance') void loadTaxRemittance()
     else if (tab === 'inquiry') void loadInquiry()
     else if (tab === 'slow-stock') void loadSlowStock()
     else if (tab === 'credit-hold') void loadCreditHold()
@@ -345,11 +377,15 @@ export default function ReportsScreen({
     else if (tab === 'sales-reports') void loadSalesReports()
     else if (tab === 'inventory-history') void loadInventoryHistory()
     else if (tab === 'inventory-valuation') void loadValuation()
+    else if (tab === 'voided-duplicates') {
+      // VoidedDuplicatesPanel loads its own data.
+    }
     else void loadOutbox()
   }, [
     tab,
     loadDaily,
     loadEco,
+    loadTaxRemittance,
     loadInquiry,
     loadSlowStock,
     loadCreditHold,
@@ -474,6 +510,17 @@ export default function ReportsScreen({
     }
   }
 
+  async function downloadTaxRemittanceCsv() {
+    setError(null)
+    try {
+      const csv = await getTaxRemittanceCsv(start, end)
+      saveCsv(csv, `tax-remittance-${start}-to-${end}.csv`)
+      onToast('Tax remittance CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   async function downloadAccountingExport() {
     setError(null)
     try {
@@ -530,12 +577,14 @@ export default function ReportsScreen({
             [
               ['daily', 'Daily & low stock'],
               ['eco', 'PaintCare / Eco'],
+              ['tax-remittance', 'Tax remittance'],
               ['slow-stock', 'Slow-moving stock'],
               ['credit-hold', 'Credit hold'],
               ['price-exceptions', 'Price exceptions'],
               ['sales-reports', 'Sales reports'],
               ['inventory-history', 'Inventory history'],
               ['inventory-valuation', 'Inventory valuation'],
+              ['voided-duplicates', 'Voided & duplicates'],
               ['inquiry', 'Ad-hoc inquiry'],
               ['outbox', 'Email outbox'],
               ['accounting', 'Accounting export'],
@@ -560,6 +609,10 @@ export default function ReportsScreen({
           <span>{error}</span>
           <button type="button" className="banner-x" aria-label="Dismiss error" onClick={() => setError(null)}>✕</button>
         </div>
+      )}
+
+      {tab === 'voided-duplicates' && (
+        <VoidedDuplicatesPanel storeId={storeId} onToast={onToast} />
       )}
 
       {tab === 'daily' && (
@@ -597,6 +650,10 @@ export default function ReportsScreen({
       {tab === 'eco' && (
         <div className="screen-panel">
           <h3>PaintCare / Eco remittance</h3>
+          <p className="screen-note">
+            BC eco-fee preset is unverified against the official BC schedule — verify
+            before filing.
+          </p>
           <div className="screen-form-row">
             <label>
               Start
@@ -642,6 +699,75 @@ export default function ReportsScreen({
                   ))}
                 </tbody>
               </table>
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'tax-remittance' && (
+        <div className="screen-panel">
+          <h3>Tax remittance</h3>
+          <p className="screen-note">
+            Preset tax rates are sample values, unverified against official schedules,
+            and the BC eco-fee preset is likewise unverified — verify both before
+            filing. Totals are the stored tax on completed sales less returns;
+            exempt customers show $0.00 tax.
+          </p>
+          <div className="screen-form-row">
+            <label>
+              Start
+              <input type="date" className="screen-input" value={start} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label>
+              End
+              <input type="date" className="screen-input" value={end} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+            <button type="button" className="screen-btn screen-btn-primary" disabled={loading} onClick={() => void loadTaxRemittance()}>
+              Load
+            </button>
+            <button type="button" className="screen-btn" disabled={!taxRemittance} onClick={() => void downloadTaxRemittanceCsv()}>
+              Download CSV
+            </button>
+          </div>
+          {!taxRemittance || taxRemittance.rows.length === 0 ? (
+            <p className="screen-empty">No tax transactions in this range.</p>
+          ) : (
+            <>
+              <p className="screen-meta">
+                Total tax collected: <strong>{fmtMoney(taxRemittance.total)}</strong>
+                {' · '}taxable sales {fmtMoney(taxRemittance.taxable_sales_total)}
+                {' · '}exempt sales {fmtMoney(taxRemittance.exempt_sales_total)} (tax{' '}
+                {fmtMoney(taxRemittance.exempt_tax_total)})
+              </p>
+              <table className="screen-table">
+                <thead>
+                  <tr>
+                    <th>Jurisdiction</th>
+                    <th>Store</th>
+                    <th>Tax code</th>
+                    <th className="num">Rate</th>
+                    <th className="num">Txns</th>
+                    <th className="num">Base</th>
+                    <th className="num">Tax collected</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {taxRemittance.rows.map((r) => (
+                    <tr key={`${r.store_id}-${r.tax_code}`}>
+                      <td>{r.country_code}-{r.region_code}</td>
+                      <td className="mono">{r.store_code}</td>
+                      <td>{r.tax_code}</td>
+                      <td className="num">{fmtRate(r.rate)}</td>
+                      <td className="num">{r.transaction_count}</td>
+                      <td className="num">{fmtMoney(r.base_amount)}</td>
+                      <td className="num">{fmtMoney(r.tax_collected)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {taxRemittance.notes.map((note) => (
+                <p key={note} className="screen-note">{note}</p>
+              ))}
             </>
           )}
         </div>

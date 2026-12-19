@@ -68,6 +68,32 @@ export interface SaleSignatureInput {
   signer_name: string
 }
 
+/** Ship-to / billing address block (Wave 7 #26). */
+export interface ShipToAddress {
+  name?: string | null
+  address_line1?: string | null
+  address_line2?: string | null
+  city?: string | null
+  province?: string | null
+  postal_code?: string | null
+  phone?: string | null
+  instructions?: string | null
+}
+
+/** Printable lines for an address block. */
+export function shipToLines(a: ShipToAddress | null | undefined): string[] {
+  if (!a) return []
+  const cityLine = [a.city, a.province].filter(Boolean).join(', ')
+  return [
+    a.name,
+    a.address_line1,
+    a.address_line2,
+    [cityLine, a.postal_code].filter(Boolean).join(' ') || null,
+    a.phone ? `Phone: ${a.phone}` : null,
+    a.instructions ? `Note: ${a.instructions}` : null,
+  ].filter((l): l is string => !!l)
+}
+
 export interface SaleInput {
   customer_id: string | null
   job_id: string | null
@@ -78,6 +104,11 @@ export interface SaleInput {
   job_name?: string | null
   salesperson_id?: string | null
   signature?: SaleSignatureInput | null
+  /** Till fulfilment pick (Wave 7 #21). */
+  fulfilment_mode?: string | null
+  required_by?: string | null
+  /** Temporary per-order ship-to (Wave 7 #26). */
+  ship_to?: ShipToAddress | null
 }
 
 // --- Spiffs and commission (GET /pos/spiffs/*, /pos/commission/*) ----------
@@ -217,6 +248,60 @@ export interface CompletedSale {
   change_due: Money
   payments: PaymentResult[]
   receipt_printed: boolean
+  /** Return reason pick (Wave 7 #27); null on sales. */
+  return_reason_code_id?: string | null
+  fulfilment_mode?: string | null
+  required_by?: string | null
+  fulfilment_state?: string | null
+}
+
+/** One open fulfilment-queue row (Wave 7 #21/#26). */
+export interface FulfilmentQueueEntry {
+  transaction_id: string
+  doc_number: string
+  doc_type: string
+  status: string
+  fulfillment_mode: string
+  required_by: string | null
+  fulfilment_state: string
+  customer_id: string | null
+  customer_name: string | null
+  customer_account_number: string | null
+  job_name: string | null
+  po_number: string | null
+  grand_total: string
+  deposit_paid: string
+  created_at: string
+  ship_to: ShipToAddress | null
+  ship_to_source: string
+  directions_url: string | null
+  bucket: 'overdue' | 'due_today' | 'upcoming' | 'no_date'
+}
+
+export interface OrderPackingSlip {
+  transaction_id: string
+  doc_number: string
+  customer_id: string | null
+  fulfilment_mode: string
+  required_by: string | null
+  ship_to: ShipToAddress | null
+  ship_to_source: string
+  directions_url: string | null
+  billing_address: ShipToAddress | null
+  lines: { product_id: string; description: string; qty: string; uom: string }[]
+  text: string
+  zpl: string
+}
+
+/** One return reason code (Wave 7 #27, migration 0033). */
+export interface ReturnReasonCode {
+  id: string
+  org_id: string
+  code: string
+  name: string
+  active: boolean
+  sort_order: number
+  created_at: string
 }
 
 export interface TillSession {
@@ -501,6 +586,8 @@ export interface CustomerInputPayload {
   province?: string | null
   postal_code?: string | null
   notes?: string | null
+  /** Saved ship-to; omitted = unchanged, all-blank = clear. */
+  ship_to?: ShipToAddress | null
   price_level_id?: string | null
   tax_exempt_cert?: string | null
   tax_exempt_expires?: string | null
@@ -638,10 +725,14 @@ export interface InvoiceData {
     account_number?: string | null
     email?: string | null
     address?: string | null
+    billing_address?: ShipToAddress | null
   } | null
   job_name: string | null
   po_number: string | null
   fulfilment_mode: string | null
+  required_by?: string | null
+  ship_to?: ShipToAddress | null
+  ship_to_source?: string | null
   sale_number?: string | null
   clerk?: string | null
   terms?: string | null

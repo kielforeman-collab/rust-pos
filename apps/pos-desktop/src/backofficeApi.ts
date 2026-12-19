@@ -30,6 +30,7 @@ import type {
   DailyUsageReport,
   DeadLetterActionResponse,
   DeadLetterEntry,
+  DuplicateInvoicesReport,
   DeliveryView,
   EcoRemittanceReport,
   EmailDelivery,
@@ -62,12 +63,14 @@ import type {
   ShelfTagResponse,
   ShiftTemplate,
   SlowStockReport,
+  TaxRemittanceReport,
   StaffShift,
   StoreSettingsResponse,
   TimeclockEntry,
   UpdateAdminUserRequest,
   UpdateHardwareSettingsRequest,
   UpdateStoreSettingsRequest,
+  VoidedOrdersReport,
 } from './backofficeTypes'
 
 async function http<T>(path: string, body?: unknown): Promise<T> {
@@ -457,6 +460,18 @@ export async function getLowStockReport(date?: string): Promise<LowStockReport> 
 export async function getEcoRemittance(start: string, end: string): Promise<EcoRemittanceReport> {
   const q = new URLSearchParams({ start, end })
   return http(`/bi/eco?${q}`)
+}
+
+// Tax remittance (Wave 7 #24): org-wide, by jurisdiction/tax
+// code over [start, end]; ReportView-gated server-side.
+export async function getTaxRemittance(start: string, end: string): Promise<TaxRemittanceReport> {
+  const q = new URLSearchParams({ start, end })
+  return http(`/bi/tax-remittance?${q}`)
+}
+
+export async function getTaxRemittanceCsv(start: string, end: string): Promise<string> {
+  const q = new URLSearchParams({ start, end, format: 'csv' })
+  return httpText(`/bi/tax-remittance?${q}`)
 }
 
 export async function getSlowStockReport(params: {
@@ -1018,4 +1033,50 @@ export async function getAuditLogs(params: {
   if (params.to) q.set('to', params.to)
   if (params.limit !== undefined) q.set('limit', String(params.limit))
   return http(`/admin/audit-logs?${q}`)
+}
+
+// Voided orders + duplicate invoices (Wave 7 #27): month-to-date by
+// default server-side; the UI sends the shared start/end range.
+export interface VoidedDuplicatesParams {
+  from?: string
+  to?: string
+  storeId?: string
+}
+
+function voidedDuplicatesQuery(
+  params: VoidedDuplicatesParams,
+  csv: boolean,
+): URLSearchParams {
+  const q = new URLSearchParams()
+  if (csv) q.set('format', 'csv')
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.storeId) q.set('store_id', params.storeId)
+  return q
+}
+
+export async function getVoidedOrders(
+  params: VoidedDuplicatesParams,
+): Promise<VoidedOrdersReport> {
+  return http(`/bi/voided-orders?${voidedDuplicatesQuery(params, false)}`)
+}
+
+export async function getVoidedOrdersCsv(
+  params: VoidedDuplicatesParams,
+): Promise<string> {
+  return httpText(`/bi/voided-orders?${voidedDuplicatesQuery(params, true)}`)
+}
+
+export async function getDuplicateInvoices(
+  params: VoidedDuplicatesParams,
+): Promise<DuplicateInvoicesReport> {
+  return http(`/bi/duplicate-invoices?${voidedDuplicatesQuery(params, false)}`)
+}
+
+export async function getDuplicateInvoicesCsv(
+  params: VoidedDuplicatesParams,
+): Promise<string> {
+  return httpText(
+    `/bi/duplicate-invoices?${voidedDuplicatesQuery(params, true)}`,
+  )
 }

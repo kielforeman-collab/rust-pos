@@ -303,8 +303,12 @@ impl PosApp {
         &self,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
     ) -> Result<CompletedSale, PosError> {
-        Ok(self.edge.record_return(original_tx_id, lines).await?)
+        Ok(self
+            .edge
+            .record_return(original_tx_id, lines, reason_code_id)
+            .await?)
     }
 
     pub async fn void_transaction(&self, id: Uuid) -> Result<rp_db::models::Transaction, PosError> {
@@ -949,8 +953,9 @@ mod commands {
         app: State<'_, PosApp>,
         original_tx_id: Uuid,
         lines: Vec<ReturnLineInput>,
+        reason_code_id: Option<Uuid>,
     ) -> Result<CompletedSale, String> {
-        app.record_return(original_tx_id, lines)
+        app.record_return(original_tx_id, lines, reason_code_id)
             .await
             .map_err(cmd_err)
     }

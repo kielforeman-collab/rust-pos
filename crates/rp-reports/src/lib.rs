@@ -32,6 +32,10 @@
 //!   ([`render_inventory_valuation_csv`]).
 //! * [`eco_remittance_report`] — Phase 6: PaintCare/eco-fee
 //!   remittance by jurisdiction (JSON + [`render_eco_csv`]).
+//! * [`tax_remittance_report`] — Wave 7 #24: tax collected by
+//!   jurisdiction/tax code over a period, exempt sales shown at
+//!   zero tax (JSON + [`render_tax_csv`]); preset rates and the
+//!   BC eco-fee preset are labelled unverified on the report.
 //! * [`deliver_to_outbox`] — Phase 6: scheduled email delivery
 //!   as a file-based outbox (rendered file + `manifest.json`);
 //!   no live SMTP send.
@@ -69,6 +73,8 @@ pub mod price_exceptions;
 pub mod sales_reports;
 pub mod slow_stock;
 pub mod statement;
+pub mod tax_remittance;
+pub mod voided_duplicates;
 
 pub use credit_hold::{
     CreditHoldReport, CreditHoldRow, CreditHoldSummary, credit_hold_report, render_credit_hold_csv,
@@ -114,6 +120,16 @@ pub use statement::{
     StatementHeader, build_statements, format_money, header_for, period_label, persist_statement,
     render_statement_pdf, render_statement_typst, resolve_typst_binary, statement_pdf_sha256,
     to_statement_row,
+};
+pub use tax_remittance::{
+    TAX_CODE_EXEMPT, TAX_CODE_NONE, TAX_CODE_UNSPECIFIED, TaxJurisdictionRow, TaxRemittanceReport,
+    render_tax_csv, tax_remittance_report,
+};
+
+pub use voided_duplicates::{
+    DuplicateInvoiceGroup, DuplicateInvoiceRow, DuplicateInvoicesReport, DuplicateInvoicesSummary,
+    VoidedOrderRow, VoidedOrdersReport, VoidedOrdersSummary, duplicate_invoices_report,
+    render_duplicate_invoices_csv, render_voided_orders_csv, voided_orders_report,
 };
 
 #[cfg(test)]

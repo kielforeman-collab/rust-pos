@@ -222,11 +222,15 @@ async fn audit_trail_covers_every_choke_point_with_session_actor() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let tx_id = body["transaction_id"].as_str().unwrap().to_string();
+    let reason_code_id = edge.list_return_reason_codes(false).await.unwrap()[0].id;
     let (status, body) = call(
         &edge,
         Method::POST,
         &format!("/pos/transactions/{tx_id}/return"),
-        serde_json::json!([{"product_id": product_id.to_string(), "qty": "1"}]),
+        serde_json::json!({
+            "reason_code_id": reason_code_id.to_string(),
+            "lines": [{"product_id": product_id.to_string(), "qty": "1"}],
+        }),
         Some(cashier),
     )
     .await;
