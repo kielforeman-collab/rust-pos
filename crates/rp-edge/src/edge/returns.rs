@@ -109,6 +109,19 @@ impl Edge {
             self.currency(),
         )
         .await;
+        // Tax exemption (Wave 8 #23) resolves from the
+        // original sale's customer at return time, like the
+        // recomputed tax itself: a valid cert refunds no tax
+        // (none was collected on an exempt sale); a failed
+        // lookup taxes (refunds tax) rather than failing.
+        let tax_exemption = rp_db::resolve_tax_exemption(
+            &self.pool,
+            self.config.org_id,
+            original.customer_id,
+            chrono::Utc::now().date_naive(),
+        )
+        .await
+        .unwrap_or_else(|_| rp_db::EffectiveTaxExemption::none(original.customer_id));
         let currency = self.currency();
         let zero = Money::zero(currency);
         let mut priced: Vec<PricedLine> = Vec::with_capacity(lines.len());
@@ -141,8 +154,15 @@ impl Edge {
             let unit_price = Money::new(orig_line.unit_price, currency);
             let unit_cost = Money::new(orig_line.base_unit_cost, currency);
             let line_total = unit_price.mul_decimal(qty);
-            let (tax_amount, eco_fee) =
-                tax_and_eco_for(&self.pool, &ctx, ret.product_id, line_total, qty).await?;
+            let (tax_amount, eco_fee) = tax_and_eco_for(
+                &self.pool,
+                &ctx,
+                ret.product_id,
+                line_total,
+                qty,
+                tax_exemption.exempt,
+            )
+            .await?;
             subtotal = money_add(subtotal, line_total)?;
             tax_total = money_add(tax_total, tax_amount)?;
             eco_fee_total = money_add(eco_fee_total, eco_fee)?;
@@ -161,6 +181,8 @@ impl Edge {
                 // Returns reuse the original unit price; no promo.
                 promotion_id: None,
                 promotion_name: None,
+                // ...and no discount card (#15).
+                discount_card_applied: false,
             });
         }
         let grand_total = subtotal
@@ -415,6 +437,7 @@ impl Edge {
                         qty: l.qty,
                         unit_price: l.unit_price,
                         line_total: l.line_total,
+                        notes: Vec::new(),
                     })
                     .collect(),
                 subtotal,
@@ -424,6 +447,7 @@ impl Edge {
                 grand_total,
                 payments: refund_payments.iter().map(Self::payment_summary).collect(),
                 change_due: zero,
+                discount_card: None,
             },
             false,
         );
@@ -455,6 +479,14 @@ impl Edge {
             fulfilment_mode: None,
             required_by: None,
             fulfilment_state: None,
+            tax_exempt: tax_exemption.exempt,
+            tax_exempt_warning: tax_exemption.warning(),
+            // Returns reuse the original price; no card is
+            // presented or re-applied (#15).
+            discount_card_number: None,
+            discount_card_name: None,
+            discount_card_pct: None,
+            discount_card_applied: false,
         })
     }
 }

@@ -36,6 +36,14 @@
 //!   jurisdiction/tax code over a period, exempt sales shown at
 //!   zero tax (JSON + [`render_tax_csv`]); preset rates and the
 //!   BC eco-fee preset are labelled unverified on the report.
+//! * [`tax_exempt_expiry_report`] — Wave 8 #23: expired /
+//!   expiring tax-exempt certificates (groups + customers,
+//!   effective cert after inheritance/override) with CSV.
+//! * [`same_store_report`] — Wave 8 #29: YoY same-store net
+//!   sales (missing prior year is `N/A`, never zero) plus
+//!   new accounts opened / prior 12 months (opened date
+//!   from the `customer_create` audit row; unknown counted,
+//!   never invented) with CSV.
 //! * [`deliver_to_outbox`] — Phase 6: scheduled email delivery
 //!   as a file-based outbox (rendered file + `manifest.json`);
 //!   no live SMTP send.
@@ -71,8 +79,10 @@ pub mod low_stock;
 pub mod outbox;
 pub mod price_exceptions;
 pub mod sales_reports;
+pub mod same_store;
 pub mod slow_stock;
 pub mod statement;
+pub mod tax_exempt_expiry;
 pub mod tax_remittance;
 pub mod voided_duplicates;
 
@@ -112,14 +122,22 @@ pub use sales_reports::{
     LapsedCustomerRow, SalesByHourRow, SalesByRepRow, SalesReports, TOP_CUSTOMERS_LIMIT,
     TopCustomerSalesRow, render_sales_reports_csv, sales_reports,
 };
+pub use same_store::{
+    NewAccountRow, NewAccountsMonthRow, SameStoreReport, SameStoreRow, render_same_store_csv,
+    same_store_report,
+};
 pub use slow_stock::{
     SlowStockReport, SlowStockRow, SlowStockStatus, SlowStockSummary, render_slow_stock_csv,
     slow_stock_report,
 };
 pub use statement::{
-    StatementHeader, build_statements, format_money, header_for, period_label, persist_statement,
-    render_statement_pdf, render_statement_typst, resolve_typst_binary, statement_pdf_sha256,
-    to_statement_row,
+    StatementHeader, build_statements, format_money, frozen_statement, frozen_statement_pdf,
+    header_for, parse_statement_period, period_label, persist_statement, render_statement_pdf,
+    render_statement_typst, resolve_typst_binary, statement_pdf_sha256, to_statement_row,
+};
+pub use tax_exempt_expiry::{
+    DEFAULT_EXPIRY_WARNING_DAYS, TaxExemptExpiryReport, TaxExemptExpiryRow,
+    render_tax_exempt_expiry_csv, tax_exempt_expiry_report,
 };
 pub use tax_remittance::{
     TAX_CODE_EXEMPT, TAX_CODE_NONE, TAX_CODE_UNSPECIFIED, TaxJurisdictionRow, TaxRemittanceReport,

@@ -29,8 +29,10 @@ import {
   getSlowStockReport,
   getTaxRemittance,
   getTaxRemittanceCsv,
+  listEmailLog,
   listEmailOutbox,
   runInquiry,
+  sendQueuedEmailLog,
   sendQueuedMail,
 } from '../backofficeApi'
 import type {
@@ -42,6 +44,7 @@ import type {
   DailyUsageReport,
   EcoRemittanceReport,
   EmailDelivery,
+  EmailLogEntry,
   InquiryRow,
   InventoryHistoryReport,
   InventoryMovementType,
@@ -60,11 +63,15 @@ import InventoryHistoryTable, {
   MOVEMENT_TYPE_LABELS,
 } from './InventoryHistoryTable'
 import VoidedDuplicatesPanel from './VoidedDuplicatesPanel'
+import TaxExemptExpiryPanel from './TaxExemptExpiryPanel'
+import SameStorePanel from './SameStorePanel'
 
 type ReportTab =
   | 'daily'
   | 'eco'
   | 'tax-remittance'
+  | 'tax-exempt-expiry'
+  | 'same-store'
   | 'inquiry'
   | 'outbox'
   | 'accounting'
@@ -154,6 +161,7 @@ export default function ReportsScreen({
   const [taxRemittance, setTaxRemittance] = useState<TaxRemittanceReport | null>(null)
   const [inquiryRows, setInquiryRows] = useState<InquiryRow[]>([])
   const [outbox, setOutbox] = useState<EmailDelivery[]>([])
+  const [emailLog, setEmailLog] = useState<EmailLogEntry[]>([])
   const [slowStock, setSlowStock] = useState<SlowStockReport | null>(null)
   const [creditHold, setCreditHold] = useState<CreditHoldReport | null>(null)
   const [priceExceptions, setPriceExceptions] = useState<PriceExceptionReport | null>(null)
@@ -241,6 +249,14 @@ export default function ReportsScreen({
       setOutbox(await listEmailOutbox())
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
+    }
+    // The in-app email sent log (Wave 8 #19) loads
+    // independently: it exists even with no scheduled-report
+    // outbox directory configured.
+    try {
+      setEmailLog(await listEmailLog({ limit: 100 }))
+    } catch {
+      setEmailLog([])
     } finally {
       setLoading(false)
     }
@@ -568,6 +584,28 @@ export default function ReportsScreen({
     }
   }
 
+  async function handleSendQueuedEmailLog() {
+    setError(null)
+    setLoading(true)
+    try {
+      const summary = await sendQueuedEmailLog()
+      if (!summary.smtp_configured) {
+        onToast(`SMTP not configured — ${summary.total} in-app email(s) left queued in the sent log.`)
+      } else if (summary.failed.length > 0) {
+        setError(
+          `${summary.failed.length} of ${summary.total} in-app email(s) failed: ${summary.failed.map((f) => `${f.recipient} (${f.reason})`).join('; ')}`,
+        )
+      } else {
+        onToast(`Sent ${summary.sent} queued in-app email(s).`)
+      }
+      await loadOutbox()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }
+
   return (
     <section className="screen" aria-label="Reports">
       <div className="screen-head">
@@ -578,6 +616,8 @@ export default function ReportsScreen({
               ['daily', 'Daily & low stock'],
               ['eco', 'PaintCare / Eco'],
               ['tax-remittance', 'Tax remittance'],
+              ['tax-exempt-expiry', 'Tax-exempt expiry'],
+              ['same-store', 'Same-store + new accounts'],
               ['slow-stock', 'Slow-moving stock'],
               ['credit-hold', 'Credit hold'],
               ['price-exceptions', 'Price exceptions'],
@@ -609,6 +649,14 @@ export default function ReportsScreen({
           <span>{error}</span>
           <button type="button" className="banner-x" aria-label="Dismiss error" onClick={() => setError(null)}>✕</button>
         </div>
+      )}
+
+      {tab === 'tax-exempt-expiry' && (
+        <TaxExemptExpiryPanel onToast={onToast} />
+      )}
+
+      {tab === 'same-store' && (
+        <SameStorePanel storeId={storeId} onToast={onToast} />
       )}
 
       {tab === 'voided-duplicates' && (
@@ -1660,6 +1708,59 @@ export default function ReportsScreen({
                     <td>{m.subject}</td>
                     <td className="mono">{m.file_name}</td>
                     <td>{m.status}</td>
+                    <td className="mono">{m.sent_at ? m.sent_at.slice(0, 19).replace('T', ' ') : '—'}</td>
+                    <td>{m.error ?? '—'}</td>
+                    <td className="mono">{m.created_at.slice(0, 19).replace('T', ' ')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          <h3>In-app email sent log ({emailLog.length})</h3>
+          <div className="screen-form-row">
+            <button
+              type="button"
+              className="screen-btn screen-btn-primary"
+              disabled={loading}
+              onClick={() => void handleSendQueuedEmailLog()}
+            >
+              {loading ? 'Sending…' : 'Send queued in-app email'}
+            </button>
+            <span className="screen-meta">
+              Email composed on invoice / customer screens. Status is real: queued means not
+              sent yet (SMTP not configured, or waiting for the daily send); sent only after
+              the SMTP server accepted it.
+            </span>
+          </div>
+          {emailLog.length === 0 ? (
+            <p className="screen-empty">No in-app email recorded yet.</p>
+          ) : (
+            <table className="screen-table">
+              <thead>
+                <tr>
+                  <th>Recipient</th>
+                  <th>Subject</th>
+                  <th>Attachment</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>Sent</th>
+                  <th>Error / note</th>
+                  <th>Queued</th>
+                </tr>
+              </thead>
+              <tbody>
+                {emailLog.map((m) => (
+                  <tr key={m.id}>
+                    <td>{m.recipient}</td>
+                    <td>{m.subject}</td>
+                    <td>
+                      {m.attachment_type}
+                      {m.attachment_ref ? ` ${m.attachment_ref}` : ''}
+                      {m.attachment_file_name ? ` (${m.attachment_file_name})` : ''}
+                    </td>
+                    <td>{m.status}</td>
+                    <td>{m.attempts}</td>
                     <td className="mono">{m.sent_at ? m.sent_at.slice(0, 19).replace('T', ' ') : '—'}</td>
                     <td>{m.error ?? '—'}</td>
                     <td className="mono">{m.created_at.slice(0, 19).replace('T', ' ')}</td>

@@ -26,8 +26,10 @@
 //!   its full stored tax under `UNSPECIFIED` with no rate; a
 //!   preset with no components (e.g. Oregon) reports under
 //!   `NONE` at rate zero. Nothing is dropped.
-//! * **Tax-exempt customers** (a non-blank `tax_exempt_cert` not
-//!   expired on the transaction date) report under an `EXEMPT`
+//! * **Tax-exempt customers** (effective cert valid on the
+//!   transaction date: own cert overriding, else the active
+//!   tax-exempt group's cert inherited — Wave 8 #23,
+//!   `rp_db::effective_exemption`) report under an `EXEMPT`
 //!   row: their sales base is shown separately and their tax is
 //!   whatever was actually stored (expected `0.0000`). Stored tax
 //!   is never zeroed out here — if tax was collected from an
@@ -220,18 +222,24 @@ fn line_parts(
     }
 }
 
-/// Is this customer tax-exempt on `date`? A non-blank cert that
-/// has not expired (no expiry means it does not expire).
-fn is_exempt(customer: Option<&rp_db::models::Customer>, date: NaiveDate) -> bool {
+/// Is this customer tax-exempt on `date`? Effective cert
+/// (own override, else inherited active-group cert) present
+/// and not expired — the shared Wave 8 #23 resolver.
+fn is_exempt(
+    customer: Option<&rp_db::models::Customer>,
+    group: Option<&rp_db::TaxExemptGroup>,
+    date: NaiveDate,
+) -> bool {
     match customer {
         Some(customer) => {
-            customer
-                .tax_exempt_cert
-                .as_deref()
-                .is_some_and(|cert| !cert.trim().is_empty())
-                && customer
-                    .tax_exempt_expires
-                    .is_none_or(|expires| expires >= date)
+            rp_db::effective_exemption(
+                Some(customer.id),
+                customer.tax_exempt_cert.as_deref(),
+                customer.tax_exempt_expires,
+                group,
+                date,
+            )
+            .exempt
         }
         None => false,
     }
@@ -263,6 +271,16 @@ pub async fn tax_remittance_report(
             .into_iter()
             .map(|customer| (customer.id, customer))
             .collect();
+    // Wave 8 #23: active groups + memberships, so inherited
+    // exemption classifies EXEMPT exactly as checkout taxed
+    // it. Retired groups are absent here, matching checkout.
+    let groups: BTreeMap<Uuid, rp_db::TaxExemptGroup> =
+        rp_db::list_tax_exempt_groups(pool, org_id, false)
+            .await?
+            .into_iter()
+            .map(|group| (group.id, group))
+            .collect();
+    let memberships = rp_db::list_customer_tax_exempt_group_ids(pool, org_id).await?;
     let stores = rp_db::list_stores_for_org(pool, org_id).await?;
     let mut rows: BTreeMap<(String, String, Uuid, String), Accumulator> = BTreeMap::new();
     let mut taxable_sales_total = zero;
@@ -280,7 +298,15 @@ pub async fn tax_remittance_report(
             {
                 continue;
             }
-            let exempt = is_exempt(tx.customer_id.and_then(|id| customers.get(&id)), date);
+            let group = tx
+                .customer_id
+                .and_then(|id| memberships.get(&id))
+                .and_then(|group_id| groups.get(group_id));
+            let exempt = is_exempt(
+                tx.customer_id.and_then(|id| customers.get(&id)),
+                group,
+                date,
+            );
             for line in rp_db::list_transaction_lines(pool, tx.id).await? {
                 // Checkout taxes line_total + eco fee (eco fees
                 // are taxable in the shipped presets), so that

@@ -101,6 +101,7 @@ fn sale_input(qty: &str, tenders: Vec<TenderInput>) -> SaleInput {
             unit_cost: usd("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            prompt_answers: Vec::new(),
         }],
         tenders,
         po_number: None,
@@ -108,6 +109,7 @@ fn sale_input(qty: &str, tenders: Vec<TenderInput>) -> SaleInput {
         fulfilment_mode: None,
         required_by: None,
         ship_to: None,
+        discount_card_number: None,
     }
 }
 

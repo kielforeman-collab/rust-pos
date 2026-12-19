@@ -529,6 +529,7 @@ mod tests {
                 qty: Decimal::from(1),
                 unit_price: money("45.9900"),
                 line_total: money("45.9900"),
+                notes: Vec::new(),
             }],
             subtotal: money("45.9900"),
             tax_total: money("5.5200"),
@@ -540,6 +541,7 @@ mod tests {
                 amount: money("52.1600"),
             }],
             change_due: money("0.0000"),
+            discount_card: None,
         }
     }
 

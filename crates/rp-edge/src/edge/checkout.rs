@@ -211,6 +211,15 @@ impl Edge {
         // signature, so a bad pick leaves nothing behind.
         let fulfilment_mode = normalize_fulfilment_mode(input.fulfilment_mode.as_deref())?;
         let ship_to = validate_ship_to(input.ship_to.as_ref())?;
+        // Item prompts (Wave 8 #28) + discount card (#15):
+        // both validated before pricing / authorization, like
+        // the signature, so a missing required answer or a
+        // bad card leaves nothing behind. The prompt snapshot
+        // per line rides into the persist step.
+        let prompt_snapshots = self.validate_prompt_answers(&input.lines, true).await?;
+        let discount_card = self
+            .resolve_discount_card(input.discount_card_number.as_deref(), input.customer_id)
+            .await?;
         let signature_bytes: Option<(Vec<u8>, String)> = match &input.signature {
             None => None,
             Some(signature) => Some(validate_sale_signature(signature)?),
@@ -229,6 +238,7 @@ impl Edge {
             input.customer_id,
             input.job_id,
             price_level_id,
+            discount_card.as_ref(),
             &input.lines,
         )
         .await?;
@@ -410,6 +420,18 @@ impl Edge {
                 ship_to.as_ref(),
             )
             .await?;
+            // Discount-card snapshot (#15), same transaction:
+            // stamped only when the card set at least one
+            // line's price, so the invoice names a discount
+            // that actually applied.
+            if priced.discount_card_applied {
+                rp_db::set_transaction_discount_card_exec(
+                    &mut *db_tx,
+                    tx_id,
+                    priced.discount_card.as_ref(),
+                )
+                .await?;
+            }
             // Till-captured signature, in the same transaction as
             // the sale: a failed sale never leaves a signature
             // behind, and a signature never lands without its sale.
@@ -454,7 +476,7 @@ impl Edge {
                         eco_fee_amount: line.eco_fee_amount.amount(),
                         line_total: line.line_total.amount(),
                         tint_formula_id: None,
-                        prompts_json: serde_json::json!({}),
+                        prompts_json: prompt_snapshots[index].clone(),
                         vertical_spec_json: serde_json::json!({}),
                         linked_po_line_id: None,
                         fulfilled_qty: line.qty,
@@ -642,6 +664,11 @@ impl Edge {
                     "required_by": input.required_by.map(|d| d.to_string()),
                     "fulfilment_state": if mode_is_queued(&fulfilment_mode) { "open" } else { "fulfilled" },
                     "ship_to": ship_to.clone(),
+                    "discount_card_number": if priced.discount_card_applied {
+                        priced.discount_card.as_ref().map(|c| c.number.clone())
+                    } else {
+                        None
+                    },
                 }),
             ));
             for entry in &outbox_entries {
@@ -669,13 +696,36 @@ impl Edge {
                 lines: priced
                     .lines
                     .iter()
-                    .map(|l| ReceiptLine {
+                    .enumerate()
+                    .map(|(index, l)| ReceiptLine {
                         description: l.description.clone(),
                         qty: l.qty,
                         unit_price: l.unit_price,
                         line_total: l.line_total,
+                        // Prompt answers print under the line
+                        // (#28), as on the invoice.
+                        notes: prompt_snapshots[index]
+                            .as_array()
+                            .map(|answers| {
+                                answers
+                                    .iter()
+                                    .filter_map(|a| {
+                                        Some(format!(
+                                            "{} {}",
+                                            a.get("text")?.as_str()?,
+                                            a.get("answer")?.as_str()?
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     })
                     .collect(),
+                discount_card: if priced.discount_card_applied {
+                    priced.discount_card.as_ref().map(|c| c.display_label())
+                } else {
+                    None
+                },
                 subtotal: priced.subtotal,
                 tax_total: priced.tax_total,
                 eco_fee_total: priced.eco_fee_total,
@@ -719,6 +769,24 @@ impl Edge {
                 }
                 .to_string(),
             ),
+            tax_exempt: priced.tax_exemption.exempt,
+            tax_exempt_warning: priced.tax_exemption.warning(),
+            discount_card_number: if priced.discount_card_applied {
+                priced.discount_card.as_ref().map(|c| c.number.clone())
+            } else {
+                None
+            },
+            discount_card_name: if priced.discount_card_applied {
+                priced.discount_card.as_ref().and_then(|c| c.name.clone())
+            } else {
+                None
+            },
+            discount_card_pct: if priced.discount_card_applied {
+                priced.discount_card.as_ref().map(|c| c.discount_pct)
+            } else {
+                None
+            },
+            discount_card_applied: priced.discount_card_applied,
         })
     }
 

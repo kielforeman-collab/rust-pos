@@ -523,7 +523,7 @@ mod tests {
 
     /// The reporting primitive `migrate schema` and `hq` share: a
     /// fresh database reports no applied versions, `migrate`
-    /// applies 0001–0033 (0008 does not exist), and a second run
+    /// applies every migration on disk (0008 does not exist), and a second run
     /// changes nothing.
     #[tokio::test]
     async fn migration_report_is_idempotent() {
@@ -531,13 +531,20 @@ mod tests {
         assert!(applied_migration_versions(&pool).await.is_empty());
         rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
         let applied = applied_migration_versions(&pool).await;
-        assert_eq!(
-            applied,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33
-            ]
-        );
+        // Expected set derived from the migration files on disk, so
+        // adding a migration never breaks this test with a stale list.
+        let migrations_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rp-db/migrations/sqlite");
+        let mut expected: Vec<i64> = std::fs::read_dir(&migrations_dir)
+            .expect("read sqlite migrations dir")
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                name.get(..4)?.parse::<i64>().ok()
+            })
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(applied, expected);
         rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
         assert_eq!(applied_migration_versions(&pool).await, applied);
     }

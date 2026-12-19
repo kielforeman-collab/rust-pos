@@ -40,9 +40,9 @@
 //!
 //! Post-v1.3.0 mail job ([`register_mail_jobs`], 07:30 UTC):
 //! `send-queued-mail` — delivers every queued (and retries every
-//! failed) entry in the file-based email outbox over SMTP when
-//! `RP_SMTP_*` is configured; succeeds with a count left queued
-//! when it is not.
+//! failed) entry in the file-based email outbox and the Wave 8
+//! #19 in-app email sent log over SMTP when `RP_SMTP_*` is
+//! configured; succeeds with counts left queued when it is not.
 
 pub mod mail;
 pub mod phase2;

@@ -4040,6 +4040,8 @@ version = "1.6.0"
 dependencies = [
  "chrono",
  "lettre",
+ "rp-db",
+ "rp-domain",
  "rp-reports",
  "serde",
  "thiserror 2.0.21",
@@ -4117,6 +4119,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "uuid",

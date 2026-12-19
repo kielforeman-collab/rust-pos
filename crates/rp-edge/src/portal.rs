@@ -357,6 +357,7 @@ impl Edge {
                 unit_cost: Money::new(product.standard_cost, self.currency()),
                 list_unit_price: None,
                 manual_discount_pct: None,
+                prompt_answers: Vec::new(),
             });
         }
         let priced = self.price_order_lines(None, None, None, &lines).await?;
@@ -638,12 +639,15 @@ impl Edge {
             self.currency(),
         )
         .await;
+        // Portal/BOPIS orders present no discount card and
+        // answer no item prompts (till-only, Wave 8 #15/#28).
         price_lines(
             self.pool(),
             &ctx,
             customer_id,
             job_id,
             price_level_id,
+            None,
             lines,
         )
         .await
@@ -746,5 +750,6 @@ fn formula_line(
         unit_cost: Money::new(product.standard_cost, currency),
         list_unit_price: None,
         manual_discount_pct: None,
+        prompt_answers: Vec::new(),
     }
 }

@@ -53,6 +53,38 @@ pub struct InvoiceLine {
     /// `Gallon`, `Quart`, `5-gal pail`, `Sample pot`.
     pub size_label: String,
     pub tint: Option<InvoiceTint>,
+    /// Item-prompt answers snapshot on the line (Wave 8
+    /// #28), displayed under the description on the invoice
+    /// and ticket. Empty when the line answered nothing
+    /// (including pre-#28 lines, whose `prompts_json` is
+    /// `{}`).
+    #[serde(default)]
+    pub prompt_answers: Vec<InvoicePromptAnswer>,
+}
+
+/// One answered item prompt on an invoice line (Wave 8
+/// #28): the question as asked at sale time plus the
+/// answer given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvoicePromptAnswer {
+    pub prompt_id: Option<Uuid>,
+    pub group_name: Option<String>,
+    pub text: String,
+    pub required: bool,
+    pub answer: String,
+}
+
+/// The discount card that set at least one line's price
+/// (Wave 8 #15), from the transaction snapshot — named on
+/// the invoice even after the card is edited or retired.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvoiceDiscountCard {
+    pub number: String,
+    pub name: Option<String>,
+    pub discount_pct: Decimal,
+    /// Preformatted label, e.g. `Contractor loyalty
+    /// (CARD-1, 10% off)`.
+    pub label: String,
 }
 
 /// One tender on the invoice.
@@ -165,6 +197,10 @@ pub struct InvoiceView {
     #[serde(default)]
     pub ship_to_source: String,
     pub lines: Vec<InvoiceLine>,
+    /// Discount card that applied to this sale (Wave 8
+    /// #15); `None` when no card set any line's price.
+    #[serde(default)]
+    pub discount_card: Option<InvoiceDiscountCard>,
     pub tenders: Vec<InvoiceTender>,
     pub totals: InvoiceTotals,
     /// Till-captured signature, when the sale took one.
@@ -235,6 +271,37 @@ fn json_decimal(value: &serde_json::Value) -> Option<Decimal> {
     }
 }
 
+/// Parse a line's `prompts_json` snapshot (Wave 8 #28):
+/// an array of `{prompt_id, group_name, text, required,
+/// answer}`. Anything else (the pre-#28 `{}` default, a
+/// portal order's object) reads as no answers.
+fn parse_prompt_answers(value: &serde_json::Value) -> Vec<InvoicePromptAnswer> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            Some(InvoicePromptAnswer {
+                prompt_id: item
+                    .get("prompt_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| Uuid::parse_str(v).ok()),
+                group_name: item
+                    .get("group_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                text: item.get("text")?.as_str()?.to_string(),
+                required: item
+                    .get("required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                answer: item.get("answer")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
 impl Edge {
     /// Build the invoice render data for a transaction (404 when
     /// the id is unknown).
@@ -268,6 +335,7 @@ impl Edge {
                 line_total: line.line_total,
                 size_label: size_label_for_volume(volume_ml, &line.uom_code),
                 tint,
+                prompt_answers: parse_prompt_answers(&line.prompts_json),
             });
         }
 
@@ -317,6 +385,18 @@ impl Edge {
             });
 
         let notes = self.invoice_note_views(id).await?;
+        let discount_card = rp_db::get_transaction_discount_card(self.pool(), id)
+            .await?
+            .map(|card| InvoiceDiscountCard {
+                label: rp_db::discount_card_label(
+                    card.name.as_deref(),
+                    &card.number,
+                    card.discount_pct,
+                ),
+                number: card.number,
+                name: card.name,
+                discount_pct: card.discount_pct,
+            });
         let fulfilment = rp_db::get_transaction_fulfilment(self.pool(), id).await?;
         let (ship_to, ship_to_source) = rp_db::effective_ship_to(self.pool(), id).await?;
 
@@ -372,6 +452,7 @@ impl Edge {
             ship_to,
             ship_to_source,
             lines: invoice_lines,
+            discount_card,
             tenders,
             totals: InvoiceTotals {
                 subtotal: tx.subtotal,

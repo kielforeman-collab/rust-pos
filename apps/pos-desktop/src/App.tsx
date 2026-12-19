@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import {
+  applicableItemPrompts,
   checkout,
   closeTill,
   getAccountTheme,
@@ -11,6 +12,7 @@ import {
   lastReceiptText,
   listHolds,
   listReturnReasonCodes,
+  lookupDiscountCard,
   listSalespeople,
   openTill,
   parkHold,
@@ -67,6 +69,7 @@ import Sidebar from './components/Sidebar'
 import Ticket from './components/Ticket'
 import TillPanel, { type FulfilmentMode } from './components/TillPanel'
 import TintModal from './components/TintModal'
+import ItemPromptModal from './components/ItemPromptModal'
 import TopBar from './components/TopBar'
 import StoreSetupPrompt from './components/StoreSetupPrompt'
 import { useTheme } from '../../shared-themes/themes'
@@ -75,8 +78,10 @@ import { listCustomerJobs, type CustomerJob } from './jobsApi'
 import type { StoreSettingsResponse } from './backofficeTypes'
 import { parseScannerInput } from './scan'
 import type {
+  ApplicableItemPrompt,
   ArCustomerSummary,
   CartLine,
+  CartPromptAnswer,
   CompletedSale,
   CustomerSearchResult,
   InvoiceData,
@@ -133,6 +138,7 @@ interface LineSnapshot {
   sizeLabel?: string
   containerVolumeMl?: number | null
   tint?: TintInfo | null
+  promptAnswers?: CartPromptAnswer[]
 }
 
 function syntheticProductId(sku: string): string {
@@ -153,6 +159,7 @@ function cartToSaleInput(
     fulfilmentMode?: FulfilmentMode
     requiredBy?: string
     shipTo?: ShipToAddress
+    discountCardNumber?: string | null
   },
 ): SaleInput {
   return {
@@ -178,6 +185,13 @@ function cartToSaleInput(
         unit_cost: cad(l.unit_cost),
         list_unit_price: Number(l.discPct) > 0 ? cad(l.unit_price) : null,
         manual_discount_pct: Number(l.discPct) > 0 ? l.discPct : null,
+        // Item-prompt answers (#28) ride every SaleInput
+        // this builder makes — checkout enforces required
+        // prompts, holds/quotes carry the answers along.
+        prompt_answers: (l.promptAnswers ?? []).map((a) => ({
+          prompt_id: a.prompt_id,
+          answer: a.answer,
+        })),
       }),
     ),
     tenders: tenders.map(
@@ -202,6 +216,7 @@ function cartToSaleInput(
       Object.values(opts.shipTo).some((v) => v?.trim())
         ? opts.shipTo
         : null,
+    discount_card_number: opts.discountCardNumber?.trim() || null,
   }
 }
 
@@ -279,6 +294,13 @@ function fallbackInvoice(
       disc_pct: l.discPct,
       amount: cad(mulDecimals(discountedPrice(l.unit_price, l.discPct), l.qty || '0')),
       size_label: l.sizeLabel ?? null,
+      prompt_answers: (l.promptAnswers ?? []).map((a) => ({
+        prompt_id: a.prompt_id,
+        group_name: a.group_name ?? null,
+        text: a.text ?? '',
+        required: a.required ?? false,
+        answer: a.answer,
+      })),
       tint: l.tint
         ? `TINT: ${l.tint.colorName} ${l.tint.colorCode} · ${l.tint.base} · Formula: ${l.tint.formula
             .map((f) => {
@@ -290,6 +312,15 @@ function fallbackInvoice(
             .join(', ')}`
         : null,
     })),
+    discount_card:
+      sale.discount_card_applied && sale.discount_card_number
+        ? {
+            number: sale.discount_card_number,
+            name: sale.discount_card_name ?? null,
+            discount_pct: sale.discount_card_pct ?? '0',
+            label: `${sale.discount_card_name ? `${sale.discount_card_name} (${sale.discount_card_number}` : `Discount card ${sale.discount_card_number}`}, ${Number(sale.discount_card_pct ?? 0)}% off${sale.discount_card_name ? ')' : ''}`,
+          }
+        : null,
     tenders: tenders.map((t) => ({
       kind: t.kind,
       amount: cad(t.amount || '0.0000'),
@@ -383,6 +414,17 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [invoice, setInvoice] = useState<{ data: InvoiceData; reprint: boolean } | null>(null)
   const [tintTarget, setTintTarget] = useState<CartLine | null>(null)
+  // Discount card (#15): typed/scanned number vs the applied
+  // number sent with the sale (applied only after the server
+  // validates it, so a partial number never breaks preview).
+  const [discountCardInput, setDiscountCardInput] = useState('')
+  const [appliedDiscountCard, setAppliedDiscountCard] = useState<string | null>(null)
+  // Item prompts (#28): the line whose modal is open.
+  const [promptTarget, setPromptTarget] = useState<{
+    key: string
+    description: string
+    prompts: ApplicableItemPrompt[]
+  } | null>(null)
 
   const [returnTxId, setReturnTxId] = useState('')
   const [returnSku, setReturnSku] = useState('')
@@ -503,13 +545,16 @@ export default function App() {
       return
     }
     const handle = setTimeout(() => {
-      const input = cartToSaleInput(lines, [], customerId, poNumber, { priceLevelId, jobName, jobId, salespersonId })
+      const input = cartToSaleInput(lines, [], customerId, poNumber, {
+        priceLevelId, jobName, jobId, salespersonId,
+        discountCardNumber: appliedDiscountCard,
+      })
       pricePreview(input)
         .then(setPreview)
         .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
     }, 250)
     return () => clearTimeout(handle)
-  }, [lines, session, customerId, poNumber, priceLevelId, jobName, jobId])
+  }, [lines, session, customerId, poNumber, priceLevelId, jobName, jobId, appliedDiscountCard])
 
   const say = (msg: string) => {
     setNotice(msg)
@@ -524,24 +569,56 @@ export default function App() {
     return cartToSaleInput(lines, tenders, customerId, poNumber, {
       priceLevelId, jobName, jobId, salespersonId, signature,
       fulfilmentMode: fulfilment, requiredBy, shipTo,
+      discountCardNumber: appliedDiscountCard,
     })
   }
 
-  function addSnapshot(snapshot: LineSnapshot) {
-    setLines((prev) => {
-      const existing = prev.find(
-        (l) =>
-          l.product_id === snapshot.product_id &&
-          l.discPct === snapshot.discPct &&
-          JSON.stringify(l.tint ?? null) === JSON.stringify(snapshot.tint ?? null),
-      )
-      if (existing) {
-        return prev.map((l) =>
+  function addSnapshot(snapshot: LineSnapshot): { key: string; isNew: boolean } {
+    const existing = lines.find(
+      (l) =>
+        l.product_id === snapshot.product_id &&
+        l.discPct === snapshot.discPct &&
+        JSON.stringify(l.tint ?? null) === JSON.stringify(snapshot.tint ?? null) &&
+        JSON.stringify(l.promptAnswers ?? []) ===
+          JSON.stringify(snapshot.promptAnswers ?? []),
+    )
+    if (existing) {
+      setLines((prev) =>
+        prev.map((l) =>
           l.key === existing.key ? { ...l, qty: String(Number(l.qty) + Number(snapshot.qty)) } : l,
-        )
-      }
-      return [...prev, { key: nextKey(), ...snapshot }]
-    })
+        ),
+      )
+      return { key: existing.key, isNew: false }
+    }
+    const key = nextKey()
+    setLines((prev) => [...prev, { key, ...snapshot }])
+    return { key, isNew: true }
+  }
+
+  /** Item prompts (#28): a newly added line with applicable
+   * prompts opens the modal. Merged lines (qty bump on an
+   * existing line) are not re-prompted — their answers, or
+   * the earlier optional skip, stand. A failed lookup never
+   * blocks adding; checkout still enforces required
+   * prompts server-side. */
+  function maybePromptForLine(snapshot: LineSnapshot, added: { key: string; isNew: boolean }) {
+    if (!added.isNew) return
+    if ((snapshot.promptAnswers ?? []).length > 0) return
+    void applicableItemPrompts(snapshot.product_id)
+      .then((prompts) => {
+        if (prompts.length > 0) {
+          setPromptTarget({
+            key: added.key,
+            description: snapshot.description,
+            prompts,
+          })
+        }
+      })
+      .catch(() => {})
+  }
+
+  function addSnapshotWithPrompts(snapshot: LineSnapshot) {
+    maybePromptForLine(snapshot, addSnapshot(snapshot))
   }
 
   /** Below-cost gate, preserved: a line priced below its unit cost
@@ -559,7 +636,7 @@ export default function App() {
       })
       return
     }
-    addSnapshot(snapshot)
+    addSnapshotWithPrompts(snapshot)
   }
 
   function snapshotFromProduct(p: ProductSearchResult, qty: string): LineSnapshot {
@@ -640,6 +717,7 @@ export default function App() {
       setFulfilment('take_now')
       setDeliveryFee('0.00')
       setSalespersonId('')
+      clearDiscountCard()
       const text = await lastReceiptText()
       setReceiptText(text)
       say(`Sale ${sale.doc_number} complete — ${fmtMoney(sale.grand_total)}${sale.change_due.amount !== '0.0000' ? `, change due ${fmtMoney(sale.change_due)}` : ''}`)
@@ -685,6 +763,7 @@ export default function App() {
     try {
       const { hold_id } = await parkHold(saleInput([]))
       setLines([])
+      clearDiscountCard()
       setHolds((prev) => [...prev, hold_id])
       say(`Hold parked (${hold_id.slice(0, 8)}).`)
     } catch (e) {
@@ -713,6 +792,13 @@ export default function App() {
           unit_cost: l.unit_cost.amount,
           discPct: l.manual_discount_pct ?? '0',
           tint: null,
+          // Prompt answers ride the hold (#28): restored
+          // lines are not re-prompted. Question text is
+          // re-derived if the modal reopens.
+          promptAnswers: (l.prompt_answers ?? []).map((a) => ({
+            prompt_id: a.prompt_id,
+            answer: a.answer,
+          })),
         })),
       )
       if (input.customer_id) {
@@ -726,6 +812,8 @@ export default function App() {
       }
       setRequiredBy(input.required_by ?? '')
       setShipTo(input.ship_to ?? {})
+      setAppliedDiscountCard(input.discount_card_number ?? null)
+      setDiscountCardInput('')
       if (input.job_name) setJobName(input.job_name)
       if (input.job_id) setJobId(input.job_id)
       setHolds((prev) => prev.filter((h) => h !== holdId))
@@ -782,6 +870,7 @@ export default function App() {
         `Layaway ${transaction_id.slice(0, 8)} recorded — deposit ${fmtMoney(cad(layawayDeposit))} of ${fmtMoney(cad(grand))}.`,
       )
       setLines([])
+      clearDiscountCard()
     } catch (e) {
       fail(e)
     }
@@ -903,7 +992,7 @@ export default function App() {
       return
     }
     if (pendingEntry) {
-      addSnapshot(pendingEntry)
+      addSnapshotWithPrompts(pendingEntry)
     }
     setPendingEntry(null)
     setOverrideRequest(null)
@@ -980,17 +1069,64 @@ export default function App() {
     setDeliveryFee(mode === 'delivery' ? DELIVERY_FEE : '0.00')
   }
 
-  function openPayment() {
+  async function applyDiscountCard() {
+    const number = discountCardInput.trim()
+    if (!number) return
+    try {
+      const card = await lookupDiscountCard(number, customerId || null)
+      setAppliedDiscountCard(card.number)
+      setDiscountCardInput('')
+      say(
+        `Discount card ${card.number} applied — ${Number(card.discount_pct)}% off, lowest price wins.`,
+      )
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  function clearDiscountCard() {
+    setAppliedDiscountCard(null)
+    setDiscountCardInput('')
+  }
+
+  async function openPayment() {
     if (lines.length === 0) return
     if (!tillId) {
       setError('Open a till before charging a sale.')
       return
+    }
+    // Required item prompts (#28) block completion: re-check
+    // every line (a resumed hold or a prompt added after the
+    // line was) and open the modal on the first gap instead
+    // of the payment modal. Answered lines pass silently.
+    // The server enforces the same rule at checkout.
+    for (const line of lines) {
+      let prompts: ApplicableItemPrompt[] = []
+      try {
+        prompts = await applicableItemPrompts(line.product_id)
+      } catch {
+        prompts = []
+      }
+      const answered = new Set(
+        (line.promptAnswers ?? [])
+          .filter((a) => a.answer.trim())
+          .map((a) => a.prompt_id),
+      )
+      const missing = prompts.filter((p) => p.required && !answered.has(p.id))
+      if (missing.length > 0) {
+        setPromptTarget({ key: line.key, description: line.description, prompts })
+        setError(
+          `Item prompt required for ${line.sku}: ${missing[0].text}`,
+        )
+        return
+      }
     }
     setPaymentOpen(true)
   }
 
   function newSale() {
     setLines([])
+    clearDiscountCard()
     setSaleNote('')
     setInternalNote('')
     setInvoice(null)
@@ -1326,7 +1462,10 @@ export default function App() {
                 <div className="totals preview-strip">
                   <div><span>Subtotal</span><strong>{fmtMoney(preview.subtotal)}</strong></div>
                   <div><span>Eco fees</span><strong>{fmtMoney(preview.eco_fee_total)}</strong></div>
-                  <div><span>Tax</span><strong>{fmtMoney(preview.tax_total)}</strong></div>
+                  <div><span>Tax{preview.tax_exempt ? ' (exempt)' : ''}</span><strong>{fmtMoney(preview.tax_total)}</strong></div>
+                  {preview.tax_exempt_warning && (
+                    <p className="hint" role="alert">{preview.tax_exempt_warning}</p>
+                  )}
                   <div><span>POS fee</span><strong>{fmtMoney(preview.pos_fee_total)}</strong></div>
                   <div className="grand"><span>Total</span><strong>{fmtMoney(preview.grand_total)}</strong></div>
                   <p className="hint">Card tenders add a 3% surcharge at charge time; the charged total is authoritative.</p>
@@ -1438,6 +1577,11 @@ export default function App() {
             onRequiredBy={setRequiredBy}
             shipTo={shipTo}
             onShipTo={setShipTo}
+            discountCardInput={discountCardInput}
+            onDiscountCardInput={setDiscountCardInput}
+            appliedDiscountCard={appliedDiscountCard}
+            onApplyDiscountCard={() => void applyDiscountCard()}
+            onClearDiscountCard={clearDiscountCard}
             showFulfilment={txnTab === 'sale'}
             grandDue={grandDue}
             tillOpen={!!tillId}
@@ -1447,7 +1591,7 @@ export default function App() {
             countedCash={countedCash}
             onCountedCash={setCountedCash}
             onCloseTill={() => void doCloseTill()}
-            onComplete={openPayment}
+            onComplete={() => void openPayment()}
             completeDisabled={busy || lines.length === 0}
             onHold={() => void doParkHold()}
             onQuote={() => void doQuote()}
@@ -1595,6 +1739,27 @@ export default function App() {
           }}
           onClose={() => setTintTarget(null)}
           onToast={say}
+        />
+      )}
+      {promptTarget && (
+        <ItemPromptModal
+          description={promptTarget.description}
+          prompts={promptTarget.prompts}
+          initialAnswers={
+            lines.find((l) => l.key === promptTarget.key)?.promptAnswers ?? []
+          }
+          onSave={(answers) => {
+            setLines((prev) =>
+              prev.map((x) =>
+                x.key === promptTarget.key ? { ...x, promptAnswers: answers } : x,
+              ),
+            )
+            setPromptTarget(null)
+          }}
+          onRemoveItem={() => {
+            setLines((prev) => prev.filter((x) => x.key !== promptTarget.key))
+            setPromptTarget(null)
+          }}
         />
       )}
       {storeSetup && !storeSetupDismissed && (

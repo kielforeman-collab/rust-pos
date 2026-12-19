@@ -87,6 +87,14 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        // A quote is not a completion: required prompts may
+        // stay open (#28), but answers given are stored, and
+        // a presented discount card (#15) is validated and
+        // priced exactly as at checkout.
+        let prompt_snapshots = self.validate_prompt_answers(&input.lines, false).await?;
+        let discount_card = self
+            .resolve_discount_card(input.discount_card_number.as_deref(), input.customer_id)
+            .await?;
         let ctx = PricingContext::load(
             &self.pool,
             self.config.org_id,
@@ -104,6 +112,7 @@ impl Edge {
             input.customer_id,
             input.job_id,
             price_level_id,
+            discount_card.as_ref(),
             &input.lines,
         )
         .await?;
@@ -160,6 +169,14 @@ impl Edge {
             validate_ship_to(input.ship_to.as_ref())?.as_ref(),
         )
         .await?;
+        if priced.discount_card_applied {
+            rp_db::set_transaction_discount_card_exec(
+                &mut *db_tx,
+                tx_id,
+                priced.discount_card.as_ref(),
+            )
+            .await?;
+        }
         for (index, line) in priced.lines.iter().enumerate() {
             rp_db::insert_transaction_line(
                 &mut *db_tx,
@@ -179,7 +196,7 @@ impl Edge {
                     eco_fee_amount: line.eco_fee_amount.amount(),
                     line_total: line.line_total.amount(),
                     tint_formula_id: None,
-                    prompts_json: serde_json::json!({}),
+                    prompts_json: prompt_snapshots[index].clone(),
                     vertical_spec_json: serde_json::json!({}),
                     linked_po_line_id: None,
                     fulfilled_qty: Decimal::ZERO,
@@ -213,6 +230,14 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        // A layaway takes a deposit, so it completes like a
+        // sale: required prompts block it (#28) and a
+        // presented discount card (#15) is validated/priced
+        // as at checkout, before the deposit is authorized.
+        let prompt_snapshots = self.validate_prompt_answers(&input.lines, true).await?;
+        let discount_card = self
+            .resolve_discount_card(input.discount_card_number.as_deref(), input.customer_id)
+            .await?;
         let ctx = PricingContext::load(
             &self.pool,
             self.config.org_id,
@@ -230,6 +255,7 @@ impl Edge {
             input.customer_id,
             input.job_id,
             price_level_id,
+            discount_card.as_ref(),
             &input.lines,
         )
         .await?;
@@ -353,6 +379,14 @@ impl Edge {
                 validate_ship_to(input.ship_to.as_ref())?.as_ref(),
             )
             .await?;
+            if priced.discount_card_applied {
+                rp_db::set_transaction_discount_card_exec(
+                    &mut *db_tx,
+                    tx_id,
+                    priced.discount_card.as_ref(),
+                )
+                .await?;
+            }
             for (index, line) in priced.lines.iter().enumerate() {
                 rp_db::insert_transaction_line(
                     &mut *db_tx,
@@ -372,7 +406,7 @@ impl Edge {
                         eco_fee_amount: line.eco_fee_amount.amount(),
                         line_total: line.line_total.amount(),
                         tint_formula_id: None,
-                        prompts_json: serde_json::json!({}),
+                        prompts_json: prompt_snapshots[index].clone(),
                         vertical_spec_json: serde_json::json!({}),
                         linked_po_line_id: None,
                         fulfilled_qty: Decimal::ZERO,

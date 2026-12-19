@@ -61,6 +61,20 @@ export default function Ticket({ lines, preview, onQty, onDisc, onRemove, onTint
                     <button type="button" className="link-btn" onClick={() => onClearTint(l.key)}>Remove tint</button>
                   </span>
                 )}
+                {(l.promptAnswers ?? []).map((a) => (
+                  <span key={a.prompt_id} className="tint-line">
+                    {a.text ? `${a.text} ` : ''}
+                    {a.answer}
+                  </span>
+                ))}
+                {preview?.lines[i]?.discount_card_applied && (
+                  <span className="tint-line">
+                    Discount card price
+                    {preview.discount_card_number
+                      ? ` (${preview.discount_card_number})`
+                      : ''}
+                  </span>
+                )}
                 {!l.tint && l.containerVolumeMl != null && (
                   <span className="tint-line untinted">
                     UNTINTED — stock colour

@@ -34,6 +34,8 @@ import type {
   DeliveryView,
   EcoRemittanceReport,
   EmailDelivery,
+  EmailLogEntry,
+  EmailLogSendSummary,
   ForecastReport,
   HardwareSettingsResponse,
   HqSyncConflict,
@@ -54,6 +56,7 @@ import type {
   PriceExceptionReport,
   Promotion,
   SalesReports,
+  SameStoreReport,
   PrintBarcodeLabelsResponse,
   RevokeServiceTokenResponse,
   RevokeUserSessionsResponse,
@@ -64,6 +67,7 @@ import type {
   ShiftTemplate,
   SlowStockReport,
   TaxRemittanceReport,
+  TaxExemptExpiryReport,
   StaffShift,
   StoreSettingsResponse,
   TimeclockEntry,
@@ -474,6 +478,18 @@ export async function getTaxRemittanceCsv(start: string, end: string): Promise<s
   return httpText(`/bi/tax-remittance?${q}`)
 }
 
+export async function getTaxExemptExpiry(
+  withinDays: number,
+): Promise<TaxExemptExpiryReport> {
+  const q = new URLSearchParams({ within_days: String(withinDays) })
+  return http(`/bi/tax-exempt-expiry?${q}`)
+}
+
+export async function getTaxExemptExpiryCsv(withinDays: number): Promise<string> {
+  const q = new URLSearchParams({ within_days: String(withinDays), format: 'csv' })
+  return httpText(`/bi/tax-exempt-expiry?${q}`)
+}
+
 export async function getSlowStockReport(params: {
   storeId?: string
   asOf?: string
@@ -717,6 +733,67 @@ export async function listEmailOutbox(): Promise<EmailDelivery[]> {
 
 export async function sendQueuedMail(): Promise<SendQueuedMailSummary> {
   return http('/bi/email-outbox/send', {})
+}
+
+// Same-store sales + new accounts (Wave 8 #29): YoY net
+// sales per store (missing prior year is null/N/A, never
+// zero) plus accounts opened in the period / prior 12
+// months. ReportView-gated server-side.
+export async function getSameStoreReport(params: {
+  from: string
+  to: string
+  storeId?: string
+}): Promise<SameStoreReport> {
+  const q = new URLSearchParams({ from: params.from, to: params.to })
+  if (params.storeId) q.set('store_id', params.storeId)
+  return http(`/bi/same-store?${q}`)
+}
+
+export async function getSameStoreCsv(params: {
+  from: string
+  to: string
+  storeId?: string
+}): Promise<string> {
+  const q = new URLSearchParams({ from: params.from, to: params.to, format: 'csv' })
+  if (params.storeId) q.set('store_id', params.storeId)
+  return httpText(`/bi/same-store?${q}`)
+}
+
+// In-app email (Wave 8 #19): compose/queue from the invoice
+// and customer screens, the sent log, and send-queued.
+// CustomerManage/ArView-gated server-side. The returned
+// row's status is real — `sent` only when the SMTP
+// transport accepted it, `queued` with the not-configured
+// note when no SMTP is set up.
+export interface QueueEmailRequest {
+  recipient?: string | null
+  subject: string
+  body: string
+  customer_id?: string | null
+  transaction_id?: string | null
+  attachment_type?: 'invoice' | 'statement' | 'none'
+  attachment_ref?: string | null
+}
+
+export async function queueEmail(request: QueueEmailRequest): Promise<EmailLogEntry> {
+  return http('/pos/email/queue', request)
+}
+
+export async function listEmailLog(params?: {
+  customerId?: string
+  transactionId?: string
+  limit?: number
+}): Promise<EmailLogEntry[]> {
+  const q = new URLSearchParams()
+  if (params?.customerId) q.set('customer_id', params.customerId)
+  if (params?.transactionId) q.set('transaction_id', params.transactionId)
+  if (params?.limit !== undefined) q.set('limit', String(params.limit))
+  const suffix = q.toString() ? `?${q}` : ''
+  return http(`/pos/email/log${suffix}`)
+}
+
+export async function sendQueuedEmailLog(): Promise<EmailLogSendSummary> {
+  return http('/pos/email/send-queued', {})
 }
 
 export type AccountingJournal = 'daily-sales' | 'tax' | 'ar-payments' | 'cogs'

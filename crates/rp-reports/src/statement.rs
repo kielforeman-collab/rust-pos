@@ -357,6 +357,181 @@ pub fn statement_pdf_sha256(pdf_bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Parse a `"YYYY-MM"` period into its first and last day.
+/// Strict shape (4-digit year, 2-digit month): a malformed
+/// period is an error, not a silent default.
+pub fn parse_statement_period(period: &str) -> Result<(NaiveDate, NaiveDate), ReportError> {
+    let invalid = || ReportError::InvalidInput(format!("period must be YYYY-MM, got {period:?}"));
+    let (year, month) = period.split_once('-').ok_or_else(invalid)?;
+    if year.len() != 4 || month.len() != 2 {
+        return Err(invalid());
+    }
+    let year: i32 = year.parse().map_err(|_| invalid())?;
+    let month: u32 = month.parse().map_err(|_| invalid())?;
+    let start = NaiveDate::from_ymd_opt(year, month, 1).ok_or_else(invalid)?;
+    Ok((start, last_day_of_month(start)))
+}
+
+/// One aging bucket out of a stored `aging_json` value. Two
+/// writers freeze statements: the edge batch stores plain
+/// decimal strings (`{"current": "553.75", …}`), while
+/// [`persist_statement`] serialises `Money` objects
+/// (`{"current": {"amount": "553.75", "currency": "Usd"}, …}`).
+/// Both read back to the same figures.
+fn aging_bucket(
+    value: &serde_json::Value,
+    key: &str,
+    currency: Currency,
+) -> Result<Money, ReportError> {
+    let bucket = value.get(key).ok_or_else(|| {
+        ReportError::InvalidInput(format!("statement aging_json is missing bucket {key}"))
+    })?;
+    match bucket {
+        serde_json::Value::String(text) => Ok(Money::from_str_amount(text, currency)?),
+        serde_json::Value::Object(map) => {
+            let text = map.get("amount").and_then(|v| v.as_str()).ok_or_else(|| {
+                ReportError::InvalidInput(format!(
+                    "statement aging_json bucket {key} has no amount"
+                ))
+            })?;
+            Ok(Money::from_str_amount(text, currency)?)
+        }
+        _ => Err(ReportError::InvalidInput(format!(
+            "statement aging_json bucket {key} is not a decimal"
+        ))),
+    }
+}
+
+fn aging_from_json(
+    value: &serde_json::Value,
+    currency: Currency,
+) -> Result<AgingSummary, ReportError> {
+    Ok(AgingSummary {
+        current: aging_bucket(value, "current", currency)?,
+        days_31_60: aging_bucket(value, "31-60", currency)?,
+        days_61_90: aging_bucket(value, "61-90", currency)?,
+        days_91_120: aging_bucket(value, "91-120", currency)?,
+        over_120: aging_bucket(value, "120+", currency)?,
+    })
+}
+
+/// Ledger lines for a frozen statement: entries dated inside
+/// the period, oldest first, with the ledger's signed amounts.
+fn frozen_statement_lines(
+    entries: &[ArLedgerEntry],
+    period_start: NaiveDate,
+    period_end: NaiveDate,
+    currency: Currency,
+) -> Vec<StatementLine> {
+    let mut lines: Vec<StatementLine> = entries
+        .iter()
+        .filter(|e| {
+            let day = e.created_at.date_naive();
+            day >= period_start && day <= period_end
+        })
+        .map(|e| StatementLine {
+            entry_id: e.id,
+            entry_date: e.created_at.date_naive(),
+            entry_type: e.entry_type.clone(),
+            reference: e.reference_id.to_string(),
+            amount: Money::new(e.amount, currency),
+            due_date: e.due_date,
+        })
+        .collect();
+    lines.sort_by_key(|l| l.entry_date);
+    lines
+}
+
+/// Rebuild a frozen [`Statement`] from its stored row plus
+/// the append-only ledger (the lines are stable — the ledger
+/// is never rewritten). `Ok(None)` when the batch has not
+/// run for this account + period yet. The caller validates
+/// the customer's org ownership first.
+pub async fn frozen_statement(
+    pool: &rp_db::AnyPool,
+    customer: &Customer,
+    period: &str,
+    currency: Currency,
+) -> Result<Option<Statement>, ReportError> {
+    let (start, end) = parse_statement_period(period)?;
+    let Some(row) = rp_db::get_statement(pool, customer.id, start, end).await? else {
+        return Ok(None);
+    };
+    let entries = rp_db::list_ar_entries_for_customer(pool, customer.id).await?;
+    Ok(Some(Statement {
+        id: row.id,
+        customer_id: row.customer_id,
+        account_number: customer.account_number.clone(),
+        currency,
+        period_start: row.period_start,
+        period_end: row.period_end,
+        opening_balance: Money::new(row.opening_balance, currency),
+        charges_total: Money::new(row.charges_total, currency),
+        payments_total: Money::new(row.payments_total, currency),
+        finance_charge_total: Money::new(row.finance_charge_total, currency),
+        closing_balance: Money::new(row.closing_balance, currency),
+        aging: aging_from_json(&row.aging_json, currency)?,
+        lines: frozen_statement_lines(&entries, start, end, currency),
+    }))
+}
+
+/// Render a frozen statement to real Typst PDF bytes,
+/// recording the hash on the frozen row. Returns
+/// `(bytes, sha256, file_name)`. Fails — never a fake PDF —
+/// when the customer is outside the org, the batch has not
+/// run for the period, or no Typst binary resolves. This is
+/// the one renderer behind the statement download endpoint
+/// and the Wave 8 #19 statement-email attachment, so both
+/// attach/download the identical document. `fallback_name`
+/// names the org/store when their rows are missing.
+pub async fn frozen_statement_pdf(
+    pool: &rp_db::AnyPool,
+    org_id: Uuid,
+    store_id: Uuid,
+    customer_id: Uuid,
+    period: &str,
+    currency: Currency,
+    fallback_name: &str,
+) -> Result<(Vec<u8>, String, String), ReportError> {
+    let customer = rp_db::get_customer(pool, customer_id).await?;
+    if customer.org_id != org_id {
+        return Err(ReportError::InvalidInput(format!(
+            "customer {customer_id} is not in this organization"
+        )));
+    }
+    let statement = frozen_statement(pool, &customer, period, currency)
+        .await?
+        .ok_or_else(|| {
+            ReportError::InvalidInput(format!(
+                "no statement for customer {customer_id} in period {period} — run the batch first"
+            ))
+        })?;
+    let org_name = rp_db::get_organization(pool, org_id)
+        .await
+        .map(|org| org.name)
+        .unwrap_or_else(|_| fallback_name.to_string());
+    let store_name = rp_db::get_store(pool, store_id)
+        .await
+        .map(|store| store.name)
+        .unwrap_or_else(|_| fallback_name.to_string());
+    let header = header_for(&customer, &org_name, &store_name, statement.period_end);
+    let pdf = render_statement_pdf(&statement, &header, None)?;
+    let sha256 = statement_pdf_sha256(&pdf);
+    rp_db::set_statement_pdf_sha256(pool, statement.id, &sha256).await?;
+    let safe_account: String = customer
+        .account_number
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok((pdf, sha256, format!("{safe_account}-{period}.pdf")))
+}
+
 // --- batch builder -----------------------------------------------------------
 
 /// Parse a `"YYYY-MM"` period into its first day.

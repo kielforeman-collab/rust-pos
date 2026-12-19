@@ -48,6 +48,7 @@ import ApplyPaymentModal from './ApplyPaymentModal'
 import CustomerFormModal from './CustomerFormModal'
 import HistoryModal from './HistoryModal'
 import InvoiceView from './InvoiceView'
+import EmailComposeModal, { type EmailComposeInitial } from './EmailComposeModal'
 
 function displayName(c: CustomerSearchResult): string {
   return c.company_name ?? ([c.first_name, c.last_name].filter(Boolean).join(' ') || c.account_number)
@@ -115,6 +116,7 @@ export default function AccountsScreen({
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [emailCompose, setEmailCompose] = useState<EmailComposeInitial | null>(null)
   const [invoice, setInvoice] = useState<{ data: InvoiceData; reprint: boolean } | null>(null)
 
   const loadAr = useCallback(async () => {
@@ -454,33 +456,45 @@ export default function AccountsScreen({
     }
   }
 
-  // Email a statement preview the same way invoices are emailed
-  // (InvoiceView): a mailto: compose in the operator's own mail
-  // client — there is no live SMTP send anywhere in the POS.
-  // mailto: cannot attach a file, so the body says to attach the
-  // downloaded statement PDF.
+  // Email a statement preview through the in-app compose
+  // dialog (Wave 8 #19): queueing writes a sent-log row and
+  // the frozen statement PDF is attached at send time. The
+  // status shown is real — queued (SMTP not configured yet)
+  // is never presented as sent.
   function doEmailStatement() {
     if (!stmtPreview || !selected) return
-    const email = selected.email
-    if (!email) {
-      onToast('No email address on file for this customer — type an address to email the statement.')
-      return
-    }
     const period = stmtPreview.period_start.slice(0, 7)
-    const subject = `Statement ${period} — ${stmtPreview.account_number} — North Shore Decorating Centre`
-    const bodyLines = [
-      `Statement for ${selected.company_name ?? selected.account_number} (${stmtPreview.account_number}), ${period}.`,
-      `Opening balance: ${fmtMoney(stmtPreview.opening_balance)}`,
-      `Charges: ${fmtMoney(stmtPreview.charges_total)}`,
-      `Payments: ${fmtMoney(stmtPreview.payments_total)}`,
-      `Finance charges: ${fmtMoney(stmtPreview.finance_charge_total)}`,
-      `Closing balance: ${fmtMoney(stmtPreview.closing_balance)}`,
-      '',
-      'The statement PDF is attached separately — download it from the Statements list and attach it to this email.',
-      '',
-      'Thank you for shopping at North Shore Decorating Centre.',
-    ]
-    window.location.href = `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join('\n'))}`
+    setEmailCompose({
+      recipient: selected.email ?? '',
+      subject: `Statement ${period} — ${stmtPreview.account_number} — North Shore Decorating Centre`,
+      body: [
+        `Statement for ${selected.company_name ?? selected.account_number} (${stmtPreview.account_number}), ${period}.`,
+        `Opening balance: ${fmtMoney(stmtPreview.opening_balance)}`,
+        `Charges: ${fmtMoney(stmtPreview.charges_total)}`,
+        `Payments: ${fmtMoney(stmtPreview.payments_total)}`,
+        `Finance charges: ${fmtMoney(stmtPreview.finance_charge_total)}`,
+        `Closing balance: ${fmtMoney(stmtPreview.closing_balance)}`,
+        '',
+        'The statement PDF is attached.',
+        '',
+        'Thank you for shopping at North Shore Decorating Centre.',
+      ].join('\n'),
+      customerId: selected.id,
+      attachmentType: 'statement',
+      attachmentRef: period,
+    })
+  }
+
+  function doEmailCustomer() {
+    if (!selected) return
+    setEmailCompose({
+      recipient: selected.email ?? '',
+      subject: `North Shore Decorating Centre — ${selected.account_number}`,
+      body: '',
+      customerId: selected.id,
+      attachmentType: 'none',
+      attachmentRef: null,
+    })
   }
 
   if (!storeId) return <section className="screen"><p className="screen-empty">Loading store…</p></section>
@@ -754,6 +768,13 @@ export default function AccountsScreen({
                 >
                   Purchase history
                 </button>
+                <button
+                  type="button"
+                  className="screen-btn"
+                  onClick={() => doEmailCustomer()}
+                >
+                  Email customer
+                </button>
               </div>
 
               <div className="screen-sub">
@@ -1003,8 +1024,9 @@ export default function AccountsScreen({
                       </button>
                     </div>
                     <p className="screen-note">
-                      Email opens a compose window in your mail app with the statement totals — attach
-                      the downloaded statement PDF yourself; mail links cannot attach files.
+                      Email opens the in-app compose dialog; the statement PDF is attached when
+                      the email is sent, and the sent log records the real status (queued until
+                      SMTP is configured — never shown as sent before it is).
                     </p>
                   </div>
                 )}
@@ -1234,6 +1256,13 @@ export default function AccountsScreen({
             setInvoice({ data: inv, reprint: true })
           }}
           onClose={() => setHistoryOpen(false)}
+          onToast={onToast}
+        />
+      )}
+      {emailCompose && (
+        <EmailComposeModal
+          initial={emailCompose}
+          onClose={() => setEmailCompose(null)}
           onToast={onToast}
         />
       )}

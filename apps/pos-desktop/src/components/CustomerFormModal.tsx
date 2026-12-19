@@ -5,8 +5,8 @@
 // contact, address, pricing, tax-exempt, and counter rules.
 
 import { useEffect, useState, type FormEvent } from 'react'
-import { createCustomer, getCustomerShipTo, updateCustomer } from '../api'
-import type { CustomerInputPayload, CustomerSearchResult, PriceLevel, ShipToAddress } from '../types'
+import { createCustomer, getCustomerShipTo, listTaxExemptGroups, updateCustomer } from '../api'
+import type { CustomerInputPayload, CustomerSearchResult, PriceLevel, ShipToAddress, TaxExemptGroup } from '../types'
 
 const CUSTOMER_TYPES = [
   { value: 'retail', label: 'Retail' },
@@ -66,6 +66,15 @@ export default function CustomerFormModal({
   const [priceLevelId, setPriceLevelId] = useState(customer?.price_level_id ?? '')
   const [taxExemptCert, setTaxExemptCert] = useState(customer?.tax_exempt_cert ?? '')
   const [taxExemptExpires, setTaxExemptExpires] = useState(customer?.tax_exempt_expires ?? '')
+  const [taxExemptGroupId, setTaxExemptGroupId] = useState(customer?.tax_exempt_group_id ?? '')
+  const [taxExemptGroups, setTaxExemptGroups] = useState<TaxExemptGroup[]>([])
+  useEffect(() => {
+    let cancelled = false
+    void listTaxExemptGroups(true)
+      .then((groups) => { if (!cancelled) setTaxExemptGroups(groups) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
   const [requirePo, setRequirePo] = useState(customer?.require_po_number ?? false)
   const [requireJob, setRequireJob] = useState(customer?.require_job_name ?? false)
   const [notes, setNotes] = useState(customer?.notes ?? '')
@@ -115,6 +124,7 @@ export default function CustomerFormModal({
       price_level_id: priceLevelId || null,
       tax_exempt_cert: taxExemptCert.trim() || null,
       tax_exempt_expires: taxExemptExpires.trim() || null,
+      tax_exempt_group_id: taxExemptGroupId || null,
       require_po_number: requirePo,
       require_job_name: requireJob,
       // Keep stored credit controls untouched when not editable so the
@@ -397,6 +407,22 @@ export default function CustomerFormModal({
                 />
               </label>
               <label>
+                Tax-exempt group
+                <select
+                  className="screen-input"
+                  value={taxExemptGroupId}
+                  disabled={busy}
+                  onChange={(e) => setTaxExemptGroupId(e.target.value)}
+                >
+                  <option value="">No group</option>
+                  {taxExemptGroups.map((g) => (
+                    <option key={g.id} value={g.id} disabled={!g.active && g.id !== taxExemptGroupId}>
+                      {g.name} ({g.cert_number}{g.expires_on ? `, exp. ${g.expires_on}` : ''}){g.active ? '' : ' — retired'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
                 Tax-exempt expires
                 <input
                   type="date"
@@ -407,6 +433,11 @@ export default function CustomerFormModal({
                 />
               </label>
             </div>
+            <p className="screen-note">
+              A customer certificate above overrides the group certificate;
+              leave it blank to inherit the group&apos;s. Expired
+              certificates are taxed at the till with a warning.
+            </p>
             <div className="screen-form-row" style={{ alignItems: 'center' }}>
               <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
                 <input

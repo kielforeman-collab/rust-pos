@@ -52,6 +52,30 @@
 //! * `POST /admin/return-reason-codes` + `POST
 //!   /admin/return-reason-codes/{id}` — create / update / retire
 //!   a reason code (Manager / Admin; `PricingManage`)
+//! * `GET /pos/tax-exempt-groups?include_inactive=` — tax-exempt
+//!   group pick list (Wave 8 #23; `PosCheckout`)
+//! * `POST /admin/tax-exempt-groups` + `POST
+//!   /admin/tax-exempt-groups/{id}` — create / update / retire
+//!   a group (Manager / Admin; `PricingManage`)
+//! * `POST /pos/customers/{id}/tax-exempt-group` — assign /
+//!   clear group membership (`CustomerManage`); returns the
+//!   effective exemption
+//! * `GET /pos/customers/{id}/tax-exemption` — effective
+//!   exemption today (own override vs group inheritance)
+//! * `GET /bi/tax-exempt-expiry?as_of=&within_days=&format=` —
+//!   expired / expiring cert warnings (Wave 8 #23; `ReportView`)
+//! * `POST /pos/email/queue` — compose + queue in-app email
+//!   (Wave 8 #19; `CustomerManage` or `ArView`, audited);
+//!   immediate send attempt when SMTP is configured, else
+//!   the sent-log row stays `queued` with the reason
+//! * `GET /pos/email/log?customer_id=&transaction_id=&limit=` —
+//!   the email sent log, newest first (same gate)
+//! * `POST /pos/email/send-queued` — send/retry the sent
+//!   log's queued + failed rows (same gate, audited)
+//! * `GET /bi/same-store?from=&to=&store_id=&format=json|csv`
+//!   — YoY same-store net sales (missing prior year `N/A`)
+//!   plus new accounts opened / prior 12 months (Wave 8
+//!   #29; `ReportView`)
 //! * `POST /pos/holds` — [`SaleInput`](crate::types::SaleInput) (park; returns `{hold_id}`)
 //! * `GET /pos/holds` — `{hold_ids: [Uuid]}` (parked holds, in-memory)
 //! * `POST /pos/holds/{id}/resume` — returns the parked [`SaleInput`](crate::types::SaleInput)
@@ -344,11 +368,14 @@ mod auth;
 mod bi;
 mod crm;
 mod delivery;
+mod discount_cards;
 mod edi;
+mod email;
 mod finance_charges;
 mod fulfilment;
 mod hardware;
 mod inventory;
+mod item_prompts;
 mod order_deposits;
 mod portal;
 mod pos;
@@ -357,6 +384,7 @@ mod return_reason_codes;
 mod scheduling;
 mod spiffs;
 mod statements;
+mod tax_exempt_groups;
 #[cfg(test)]
 mod tests;
 mod till_closeout;
@@ -418,8 +446,8 @@ use auth::{
 };
 use bi::{
     bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_inquiry,
-    bi_inventory_valuation, bi_kpi, bi_price_exceptions, bi_sales_reports, bi_send_queued_mail,
-    bi_slow_stock, bi_tax_remittance, inventory_history,
+    bi_inventory_valuation, bi_kpi, bi_price_exceptions, bi_sales_reports, bi_same_store,
+    bi_send_queued_mail, bi_slow_stock, bi_tax_remittance, inventory_history,
 };
 use crm::{
     cancel_appointment, complete_activity, create_activity, create_appointment, create_saved_view,
@@ -432,11 +460,15 @@ use delivery::{
     assign_delivery, create_delivery, get_delivery, get_packing_slip, get_pod, get_pod_photo,
     list_deliveries, set_delivery_status, submit_pod, upload_pod_photo,
 };
+use discount_cards::{
+    create_discount_card, list_discount_cards, lookup_discount_card, update_discount_card,
+};
 use edi::{
     get_edi_document, get_price_catalog_application, import_catalog, intake_edi,
     list_edi_documents, list_match_reports, list_po_acknowledgments, list_transport_records,
     mark_price_application_applied, send_purchase_order, three_way_match,
 };
+use email::{list_email_log, queue_email, send_queued_email_log};
 use finance_charges::{finance_charge_journal, preview_finance_charges, run_finance_charges};
 use fulfilment::{
     fulfilment_queue, get_customer_ship_to, mark_order_fulfilled, order_packing_slip,
@@ -453,6 +485,10 @@ use inventory::{
     preview_bulk_matrix_update, print_barcode_labels, receive_purchase_order, receive_transfer,
     reconcile_count, scan_count, set_reorder_point, shelf_tag, ship_transfer, start_count,
     suggest_replenishment, update_matrix_product, update_product, update_vendor,
+};
+use item_prompts::{
+    applicable_item_prompts, create_item_prompt, create_prompt_assignment, create_prompt_group,
+    delete_prompt_assignment, list_prompt_groups, update_item_prompt, update_prompt_group,
 };
 use order_deposits::{
     apply_order_deposit, get_order_deposit_reconciliation, list_open_orders_with_deposits,
@@ -489,6 +525,10 @@ use spiffs::{
 use statements::{
     create_customer_job, delete_customer_job, download_statement_pdf, list_customer_jobs,
     list_statements, preview_statement, run_statements, update_customer_job,
+};
+use tax_exempt_groups::{
+    bi_tax_exempt_expiry, create_tax_exempt_group, get_customer_tax_exemption,
+    list_tax_exempt_groups, set_customer_tax_exempt_group, update_tax_exempt_group,
 };
 use till_closeout::{
     create_payout_code, get_cash_on_hand, get_closeout, get_current_till, get_deposit_report,
@@ -822,6 +862,9 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         )
         .route("/pos/transactions/{id}/return", post(return_transaction))
         .route("/pos/return-reason-codes", get(list_return_reason_codes))
+        .route("/pos/tax-exempt-groups", get(list_tax_exempt_groups))
+        .route("/pos/discount-cards/lookup", get(lookup_discount_card))
+        .route("/pos/item-prompts", get(applicable_item_prompts))
         .route("/pos/products/search", get(search_products))
         .route("/pricing/levels", get(list_price_levels))
         .route("/pos/holds", post(park_hold).get(list_holds))
@@ -917,6 +960,8 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/bi/duplicate-invoices", get(bi_duplicate_invoices))
         .route("/bi/eco", get(bi_eco))
         .route("/bi/tax-remittance", get(bi_tax_remittance))
+        .route("/bi/tax-exempt-expiry", get(bi_tax_exempt_expiry))
+        .route("/bi/same-store", get(bi_same_store))
         .route("/bi/inquiry", get(bi_inquiry))
         .route("/bi/email-outbox", get(bi_email_outbox))
         .route("/bi/email-outbox/send", post(bi_send_queued_mail))
@@ -941,6 +986,68 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
             post(update_return_reason_code),
         )
         .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
+    // Tax-exempt group management (Wave 8 #23): Manager /
+    // Admin (`PricingManage`, like return reason codes). The
+    // pick list is `PosCheckout`; membership assignment is
+    // `CustomerManage` with the customer routes.
+    let tax_exempt_group_routes = Router::new()
+        .route("/admin/tax-exempt-groups", post(create_tax_exempt_group))
+        .route(
+            "/admin/tax-exempt-groups/{id}",
+            post(update_tax_exempt_group),
+        )
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
+    // Discount card management (Wave 8 #15): Manager /
+    // Admin (`PricingManage`). The till lookup is
+    // `PosCheckout` (in `checkout_routes`); the management
+    // list is not a till pick list.
+    let discount_card_routes = Router::new()
+        .route(
+            "/admin/discount-cards",
+            get(list_discount_cards).post(create_discount_card),
+        )
+        .route("/admin/discount-cards/{id}", post(update_discount_card))
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
+    // Item prompt management (Wave 8 #28): Manager / Admin
+    // (`PricingManage`). The till modal lookup is
+    // `PosCheckout` (in `checkout_routes`).
+    let item_prompt_routes = Router::new()
+        .route(
+            "/admin/item-prompt-groups",
+            get(list_prompt_groups).post(create_prompt_group),
+        )
+        .route("/admin/item-prompt-groups/{id}", post(update_prompt_group))
+        .route(
+            "/admin/item-prompt-groups/{id}/prompts",
+            post(create_item_prompt),
+        )
+        .route("/admin/item-prompts/{id}", post(update_item_prompt))
+        .route(
+            "/admin/item-prompt-groups/{id}/assignments",
+            post(create_prompt_assignment),
+        )
+        .route(
+            "/admin/item-prompt-assignments/{id}/delete",
+            post(delete_prompt_assignment),
+        )
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
+    // In-app email (Wave 8 #19): compose/queue, sent log,
+    // send-queued. `CustomerManage` (till / customer
+    // screens — Cashier and up) or `ArView` (statement
+    // screen — SalesAssociate and up); Warehouse, Driver
+    // and portal sessions hold neither and get 403.
+    let email_routes = Router::new()
+        .route("/pos/email/queue", post(queue_email))
+        .route("/pos/email/log", get(list_email_log))
+        .route("/pos/email/send-queued", post(send_queued_email_log))
+        .route_layer(gate(AuthRule::AnyOf(vec![
+            Permission::CustomerManage,
+            Permission::ArView,
+        ])));
 
     let pricing_routes = Router::new()
         .route("/pos/reports/low-stock/thresholds", post(set_thresholds))
@@ -1094,6 +1201,14 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route(
             "/pos/customers/{id}/price-level",
             post(set_customer_price_level),
+        )
+        .route(
+            "/pos/customers/{id}/tax-exempt-group",
+            post(set_customer_tax_exempt_group),
+        )
+        .route(
+            "/pos/customers/{id}/tax-exemption",
+            get(get_customer_tax_exemption),
         )
         .route(
             "/pos/customers/{id}/ship-to",
@@ -1271,6 +1386,10 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(report_routes)
         .merge(pricing_routes)
         .merge(return_reason_code_routes)
+        .merge(tax_exempt_group_routes)
+        .merge(discount_card_routes)
+        .merge(item_prompt_routes)
+        .merge(email_routes)
         .merge(product_import_routes)
         .merge(inventory_view_routes)
         .merge(inventory_history_routes)

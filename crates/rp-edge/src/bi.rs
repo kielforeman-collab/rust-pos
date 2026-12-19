@@ -33,6 +33,9 @@
 //! * [`Edge::inventory_valuation_report`] — stock valuation at
 //!   cost and list, grouped by category/vendor, with
 //!   negative-stock flags and stock status (Wave 6 #25).
+//! * [`Edge::same_store_report`] — YoY same-store net sales
+//!   plus new accounts opened / prior 12 months (Wave 8
+//!   #29; missing prior year is `N/A`, never zero).
 //! * [`Edge::email_outbox`] — the queued scheduled-email
 //!   deliveries from `manifest.json` in the configured outbox
 //!   directory. Refused (`NotFound`) when no outbox directory is
@@ -51,7 +54,8 @@ use rp_mail::SendQueuedSummary;
 use rp_reports::{
     AdHocInquiry, CreditHoldReport, DashboardAggregate, EcoRemittanceReport, EmailDelivery,
     InquiryRow, InventoryHistoryFilter, InventoryHistoryReport, InventoryValuationReport,
-    KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport, TaxRemittanceReport,
+    KpiDashboard, PriceExceptionReport, SalesReports, SameStoreReport, SlowStockReport,
+    TaxRemittanceReport,
 };
 use uuid::Uuid;
 
@@ -248,6 +252,32 @@ impl Edge {
             self.currency(),
         )
         .await?)
+    }
+
+    /// YoY same-store net sales for `[from, to]` against the
+    /// same period twelve months earlier, plus new accounts
+    /// opened / prior 12 months (Wave 8 #29). `store_id:
+    /// None` is every store in the org. Missing prior-year
+    /// data is `N/A` (`None`), never an invented zero.
+    pub async fn same_store_report(
+        &self,
+        store_id: Option<Uuid>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<SameStoreReport, EdgeError> {
+        rp_reports::same_store_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            self.currency(),
+        )
+        .await
+        .map_err(|err| match err {
+            rp_reports::ReportError::InvalidInput(message) => EdgeError::InvalidInput(message),
+            other => EdgeError::Report(other),
+        })
     }
 
     /// Queued scheduled-email deliveries from the configured
