@@ -9,6 +9,7 @@ import AuditLogPanel from './AuditLogPanel'
 import TaxExemptGroupsPanel from './TaxExemptGroupsPanel'
 import DiscountCardsPanel from './DiscountCardsPanel'
 import ItemPromptsPanel from './ItemPromptsPanel'
+import MergePanel from './MergePanel'
 import {
   createAdminServiceToken,
   createAdminUser,
@@ -52,6 +53,7 @@ type AdminTab =
   | 'tax-exempt'
   | 'discount-cards'
   | 'item-prompts'
+  | 'merge'
 
 const ROLES = [
   'Cashier',
@@ -599,6 +601,7 @@ export default function AdminScreen({
               ['tax-exempt', 'Tax-exempt groups'],
               ['discount-cards', 'Discount cards'],
               ['item-prompts', 'Item prompts'],
+              ['merge', 'Merge'],
             ] as [AdminTab, string][]
           ).map(([id, label]) => (
             <button
@@ -1772,6 +1775,19 @@ export default function AdminScreen({
           </div>
         ) : (
           <ItemPromptsPanel onToast={onToast} />
+        ))}
+      {tab === 'merge' &&
+        (!isAdmin ? (
+          <div className="screen-panel">
+            <h3>Merge customers / inventory</h3>
+            <p className="screen-note">
+              Signed in as <strong>{userRole}</strong>. Merging rewrites
+              historical ledger references and requires the{' '}
+              <strong>Admin</strong> role.
+            </p>
+          </div>
+        ) : (
+          <MergePanel onToast={onToast} />
         ))}
       {tab === 'audit' &&
         (!isAdmin ? (

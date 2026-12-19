@@ -385,6 +385,50 @@ export interface DiscountCard {
   created_at: string
 }
 
+/** Merge preview/outcome (Wave 9 #12, Admin only). Money and
+ * quantities are exact decimal strings. */
+export interface MergeTableCount {
+  table: string
+  survivor_rows: number
+  duplicate_rows: number
+}
+
+export interface MergeTotals {
+  ar_balance: string
+  invoice_count: number
+  on_hand: string
+}
+
+export interface MergeCollisions {
+  job_code_renames: number
+  statement_period_merges: number
+  count_snapshot_merges: number
+  product_uom_drops: number
+  reorder_point_merges: number
+  prompt_assignment_drops: number
+  pos_holds_rewritten: number
+  tax_exempt_group_inherited: boolean
+}
+
+export interface MergePreview {
+  kind: 'customer' | 'product'
+  survivor_id: string
+  duplicate_id: string
+  survivor_label: string
+  duplicate_label: string
+  tables: MergeTableCount[]
+  survivor_totals: MergeTotals
+  duplicate_totals: MergeTotals
+  combined_totals: MergeTotals
+  collisions: MergeCollisions
+}
+
+export interface MergeOutcome {
+  merge_log_id: string
+  preview: MergePreview
+  moved: { table: string; moved_rows: number }[]
+}
+
 /** A prompt that applies to a product (till modal, #28). */
 export interface ApplicableItemPrompt {
   id: string

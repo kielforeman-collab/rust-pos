@@ -57,6 +57,7 @@ pub mod hw;
 pub mod inventory;
 pub mod invoice;
 pub mod item_prompts;
+pub mod merge;
 pub mod payments;
 pub mod portal;
 pub mod pricing;

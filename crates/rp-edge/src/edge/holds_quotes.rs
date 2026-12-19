@@ -35,6 +35,7 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        self.ensure_sale_not_merged(&input).await?;
         let hold_id = Uuid::now_v7();
         let payload_json = serde_json::to_string(&input)
             .map_err(|e| EdgeError::InvalidInput(format!("serialize hold: {e}")))?;
@@ -87,6 +88,7 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        self.ensure_sale_not_merged(&input).await?;
         // A quote is not a completion: required prompts may
         // stay open (#28), but answers given are stored, and
         // a presented discount card (#15) is validated and
@@ -230,6 +232,7 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        self.ensure_sale_not_merged(&input).await?;
         // A layaway takes a deposit, so it completes like a
         // sale: required prompts block it (#28) and a
         // presented discount card (#15) is validated/priced

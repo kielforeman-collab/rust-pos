@@ -14,9 +14,9 @@
 | **Current release** | `v1.6.0` (Dec 17, 2026, PR #17) |
 | **Workspace** | 22 `rp-*` crates, Rust `1.85+` (2024 edition), Apache-2.0 OR MIT |
 | **Frontends** | `pos-desktop` (absorbed `web-backoffice`), `mobile-pwa`, `web-portal`, `web-storefront`, plus `shared-themes` |
-| **Database migrations** | `0001`–`0039` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0040`** (Wave 8 slices 1–3 local, unpushed) |
-| **Feature parity** | **28 done / 0 partial / 1 not started (`#12`, Wave 9)** (1 remaining of 29; Wave 7 merged PR #20, Wave 8 slices 1–3 `#23`/`#15`/`#28`/`#19`/`#29` done locally Dec 19, 2026 — unpushed) |
-| **Remote branches** | `origin/main` (`b404233`; Wave 7 merged as PR #20 and its branch deleted); Wave 8 slices 1–3 local only, no branch/PR yet — the Wave 8 branch/PR comes after push |
+| **Database migrations** | `0001`–`0040` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0041`** (Wave 9 `0040` local, unpushed) |
+| **Feature parity** | **29 done / 0 partial / 0 not started** (all 29; Wave 8 merged PR #21, Wave 9 `#12` done locally Dec 19, 2026 — unpushed, pending `muse/wave-9` branch/PR) |
+| **Remote branches** | `origin/main` only (`4dcd634`; Wave 8 merged as PR #21 and its branch deleted); Wave 9 local only, pending `muse/wave-9` branch/PR |
 
 ### Standing Scope Decisions
 - **Benjamin Moore COLORx** is deferred post-v1.0 — no COLORx code in any wave.
@@ -24,7 +24,7 @@
 - **Money invariant:** `rust_decimal::Decimal` only — zero `f32`/`f64` in non-test Rust (enforced by CI).
 
 ### Standing Verification Caveats
-- **PostgreSQL:** `0030`–`0039` and Wave 4/5/6/7/8 search, report & email-log SQL have not been run against a live PG server; PG columns remain `TEXT` (native UUID/NUMERIC/TIMESTAMPTZ deferred).
+- **PostgreSQL:** `0030`–`0040` and Wave 4/5/6/7/8/9 search, report, email-log & merge SQL have not been run against a live PG server; PG columns remain `TEXT` (native UUID/NUMERIC/TIMESTAMPTZ deferred).
 - **Hardware:** Physical ESC/POS printer, cash drawer kick, USB HID barcode scanner, ZPL label printer, Stripe Terminal live sale/refund, and Moneris live terminal still need counter-PC sign-off.
 - **Native desktop shell:** Verified via CI builds/releases (`v1.6.0`); local headless Linux dev path uses `rp-server edge :8080` + `npm run dev :1420`.
 - **Tax / eco-fee presets:** Sample values (e.g., BC `$1.00`/gal) must be verified against official provincial/state schedules before live filing.
@@ -33,15 +33,15 @@
 
 ## Immediate Actions — `v1.6.1` Stabilization & Loose Ends
 
-Do these before or alongside Wave 8 so shipped features don't accumulate drift.
+Do these alongside Wave 9 / after the roadmap (all 29 parity items done locally) so shipped features don't accumulate drift.
 
 | Priority | Item | Status | Owner / Notes |
 |---|---|---|---|
 | P0 | **RPM upgrade packaging** | ⬜ Open | Add `Obsoletes: decor-pos` (and `Conflicts: decor-pos`) so upgrading from Decor POS v1.4.x doesn't hit a file-conflict error on `/usr/bin/pos-desktop`. Check Tauri bundler support or post-process RPM in release workflow; ship in `v1.6.1`. |
-| P0 | **Live PostgreSQL check (`0030`–`0039`)** | ⬜ Open | Run `rp-server migrate schema` and smoke-test Wave 4/5/6/7/8 search + report SQL (`promotions`, `invoice_notes`, `price_exceptions`, `sales_reports`, return reason codes, fulfilment queue, ship-to, tax-exempt groups, discount cards, item prompts, email sent log, same-store) against a live PG instance. |
+| P0 | **Live PostgreSQL check (`0030`–`0040`)** | ⬜ Open | Run `rp-server migrate schema` and smoke-test Wave 4/5/6/7/8/9 search + report SQL (`promotions`, `invoice_notes`, `price_exceptions`, `sales_reports`, return reason codes, fulfilment queue, ship-to, tax-exempt groups, discount cards, item prompts, email sent log, same-store, merge `0040`) against a live PG instance. |
 | P1 | **Mobile PWA `#18` audit parity** | ⬜ Open | Send `list_unit_price` + `manual_discount_pct` in `apps/mobile-pwa`'s `SaleLineInput` so manually discounted mobile sales record price exceptions. |
 | P1 | **Fedora desktop install (`v1.6.0`)** | ⬜ Open | Remove `decor-pos-1.4.3` first, then install `Rust.POS-1.6.0-1.x86_64.rpm` (Dell laptop already on `v1.6.0`). |
-| P1 | **Live UI smoke check (Waves 4–8)** | ⬜ Open | Visually exercise Promotions, Invoice History + Notes, Credit Hold, Min/Max Levels, Price Exceptions, Sales Reports (Waves 4–5); Inventory History/Valuation, Audit Log viewer (Wave 6); Tax Remittance, Fulfilment Queue, Ship-to, Return Reasons, Voided & Duplicates (Wave 7); Tax-exempt Groups/Expiry, Discount Cards, Item Prompts, Email compose + sent log, Same-store + New Accounts (Wave 8) in a running app (build/types verified only). |
+| P1 | **Live UI smoke check (Waves 4–9)** | ⬜ Open | Visually exercise Promotions, Invoice History + Notes, Credit Hold, Min/Max Levels, Price Exceptions, Sales Reports (Waves 4–5); Inventory History/Valuation, Audit Log viewer (Wave 6); Tax Remittance, Fulfilment Queue, Ship-to, Return Reasons, Voided & Duplicates (Wave 7); Tax-exempt Groups/Expiry, Discount Cards, Item Prompts, Email compose + sent log, Same-store + New Accounts (Wave 8); Admin → Merge preview → confirm for customers and products (Wave 9) in a running app (build/types verified only). |
 | P2 | **Counter hardware sign-off** | ⬜ Open | Verify ESC/POS receipt + drawer kick, HID scan of real BM/Bennett UPCs, ZPL shelf-tag print/scan, and live Stripe Terminal sale + refund (Moneris needs creds + terminal). |
 | P2 | **GitHub `v1.6.0` release notes** | ⬜ Open | Replace auto-generated release notes with breaking-changes-first summary (rename `df-*` → `rp-*`, `DF_*` → `RP_*`, re-login & re-mint `rss_` tokens). |
 
@@ -62,7 +62,7 @@ Synced with [`docs/security-review-v1.0.md`](docs/security-review-v1.0.md) (fixe
 
 ---
 
-## Sequenced Roadmap — 1 Remaining Feature (Waves 6–7 merged; Wave 8 done locally, unpushed)
+## Sequenced Roadmap — Complete (Waves 6–8 merged PRs #19/#20/#21; Wave 9 done locally, unpushed)
 
 Ordered by **dependency, risk, and operational payoff** rather than legacy decompile ID. Each wave should end with: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, targeted + neighbour tests green, `pos-desktop` `npm run build` clean, and live PG verification if a migration is added.
 
@@ -143,16 +143,16 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 
 ---
 
-### Wave 8 — Customer & Merchandising — ✅ DONE locally (slices 1–3 of 3 done Dec 19, 2026, unpushed)
-**Theme:** Revenue/UX enhancements with clear business decisions needed before implementation. Slices in order: 1. `#23` tax-exempt groups ✅ local · 2. `#15` discount/loyalty cards (migration `0037`) + `#28` item prompts (migration `0038`) ✅ local · 3. `#19` in-app email (migration `0039`) + `#29` same-store/new accounts ✅ local.
+### Wave 8 — Customer & Merchandising — ✅ DONE Dec 19, 2026 (merged PR #21)
+**Theme:** Revenue/UX enhancements with clear business decisions needed before implementation. Slices in order: 1. `#23` tax-exempt groups ✅ · 2. `#15` discount/loyalty cards (migration `0037`) + `#28` item prompts (migration `0038`) ✅ · 3. `#19` in-app email (migration `0039`) + `#29` same-store/new accounts ✅. Merged as PR #21.
 
-#### 8. `#23` Tax-exempt groups — ✅ Done locally (Wave 8 slice 1, unpushed) · Effort: M · Risk: Medium · Migration: `0036`
+#### 8. `#23` Tax-exempt groups — ✅ Done (Wave 8 slice 1, PR #21) · Effort: M · Risk: Medium · Migration: `0036`
 - **Legacy:** `FrmMiscellaneousTaxExemptGroups`
 - **Gap:** Per-customer `tax_exempt_cert` + `tax_exempt_expires` and tax-skip logic exist in `rp-domain`; no group entity or expiry warning report.
 - **Scope:** Exempt-group table + membership, cert/expiry inherited or overridden per customer, upcoming-expiry warning report.
 - **Exit criteria:** Group member skips tax at till when cert is valid and resumes taxing (or warns) when expired.
 
-##### Wave 8 slice 1 — Detailed progress (Dec 19, 2026, local, unpushed)
+##### Wave 8 slice 1 — Detailed progress (Dec 19, 2026, local; merged PR #21)
 
 - **CI fmt fix:** `cargo fmt` on main `b404233` changed only `crates/rp-server/tests/migrate_schema.rs` (one rewrap, formatting-only); kept.
 - **`#23` + checkout exemption bug — done.** Migration `0036_tax_exempt_groups` (both dialects): org-scoped `tax_exempt_groups` (name unique per org, cert, expiry, `active` retire flag, no delete) + membership `customers.tax_exempt_group_id` (one group per customer, no FK per edge reference rule). Effective exemption lives in one resolver (`rp-db::effective_exemption`): customer's own cert pair **overrides** the group (expired own cert taxes even if the group cert is valid; own cert with no expiry never expires), no own cert **inherits** the active group's cert/expiry, expired/retired/dangling = taxed. `price_lines` resolves it for checkout, price preview, quotes/holds and portal; returns resolve from the original customer; eco fees still apply to exempt sales. Preview + completed sale carry `tax_exempt` / cert / warning, shown in the till totals (expired cert and retired group warn by name). Tax remittance `EXEMPT` classification is group-aware via the same resolver.
@@ -162,20 +162,20 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 - **Unverified / limits:** live PostgreSQL (migration `0036` + group SQL SQLite-verified only, standing caveat); live UI; group rows/membership do not propagate in reference-snapshot sync (same limit as saved ship-to — a synced customer keeps any local membership, a fresh one arrives groupless); one group per customer by design; return tax resolves exemption at return time, not the original sale date.
 - **Migrations:** `0036` tax-exempt groups — **next free is `0037`** (slice 2 `#15` cards).
 
-#### 9. `#15` Discount / loyalty cards — ✅ Done locally (Wave 8 slice 2, unpushed) · Effort: M · Risk: Medium · Migration: `0037`
+#### 9. `#15` Discount / loyalty cards — ✅ Done (Wave 8 slice 2, PR #21) · Effort: M · Risk: Medium · Migration: `0037`
 - **Legacy:** `FrmMiscellaneousDiscountCard`
 - **Gap:** Nothing exists. Must define stacking rules with price levels and promotions (`#5`).
 - **Decisions (taken in slice 2):** stacking is `min(level, promo, card)` — never stacked, never raised; a card discount does **not** log a `#18` price exception (non-manual).
 - **Scope:** Card table (`number`, `discount_pct`, optional `customer_id`, `active`), till scan/type entry, discount named on invoice.
 - **Exit criteria:** Active card applies deterministically through `price_lines`; inactive/expired card rejected; invoice names applied card discount.
 
-#### 10. `#28` Item prompts at the till — ✅ Done locally (Wave 8 slice 2, unpushed) · Effort: M · Risk: Low · Migration: `0038`
+#### 10. `#28` Item prompts at the till — ✅ Done (Wave 8 slice 2, PR #21) · Effort: M · Risk: Low · Migration: `0038`
 - **Legacy:** `FrmMiscellaneousPromptGroups`
 - **Gap:** Formulas exist, but nothing prompts at moment of sale (e.g., colour/formula prompt on tintable bases, note prompt on special items).
 - **Scope:** Prompt groups assigned to products/categories, till modal on add-to-cart, response persisted on line/invoice note.
 - **Exit criteria:** Adding a prompted SKU triggers modal; required prompt blocks completion until answered; answer displays on invoice/ticket.
 
-##### Wave 8 slice 2 — Detailed progress (Dec 19, 2026, local, unpushed)
+##### Wave 8 slice 2 — Detailed progress (Dec 19, 2026, local; merged PR #21)
 
 - **`#15` Discount / loyalty cards — done.** Migration `0037_discount_cards` (both dialects): org-scoped `discount_cards` (`number` unique per org, case-insensitive lookup/duplicate check, optional `name`, `discount_pct`, optional bound `customer_id`, `active` retire flag, optional `expires_on`, no delete) + `transactions.discount_card_*` snapshot columns. `SaleInput.discount_card_number` (scan/type at the till) is validated before pricing at preview/checkout/quote/layaway — unknown, inactive, expired or bound-to-another-customer cards reject with a clear error, never silently ignored — and priced in `price_lines` as one more candidate off the entered unit price: `min(level, promo, card)`, strictly-lowest wins, ties leave the level/promo naming the line. The card is named on the preview whenever presented (`discount_card_applied` says whether it set any line) and stamped on the transaction / named on the invoice + receipt only when it set at least one line's price. Card discounts never write a `#18` price exception; a clerk's manual discount on the same line still logs exactly one, with the card-priced final price. Holds carry the card number in the parked payload; quotes/layaways price and stamp it like a sale; returns/portal/BOPIS present no card.
 - **`#15` API/RBAC/UI:** `GET /pos/discount-cards/lookup?number=&customer_id=` (`PosCheckout`), `GET/POST /admin/discount-cards` + `POST /admin/discount-cards/{id}` (`PricingManage`, audited; the management list is not a till pick list). Admin → Discount cards panel (create/edit/retire, optional customer binding via search); till card entry with Apply (server-validated) / Clear, applied-card naming in totals, card-price tag on ticket lines, card named on the invoice.
@@ -185,20 +185,20 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 - **Unverified / limits:** live PostgreSQL (migrations `0037`/`0038` + card/prompt SQL SQLite-verified only, standing caveat); live UI (build/types verified, not visually exercised); cards, prompt groups and assignments do not propagate in reference-snapshot sync (same limit as tax-exempt groups — a card/group created on one node is unknown on another until sync covers it; transaction card snapshots and line prompt answers sync with the transaction payload only as far as it already carries them); manual-entry lines with a synthetic product id have no category on file, so category prompts cannot fire for them; portal/BOPIS orders answer no prompts and present no card.
 - **Migrations:** `0037` discount cards, `0038` item prompts — **next free is `0039`** (slice 3 `#19` email).
 
-#### 11. `#19` In-app email — ✅ Done locally (Wave 8 slice 3, unpushed) · Effort: S · Risk: Low · Migration: `0039`
+#### 11. `#19` In-app email — ✅ Done (Wave 8 slice 3, PR #21) · Effort: S · Risk: Low · Migration: `0039`
 - **Legacy:** `FrmEmailDialog`
 - **Gap (closed):** `rp-mail` SMTP + `rp-jobs` queue existed; statement button was `mailto:` only; no invoice email dialog. Compose dialog + sent log now in-app (slice 3 below); `mailto:` is gone from both screens.
 - **Still blocked on:** Live SMTP credentials for end-to-end delivery verification — queue + log work without them (rows stay `queued` with the reason, never fake `sent`).
 - **Scope:** Compose dialog on invoice/customer screens, queue via `rp-jobs`, persistent sent-log with status (`queued` / `sent` / `failed` — never fake `sent`).
 - **Exit criteria:** Queued email records recipient, attachment/type, and real status; live send verified once SMTP creds are supplied.
 
-#### 12. `#29` Same-store sales + new accounts — ✅ Done locally (Wave 8 slice 3, unpushed) · Effort: S · Risk: Low · Migration: None
+#### 12. `#29` Same-store sales + new accounts — ✅ Done (Wave 8 slice 3, PR #21) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `FrmReportingSameStoreSales`, `FrmReportingNewAccountsOpened`, `FrmReportingNewAccountsPrior12Months`
 - **Gap (closed):** Dashboards were current-period only; YoY same-store + new-accounts report added (slice 3 below).
 - **Scope:** Read-only YoY same-store sales report and new-accounts-opened / prior-12-months reports. Low urgency until a full year of live history accumulates.
 - **Exit criteria:** Handles missing prior-year data cleanly (shows `N/A` / `—`, never divide-by-zero or invented numbers).
 
-### Wave 8 slice 3 — Detailed progress (Dec 19, 2026, local, unpushed)
+### Wave 8 slice 3 — Detailed progress (Dec 19, 2026, local; merged PR #21)
 
 **#19 In-app email (migration `0039`).**
 - **Schema:** `email_sent_log` (sqlite + postgres): org/store/customer/transaction ids (TEXT, no FKs, house style), recipient, subject, body, `attachment_type` (`invoice`/`statement`/`none`, CHECK), `attachment_ref` (invoice doc number / statement `YYYY-MM`), `attachment_file_name`, `status` (`queued`/`sent`/`failed`, CHECK), `error`, `attempts`, `queued_by`, `created_at`, `last_attempt_at`, `sent_at`; org/customer/transaction/status indexes.
@@ -221,15 +221,27 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 
 ---
 
-### Wave 9 — High-Risk Maintenance
+### Wave 9 — High-Risk Maintenance — ✅ DONE locally (Dec 19, 2026, unpushed; pending `muse/wave-9` branch/PR)
 **Theme:** Isolated separately because it mutates historical ledger references.
 
-#### 13. `#12` Merge customers / merge inventory — ⬜ Not started · Effort: L · Risk: **High** · Migration: Yes (`merged_into` / merge log)
+#### 13. `#12` Merge customers / merge inventory — ✅ Done locally (Wave 9, unpushed) · Effort: L · Risk: **High** · Migration: `0040`
 - **Legacy:** `FrmMergeCustomers`, `FrmMergeInventory`
-- **Gap:** No merge endpoints exist.
-- **Dependencies:** **`#22` audit trail strongly recommended first.** Perform a complete FK inventory across all 32+ migrations before writing code.
+- **Dependencies:** `#22` audit trail (Wave 6, merged) + complete FK inventory (below) before code.
 - **Scope:** Admin-only two-step flow (preview exact row counts moving → confirm). One DB transaction folds invoices, AR entries, notes, formula history / stock ledger, pricing, and reorder points into survivor; duplicate is soft-deleted with `merged_into` pointer and full audit record.
-- **Exit criteria:** AR balance, invoice count, and on-hand stock of survivor equal `survivor + duplicate` to the cent/unit; duplicate cannot be transacted against; re-merging fails cleanly; rollback leaves both untouched.
+- **Exit criteria — met locally:** AR balance, invoice count, and on-hand stock of survivor equal `survivor + duplicate` to the cent/unit (reconciliation tests); duplicate cannot be transacted against (checkout/return guards); re-merging fails cleanly; rollback leaves both untouched (forced-failure test).
+
+##### Wave 9 — Detailed progress (Dec 19, 2026, local, unpushed)
+
+- **FK inventory (re-derived by applying migrations `0001`–`0039`, 87 tables, both dialects):** customer references **15** — `appointments.customer_id`, `ar_ledger.customer_id`, `crm_activities.customer_id`, `customer_jobs.customer_id` (UNIQUE with `job_code`), `deliveries.customer_id`, `discount_cards.customer_id`, `email_sent_log.customer_id`, `order_deposits.customer_id`, `portal_payments.customer_id`, `pricing_rules.customer_id`, `sessions.customer_id`, `statements.customer_id` (UNIQUE with period start/end), `tint_formulas.customer_id`, `transactions.customer_id`, `users.portal_customer_id`. Product references **16** — `count_lines.product_id` (no unique constraint), `count_snapshots.product_id` (UNIQUE with `count_id`), `inventory_ledger.product_id`, `price_exceptions.product_id`, `pricing_rules.product_id`, `product_barcodes.product_id`, `product_uoms.product_id` (UNIQUE with `uom_code`), `promotions.product_id`, `prompt_assignments.product_id`, `purchase_order_lines.product_id`, `reorder_points.product_id` (UNIQUE with `store_id`), `spiffs.product_id`, `tint_formulas.base_product_id`, `transaction_lines.product_id`, `transfer_lines.product_id`, `wallpaper_book_index.product_id`. Job ids never change, so `job_id` references stay valid. JSON/text references decided explicitly: live `pos_holds.payload_json` parked carts are **rewritten** to the survivor in the merge transaction (counted as a `pos_holds` preview row); historical `audit_logs` entity/before-after JSON and sync payloads (`sync_outbox`/`sync_applied_entries`/`sync_conflicts`) **stay history**, never rewritten — the merge appends its own `merge_log` + audit rows naming both ids.
+- **Schema (`0040_merge_customers_inventory`, sqlite + postgres):** `customers.merged_into`/`merged_at`, `products.merged_into`/`merged_at` (self-references, indexed) + `merge_log` (org, `kind` customer/product CHECK, survivor, duplicate, actor, `counts_json`, `created_at`). Duplicate row is kept: product `is_active` cleared, customer charge/portal disabled.
+- **Engine (`crates/rp-db/src/merge.rs`):** preview = exact per-table survivor/duplicate counts (15/16 referencing tables + `pos_holds`) plus both sides' and combined totals (customer: signed AR balance + invoice count; product: on-hand across stores + distinct invoiced transactions), all `Decimal`. Execute re-runs the preview inside **one transaction**, repoints every referencing row, verifies moved counts equal preview duplicate counts table-by-table before commit (mismatch rolls back), stamps the duplicate, and writes `merge_log` + audit (`customer_merge`/`product_merge`, actor = session Admin) in the same transaction. Self-merge, either side already merged, cross-org and unknown ids fail before any write.
+- **Collision rules (deterministic, previewed in `collisions`, tested):** `customer_jobs` job-code clash → duplicate's job renamed `<code>-MERGED-<n>` (smallest free `n ≥ 2`, id kept); `statements` same period → totals + aging buckets fold into the survivor's frozen statement, `pdf_sha256` cleared, duplicate row deleted; `count_snapshots` same count → quantities sum, unit cost quantity-weighted, duplicate deleted (`count_lines` just repoints); `product_uoms` same UOM → survivor's conversion wins, duplicate deleted; `reorder_points` same store → min/max/reorder sum, duplicate deleted; `prompt_assignments` same group → duplicate assignment deleted; `product_barcodes` cannot clash (barcode unique per org) and repoints, so scanning the duplicate's barcode finds the survivor. Survivor fields win, with one inheritance: a survivor customer with no `tax_exempt_group_id` inherits the duplicate's (never silently start charging tax); credit limit/price level/product price+cost stay the survivor's.
+- **API/RBAC (`crates/rp-edge/src/http/merge.rs`):** `POST /admin/merge/customers/preview`, `POST /admin/merge/customers`, `POST /admin/merge/products/preview`, `POST /admin/merge/products` — **Admin only** (`SystemAdmin`, like backups/audit viewer; Manager and Cashier 403 on preview and execute, unauthenticated 401). Body `{survivor_id, duplicate_id}`; actor from the session, never the body.
+- **Merged-away rejection:** checkout, price preview, holds, quotes and layaways reject a merged customer or merged product line before pricing/authorization, naming the survivor; returns reject a merged customer on the original transaction or a merged product line before any refund (post-merge originals name the survivor, so survivor returns work); counter customer/product search hides merged rows (duplicate barcodes resolve to the survivor).
+- **UI (`pos-desktop`):** Admin → Merge tab (Admin only; other roles see the requires-Admin note): Customers/Products toggle, survivor + duplicate search pickers, Preview (combined AR/invoice or on-hand totals, per-table moving counts, collision notes in plain language) → Confirm (disabled until a current preview exists), merged outcome with rows moved + merge log id. Build/types verified; not visually exercised.
+- **Verification (Dec 19, 2026, local):** new tests: `rp-db` merge unit ×4 (customer reconciliation AR 100.10 + 49.90 = 150.00 / invoices 3, job rename, statement fold, tax-group inheritance, hold rewrite, no referencing row left on the duplicate, preview counts = moved counts; product on-hand 3.5 + 1.5 = 5.0, snapshot weighted cost, UOM drop, reorder sum, prompt dedupe, barcode repoint; forced-failure rollback leaves both sides untouched with no `merge_log`/audit row; cross-org/unknown/self/re-merge refusals) and `rp-edge` `wave9_merge` ×1 (Manager/Cashier 403 + unauthenticated 401 on all four endpoints, preview totals, execute both kinds, till rejects merged customer/product, returns reject merged product and merged-customer originals while the survivor return succeeds, counter search hides merged rows, survivor on-hand reconciles). Neighbours green: `rp-db --lib` 25, `rp-edge --lib` 40, `edge_checkout` 10, `customer_setup` 3, `wave7_return_reason_codes` 1, `wave8_discount_cards` 1. `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo check --workspace --all-targets` clean; `pos-desktop` `npm run build` clean (tsc + Vite); float grep over `crates/*/src` — only the pre-existing `share_pct: f64` in `rp-reports` dashboard, zero in merge/financial code.
+- **Unverified / limits:** live PostgreSQL (migration `0040` + merge SQL are SQLite-verified only, standing caveat — added to the P0 live-PG check); live UI (build/types only, added to the Waves 4–9 smoke check); **sync**: `merged_into`/`merge_log` do not propagate in reference-snapshot sync and historical sync payloads are not rewritten, so a merge is node-local — another node can still transact the duplicate until it merges there too or sync carries merges (future work, now the top post-roadmap sync item); survivor-field inheritance is tax-exempt group only (notes/address/credit stay the survivor's, duplicate row kept for reference); no un-merge.
+- **Migrations:** `0040` merge customers/inventory (sqlite + postgres) — **next free is `0041`**. **Roadmap complete: 29/29 parity items done** (Wave 9 local/unpushed pending `muse/wave-9`).
 
 ---
 
@@ -248,24 +260,24 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 | 9 | Min/max levels | ✅ Done | Pre-existing + Wave 5 · PR #16 |
 | 10 | Barcode labels | ✅ Done | Wave 1 · PR #5 |
 | 11 | Bulk cost and price updates | ✅ Done | Pre-existing (verified Dec 17) |
-| 12 | Merge customers / merge inventory | ⬜ Not started | **Wave 9** (High risk) |
+| 12 | Merge customers / merge inventory | ✅ Done (local, unpushed) | **Wave 9** · `0040` (High risk) |
 | 13 | Slow-moving stock + turns | ✅ Done | Wave 3 · PR #11 |
 | 14 | Sales by rep/time, top 50, lapsed | ✅ Done | Wave 5 · PR #16 |
-| 15 | Discount / loyalty cards | ✅ Done (local, unpushed) | **Wave 8 slice 2** · `0037` |
+| 15 | Discount / loyalty cards | ✅ Done | **Wave 8 slice 2** · PR #21 · `0037` |
 | 16 | Credit hold | ✅ Done | Pre-existing + Wave 4 · PR #15 |
 | 17 | Price-list matrix | ✅ Done | Wave 1 · PR #2 |
 | 18 | Daily price exception report | ✅ Done | Wave 5 · PR #16 · `0032` |
-| 19 | In-app email | ✅ Done (local, unpushed) | **Wave 8 slice 3** · `0039` (live send needs SMTP creds) |
+| 19 | In-app email | ✅ Done | **Wave 8 slice 3** · PR #21 · `0039` (live send needs SMTP creds) |
 | 20 | Inventory transaction history | ✅ Done | Wave 6 · PR #19 |
 | 21 | Order fulfilment queue | ✅ Done | Wave 7 · PR #20 · `0034` |
 | 22 | User log / audit trail | ✅ Done | Wave 6 · PR #19 |
-| 23 | Tax-exempt groups | ✅ Done (local, unpushed) | **Wave 8 slice 1** · `0036` |
+| 23 | Tax-exempt groups | ✅ Done | **Wave 8 slice 1** · PR #21 · `0036` |
 | 24 | Eco-fee + tax remittance reports | ✅ Done | Wave 7 · PR #20 |
 | 25 | Inventory valuation + stock status | ✅ Done | Wave 6 · PR #19 |
 | 26 | Delivery directions + ship-to | ✅ Done | Wave 7 · PR #20 · `0035` |
 | 27 | Return reason codes + voided/duplicate reports | ✅ Done | Wave 7 · PR #20 · `0033` |
-| 28 | Item prompts at the till | ✅ Done (local, unpushed) | **Wave 8 slice 2** · `0038` |
-| 29 | Same-store sales + new accounts | ✅ Done (local, unpushed) | **Wave 8 slice 3** |
+| 28 | Item prompts at the till | ✅ Done | **Wave 8 slice 2** · PR #21 · `0038` |
+| 29 | Same-store sales + new accounts | ✅ Done | **Wave 8 slice 3** · PR #21 |
 
 ---
 
