@@ -1021,3 +1021,143 @@ Scope (decompile ideas #9 gap, #18, #14). Reopened by Kiel Dec 17 after the Dec 
 - UI: `npm run build` in `apps/pos-desktop` clean (tsc + Vite); `npm test` 20/20. Other frontends (mobile-pwa, web-portal, web-storefront) have their own types and import nothing from pos-desktop src, so the shared-type change cannot break them — but mobile-pwa's own `SaleLineInput` does not send the audit fields, so manually discounted mobile sales record no price exception until that frontend is updated (backend serde defaults keep it working).
 - Not verified: PostgreSQL migration/SQL not run against a live PG instance (mirrors SQLite patterns); new UI not exercised in a live browser/Tauri session (build + types only — no live browser available in the VM); full workspace suite not run in this VM (quota — per-crate batches instead; the 2 pos-desktop keychain tests remain VM-only environmental failures).
 - Next free migration: `0033`. Push/PR not done — Kiel merges.
+
+## Release `v1.6.0` — ✅ SHIPPED Dec 17, 2026
+- Everything since v1.5.0: full rename Decor POS → Rust POS (PR #14, merged Dec 10, main `1af97fa`; crates `df-*` → `rp-*`, binary `df-server` → `rp-server`, env `DF_*` → `RP_*`, sessions/service tokens invalidated — re-login, re-mint `rss_` tokens; repo renamed `decor-pos` → `rust-pos`), Wave 4 (PR #15, merged Dec 11: #5 promotions `0030`, #7 invoice search + notes `0031`, #16 credit-hold report), Wave 5 (PR #16, merged Dec 17, main `0cccc3e`: #9 min/max bulk grid, #18 price exception report `0032`, #14 sales reports; plus CI float-money gate fix — a Wave 4 comment containing the literal float type name had main red since Dec 11).
+- Version bump PR #17 (12 files incl. `docs/self-hosting.md`), merged main `0b3dbac`; tagged `v1.6.0` at `0b3dbac` (CI green before tagging). Release workflow auto-published 6 assets: `Rust.POS_1.6.0_x64-setup.exe`, `Rust.POS_1.6.0_x64_en-US.msi`, `rp-server-v1.6.0-windows-x86_64.exe`, `Rust.POS-1.6.0-1.x86_64.rpm`, `Rust.POS_1.6.0_amd64.AppImage`, `rp-server-v1.6.0-linux-x86_64`.
+- Install state: Dell laptop ✅ installed Dec 17 (`decor-pos-1.4.4` removed first, `rust-pos-1.6.0` verified). Fedora desktop ⚠️ pending — still `decor-pos-1.4.3`, RPM downloaded to `~/workspace` there, install prompt never approved, machine later unreachable.
+- ⚠️ Packaging gap found Dec 17: the RPM declares no `Obsoletes: decor-pos` (and no Conflicts), but ships the same `/usr/bin/pos-desktop` + icons, so installing over any old Decor POS fails with a file-conflict transaction error (GUI shows only "unable to install / failed to run transaction"). Workaround: remove `decor-pos` first. Fix queued below.
+- Release notes on GitHub are auto-generated; drafted notes with breaking changes first exist outside the repo and can replace them.
+
+## Progress tracker — decompile feature ideas (updated Dec 19, 2026)
+
+Source list: 29 ideas from the Decor Enterprise decompile. **16 done, 13 remaining.** Status markers: ✅ done (wave/PR), 🔄 partial (some half exists), ⬜ not started. Keep this table current every wave: date, PR, migration, verification, unverified items.
+
+| # | Idea | Status | Where / notes |
+|---|------|--------|---------------|
+| 1 | Spiffs and commission | ✅ | Wave 2, PR #6, migration 0026 |
+| 2 | Finance charges | ✅ | Wave 2, PR #7, migration 0027 |
+| 3 | Order deposits | ✅ | Wave 3, PR #10, migration 0029 |
+| 4 | Real till close-out | ✅ | Wave 3, PR #9, migration 0028 |
+| 5 | Promotional pricing | ✅ | Wave 4, PR #15, migration 0030 |
+| 6 | Signature capture | ✅ | Wave 2, PR #8, migration 0025 |
+| 7 | Invoice history search + technical notes | ✅ | Wave 4, PR #15, migration 0031 |
+| 8 | Physical inventory count | ✅ | Wave 1, PR #3, migration 0024 |
+| 9 | Min/max levels | ✅ | Table/suggestions pre-existing; bulk grid Wave 5, PR #16 |
+| 10 | Barcode labels | ✅ | Wave 1, PR #5 |
+| 11 | Bulk cost and price updates | ✅ | Pre-existing (preview/apply endpoints in rp-edge inventory); verified Dec 17, not rebuilt |
+| 12 | Merge customers / merge inventory | ⬜ | Remaining, detail below |
+| 13 | Slow-moving stock + turns | ✅ | Wave 3, PR #11 |
+| 14 | Sales by rep/time, top 50, lapsed | ✅ | Wave 5, PR #16 |
+| 15 | Discount / loyalty cards | ⬜ | Remaining |
+| 16 | Credit hold | ✅ | Flag/warning/block pre-existing; report Wave 4, PR #15 |
+| 17 | Price-list matrix | ✅ | Wave 1, PR #2 |
+| 18 | Daily price exception report | ✅ | Wave 5, PR #16, migration 0032 |
+| 19 | In-app email | 🔄 | SMTP queue exists (rp-mail/rp-jobs); user-facing send UI missing |
+| 20 | Inventory transaction history | 🔄 | Append-only ledger exists; no product movement screen |
+| 21 | Order fulfilment queue | 🔄 | Fulfilment mode on till; no queue view |
+| 22 | User log / audit trail | 🔄 | `audit_logs` table since 0001; no writer coverage / no viewer |
+| 23 | Tax-exempt groups | 🔄 | Per-customer cert + expiry fields + tax skip exist; no groups |
+| 24 | Eco-fee + tax remittance reports | 🔄 | Eco remittance report exists (rp-reports eco.rs); tax remittance missing |
+| 25 | Inventory valuation + stock status | ⬜ | Remaining |
+| 26 | Delivery directions + ship-to | ⬜ | Remaining (no ship-to fields at all) |
+| 27 | Return reason codes + voided/duplicate reports | ⬜ | Remaining |
+| 28 | Item prompts at the till | ⬜ | Remaining |
+| 29 | Same-store sales + new accounts | ⬜ | Remaining |
+
+## Remaining ideas — detail (13)
+
+### #12 Merge customers / merge inventory ⬜
+- What: dedupe tool — pick survivor, fold history (invoices, AR, notes, tint history / stock, pricing, reorder points) into it, retire the duplicate.
+- Old app: `FrmMergeCustomers`, `FrmMergeInventory`.
+- Current state: nothing. No merge endpoints; router `.merge()` hits are false positives.
+- Scope sketch: admin-only, preview of what moves, one transaction, audit row, duplicate soft-deleted with pointer to survivor. Highest-risk remaining item — touches AR ledger references; needs careful FK inventory first.
+- Migration: likely (merged_into columns / merge log). Dependencies: #22 audit trail ideally first.
+
+### #15 Discount / loyalty cards ⬜
+- What: physical cards with a number, each carrying a discount; scan at till, discount applies.
+- Old app: `FrmMiscellaneousDiscountCard`.
+- Current state: nothing (zero hits). Price levels per customer and promotions (#5) exist — card discount must compose with both without stacking surprises (promo rule: never above level price; card rule needs Kiel's call).
+- Scope sketch: card table (number, discount %, optional customer link, active), till scan/type entry, applied discount named on invoice, price-exception interplay (#18: card discount is not a manual edit — decide if it records).
+- Migration: yes. Dependencies: pricing choke point `price_lines`.
+
+### #19 In-app email 🔄
+- What: send invoices/statements/receipts from inside the app — pick customer, contact with email, write, send.
+- Old app: `FrmEmailDialog`.
+- Current state: rp-mail SMTP + rp-jobs queue exist; statement button is mailto only; no invoice email UI. Blocked on real SMTP credentials for live verification.
+- Scope sketch: compose dialog on invoice/customer screens, queue through rp-jobs, sent-log. Migration: maybe (sent log). Dependencies: Kiel's SMTP creds.
+
+### #20 Inventory transaction history 🔄
+- What: full stock movement audit per product — receipt, sale, transfer, adjustment, clerk, date, reason.
+- Old app: `frmInventoryTransaction`, `FrmReportingInventoryTransaction`.
+- Current state: append-only inventory ledger + balances exist underneath; no movement-history screen or per-product API.
+- Scope sketch: read-only report/API over the ledger, product drawer tab + Reports view, filters (date/type/store), CSV. Migration: no (indexes maybe). Dependencies: none — good Wave 6 candidate.
+
+### #21 Order fulfilment queue 🔄
+- What: will-call + delivery orders in one queue sorted by required date — what goes out today.
+- Old app: `FrmReportingDailyOrderFulFillment`.
+- Current state: fulfilment dropdown on till (Take now / Will call / Delivery) only; no required-date field, no queue.
+- Scope sketch: required-by date on orders, queue screen with mark-fulfilled, delivery fee already exists. Migration: likely (required date, fulfilled state). Dependencies: #26 ship-to pairs naturally.
+
+### #22 User log / audit trail 🔄
+- What: who logged in, voided, overrode a price, opened/closed a till.
+- Old app: `frmPosUserLog`, `frmSysLog`.
+- Current state: `audit_logs` table exists since migration 0001 and auth comments reference it, but writer coverage and any viewer are missing; price exceptions (#18) cover one slice.
+- Scope sketch: audit writer at choke points (login, void, refund, till open/close, price edit, customer/product edits), admin viewer with filters. Migration: maybe (extend table). Dependencies: none; do before #12.
+
+### #23 Tax-exempt groups 🔄
+- What: groups of exempt customers with certificate details; tax skipped properly at till.
+- Old app: `FrmMiscellaneousTaxExemptGroups`.
+- Current state: per-customer `tax_exempt_cert` + `tax_exempt_expires` fields and tax-skip logic in rp-domain already exist; no group entity, no expiry warnings.
+- Scope sketch: group table + membership, cert/expiry inherited or overridden, expiry report. Migration: yes. Dependencies: none.
+
+### #24 Eco-fee and tax remittance reports 🔄
+- What: filing-ready eco fees by category and PST/GST collected, ready to remit.
+- Old app: `FrmReportingEcoFeeRemittance`, `FrmReportingTaxRemittance`.
+- Current state: eco remittance report + CSV already built (rp-reports `eco.rs`, BI endpoint); tax remittance report missing; BC eco-fee preset ($1.00/gallon) still unverified vs official schedule.
+- Scope sketch: tax collected by code/period report mirroring eco shape, CSV. Migration: no. Dependencies: verify eco preset with Kiel/official schedule.
+
+### #25 Inventory valuation + stock status ⬜
+- What: stock on hand worth at cost and at retail; stock-status snapshot across the store.
+- Old app: `FrmReportInvValuation`, `FrmReportInvStockStatus`.
+- Current state: nothing (dashboards show sales, not stock value).
+- Scope sketch: read-only report over balances × cost/list, by category/vendor, negative-stock flags, CSV. Migration: no. Dependencies: none — good Wave 6 candidate.
+
+### #26 Delivery directions + ship-to addresses ⬜
+- What: alternate ship-to per order + directions lookup for the delivery address.
+- Old app: `frmTempShipTo`, `frmMapQuest`.
+- Current state: delivery fulfilment + fee only; zero ship-to fields.
+- Scope sketch: ship-to fields on order/customer, print on delivery paperwork, directions link-out (no embedded maps dependency). Migration: yes. Dependencies: #21 queue.
+
+### #27 Return reason codes + voided/duplicate reports ⬜
+- What: coded return reasons, voided-orders report, duplicate-invoice detection.
+- Old app: `FrmMiscellaneousReturnCodeGroups`, `FrmReportingVoidedOrders`, `FrmReportingInvoiceDuplicates`.
+- Current state: returns exist uncoded; no voided/duplicate reports. (`reason_code` hits in code are auth override, unrelated.)
+- Scope sketch: reason-code table + required pick on return, two read-only reports. Migration: yes (codes + return column). Dependencies: #22 for void actor.
+
+### #28 Item prompts at the till ⬜
+- What: per-item prompts at sale — tintable base prompts colour/formula, special items prompt a note.
+- Old app: `FrmMiscellaneousPromptGroups`.
+- Current state: tint formulas exist; nothing prompts at moment of sale.
+- Scope sketch: prompt groups assigned to products/categories, till modal, answer stored on line/invoice note. Migration: yes. Dependencies: tint formula flow.
+
+### #29 Same-store sales + new accounts ⬜
+- What: YoY same-store comparison; newly opened accounts tracking.
+- Old app: `FrmReportingSameStoreSales`, `FrmReportingNewAccountsOpened`, `FrmReportingNewAccountsPrior12Months`.
+- Current state: dashboards current-period only; nothing YoY or new-account.
+- Scope sketch: read-only reports; needs a year of history to be meaningful — build anytime, value arrives with data. Migration: no. Dependencies: none.
+
+## Proposed Wave 6 (recommendation only — Kiel picks)
+- **Trust-the-numbers set: #20 inventory history + #22 audit trail + #25 valuation.** All read-mostly, no/low migration, make existing ledgers visible; #22 also unblocks safe #12 merges later.
+- Alternatives: customer-facing set (#15 cards + #19 email + #23 groups), operations set (#21 queue + #26 ship-to + #27 return codes), reports set (#24 tax remittance + #29 same-store + #25 valuation).
+
+## Open loose ends (Dec 19, 2026)
+- Fedora desktop: install v1.6.0 (remove `decor-pos-1.4.3` first; RPM already in `~/workspace` there; needs Kiel at the machine or the narrow passwordless-dnf sudo rule he approved Dec 17 — rule commands given, install of the rule itself unconfirmed).
+- RPM packaging: add `Obsoletes: decor-pos` (+ Conflicts) — check Tauri bundler support, else post-process RPM in release workflow; ship in v1.6.1.
+- Mobile PWA: send `list_unit_price` + `manual_discount_pct` so discounted mobile sales record price exceptions (#18 gap).
+- Live PostgreSQL verification: migrations 0030–0032 + search/report SQL never run against live PG.
+- Live UI check by Kiel: Wave 4 + Wave 5 screens (build/types only so far).
+- Store hardware checks: ESC/POS receipt + drawer kick, USB HID barcode scan of real BM/Bennett UPCs, ZPL shelf-tag print/scan, live Stripe Terminal sale+refund; Moneris live test needs credentials + terminal.
+- Leftover branch `muse/wave-5` on GitHub (merged via PR #16) — delete.
+- GitHub v1.6.0 release notes are auto-generated — swap in drafted breaking-changes notes.
+- Next free migration: `0033`.
