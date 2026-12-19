@@ -23,8 +23,15 @@ import {
   clearSession,
   notifyUnauthorized,
 } from '../auth'
-import { getShelfTag } from '../backofficeApi'
-import type { ShelfTagResponse } from '../backofficeTypes'
+import { getInventoryHistory, getShelfTag } from '../backofficeApi'
+import type {
+  InventoryHistoryReport,
+  InventoryMovementType,
+  ShelfTagResponse,
+} from '../backofficeTypes'
+import InventoryHistoryTable, {
+  MOVEMENT_TYPE_LABELS,
+} from './InventoryHistoryTable'
 import {
   DEFAULT_SUNDRY_LIST_MARKUP,
   markupError,
@@ -254,6 +261,12 @@ export default function ProductsScreen({
   const [savingPoint, setSavingPoint] = useState(false)
 
   const [subView, setSubView] = useState<'catalog' | 'pricing' | 'promotions' | 'min-max'>('catalog')
+  // Product drawer tabs: the detail facts, or this product's stock
+  // movement history at this store (Wave 6 #20).
+  const [detailTab, setDetailTab] = useState<'details' | 'history'>('details')
+  const [historyType, setHistoryType] = useState<'' | InventoryMovementType>('')
+  const [history, setHistory] = useState<InventoryHistoryReport | null>(null)
+  const [loadingHistory, setLoadingHistory] = useState(false)
   const [shelfTag, setShelfTag] = useState<ShelfTagResponse | null>(null)
   const [loadingTag, setLoadingTag] = useState(false)
 
@@ -332,6 +345,35 @@ export default function ProductsScreen({
       detailPanelRef.current?.scrollTo({ top: 0 })
     }
   }, [selectedProductId])
+
+  // Movement history for the drawer tab: full history for this
+  // product at this store, optionally one movement type. The
+  // running balance still includes filtered-out types.
+  useEffect(() => {
+    if (detailTab !== 'history' || !selectedProductId || !storeId) return
+    let cancelled = false
+    setLoadingHistory(true)
+    getInventoryHistory({
+      storeId,
+      productId: selectedProductId,
+      movementType: historyType || undefined,
+    })
+      .then((report) => {
+        if (!cancelled) setHistory(report)
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setHistory(null)
+          setError(e instanceof Error ? e.message : String(e))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [detailTab, selectedProductId, storeId, historyType])
 
   // Prefill the reorder-point form whenever the selection changes.
   useEffect(() => {
@@ -1046,8 +1088,67 @@ export default function ProductsScreen({
               </button>
             </div>
           )}
+          {selected && (
+            <div className="screen-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'details'}
+                className={detailTab === 'details' ? 'active' : ''}
+                onClick={() => setDetailTab('details')}
+              >
+                Details
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'history'}
+                className={detailTab === 'history' ? 'active' : ''}
+                onClick={() => setDetailTab('history')}
+              >
+                Movement history
+              </button>
+            </div>
+          )}
           {!selected ? (
             <p className="screen-empty">Pick a product on the left.</p>
+          ) : detailTab === 'history' ? (
+            <>
+              <div className="screen-form-row">
+                <label>
+                  Movement type
+                  <select
+                    className="screen-input"
+                    value={historyType}
+                    aria-label="Movement type"
+                    onChange={(e) =>
+                      setHistoryType(e.target.value as '' | InventoryMovementType)
+                    }
+                  >
+                    <option value="">All movements</option>
+                    {MOVEMENT_TYPE_LABELS.map(([id, label]) => (
+                      <option key={id} value={id}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {loadingHistory && (
+                  <span className="screen-note-inline">Loading…</span>
+                )}
+              </div>
+              {history && history.product_id === selected.product_id ? (
+                <InventoryHistoryTable
+                  report={history}
+                  showProduct={false}
+                  showStore={false}
+                />
+              ) : (
+                !loadingHistory && (
+                  <p className="screen-empty">No movement history loaded.</p>
+                )
+              )}
+            </>
           ) : (
             <>
               <dl className="screen-facts">

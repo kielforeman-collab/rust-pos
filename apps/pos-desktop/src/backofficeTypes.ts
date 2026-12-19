@@ -666,6 +666,126 @@ export interface SalesReports {
   lapsed_customers: LapsedCustomerRow[]
 }
 
+// --- Inventory transaction history (Wave 6 #20) ----------------------------
+// One row per append-only-ledger movement, oldest first. Quantities are
+// exact decimal strings; running_balance is the on-hand balance for the
+// row's (store, product) after the movement (opening balance and
+// filtered-out movement types included). clerk/reason are null where
+// the schema records no actor/note (receipts, transfers).
+export type InventoryMovementType =
+  | 'receipt'
+  | 'sale'
+  | 'return'
+  | 'transfer'
+  | 'adjustment'
+  | 'order'
+  | 'migration'
+  | 'other'
+
+export interface InventoryHistoryRow {
+  id: string
+  store_id: string
+  store_code: string | null
+  store_name: string | null
+  product_id: string
+  sku: string | null
+  product_name: string | null
+  base_uom: string | null
+  lot_number: string | null
+  movement_type: InventoryMovementType
+  reason_type: string
+  qty_delta: string
+  delta_committed: string
+  delta_on_order: string
+  delta_in_transit: string
+  running_balance: string
+  unit_cost: string
+  reference_id: string
+  reference_label: string | null
+  clerk_id: string | null
+  clerk_name: string | null
+  reason: string | null
+  created_at: string
+}
+
+export interface InventoryHistorySummary {
+  count: number
+  net_delta_on_hand: string
+  net_delta_committed: string
+  net_delta_on_order: string
+  net_delta_in_transit: string
+}
+
+export interface InventoryHistoryReport {
+  org_id: string
+  store_id: string | null
+  product_id: string | null
+  from: string | null
+  to: string | null
+  movement_type: InventoryMovementType | null
+  movements: InventoryHistoryRow[]
+  summary: InventoryHistorySummary
+}
+
+// --- Inventory valuation + stock status (Wave 6 #25) ---------------------
+// On-hand balances valued at cost (avg_cost) and at list price, grouped by
+// category/vendor. Negative on-hand is flagged (negative_stock, status
+// 'negative') and valued with its sign. Rows list products with a non-zero
+// balance component; summary status counts cover every product.
+export type StockStatus = 'in_stock' | 'out_of_stock' | 'negative'
+
+export interface InventoryValuationRow {
+  product_id: string
+  sku: string
+  name: string
+  base_uom: string
+  category: string | null
+  vendor_id: string | null
+  vendor_name: string | null
+  on_hand: string
+  committed: string
+  on_order: string
+  in_transit: string
+  available: string
+  unit_cost: Money
+  list_price: Money
+  extended_cost: Money
+  extended_retail: Money
+  status: StockStatus
+  negative_stock: boolean
+}
+
+export interface InventoryValuationGroup {
+  group: string
+  product_count: number
+  negative_count: number
+  total_qty: string
+  extended_cost: Money
+  extended_retail: Money
+}
+
+export interface InventoryValuationSummary {
+  row_count: number
+  total_products: number
+  in_stock_count: number
+  out_of_stock_count: number
+  negative_count: number
+  total_qty: string
+  total_extended_cost: Money
+  total_extended_retail: Money
+  potential_margin: Money
+}
+
+export interface InventoryValuationReport {
+  org_id: string
+  store_id: string
+  currency: 'Usd' | 'Cad'
+  rows: InventoryValuationRow[]
+  by_category: InventoryValuationGroup[]
+  by_vendor: InventoryValuationGroup[]
+  summary: InventoryValuationSummary
+}
+
 export interface EmailDelivery {
   id: string
   report_kind: string
@@ -963,4 +1083,27 @@ export interface CreateServiceTokenResponse extends ServiceTokenSummary {
 export interface RevokeServiceTokenResponse {
   id: string
   revoked: boolean
+}
+
+// --- User log / audit trail (Wave 6 #22) -----------------------------------
+// One append-only row per choke-point action (login/logout, override,
+// void, refund, till open/close, price edit, customer/product edits).
+// Actor is always the session user server-side; names are joined for
+// display and are null if that user row is gone.
+export interface AuditLogEntry {
+  id: string
+  org_id: string
+  store_id: string | null
+  actor_user_id: string
+  actor_name: string | null
+  actor_email: string | null
+  approver_user_id: string | null
+  approver_name: string | null
+  action: string
+  entity_type: string
+  entity_id: string
+  reason_code: string | null
+  before_json: Record<string, unknown> | null
+  after_json: Record<string, unknown> | null
+  created_at: string
 }

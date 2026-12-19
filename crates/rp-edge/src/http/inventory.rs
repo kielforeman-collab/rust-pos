@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use chrono::NaiveDate;
 use rp_db::InventoryBalance;
@@ -14,7 +14,7 @@ use rp_domain::Money;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{ErrorResponse, HandlerResult, err_response, store_or_default};
+use super::{ErrorResponse, HandlerResult, audit, err_response, store_or_default};
 use crate::ar::PostedArPayment;
 use crate::edge::Edge;
 use crate::error::EdgeError;
@@ -30,6 +30,8 @@ use crate::inventory::{
     ShelfTagResponse, StartCountRequest, SuggestedPurchaseOrder, Transfer,
 };
 use crate::vendors::{CreateVendorRequest, UpdateVendorRequest, VendorDetail, VendorView};
+use rp_auth_http::AuthSession;
+use rp_db::audit::action;
 
 // --- inventory / purchasing / AR (Phase 3) ---------------------------------
 
@@ -158,12 +160,40 @@ pub(super) async fn min_max_levels(
 
 pub(super) async fn import_products(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Json(body): Json<ImportProductsRequest>,
 ) -> HandlerResult<rp_db::ProductImportResult> {
-    edge.import_products(body)
-        .await
-        .map(Json)
-        .map_err(err_response)
+    let store_id = store_or_default(&edge, body.store_id);
+    let result = edge.import_products(body).await.map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::PRODUCT_IMPORT,
+            "store",
+            store_id.to_string(),
+        )
+        .after(serde_json::json!({
+            "created": result.created,
+            "updated": result.updated,
+            "failed": result.failed,
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(result))
+}
+
+/// Audit summary of a product row (identity + price fields).
+fn product_audit_json(product: &Product) -> serde_json::Value {
+    serde_json::json!({
+        "sku": product.sku,
+        "name": product.name,
+        "list_price": product.list_price.to_string(),
+        "standard_cost": product.standard_cost.to_string(),
+        "is_active": product.is_active,
+    })
 }
 
 /// Get one product by id (`GET /pos/inventory/products/{id}`):
@@ -190,13 +220,27 @@ pub(super) async fn get_product(
 /// org (a duplicate is a 400); prices must be non-negative.
 pub(super) async fn create_product(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Json(body): Json<rp_db::CreateSingleProduct>,
 ) -> HandlerResult<Product> {
-    rp_db::create_single_product(edge.pool(), edge.config().org_id, &body)
+    let product = rp_db::create_single_product(edge.pool(), edge.config().org_id, &body)
         .await
-        .map(Json)
         .map_err(EdgeError::from)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::PRODUCT_CREATE,
+            "product",
+            product.id.to_string(),
+        )
+        .after(product_audit_json(&product)),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(product))
 }
 
 /// Update one product (`POST /pos/inventory/products/{id}`): the
@@ -207,14 +251,51 @@ pub(super) async fn create_product(
 /// An unknown id (or another org's product) is a 404.
 pub(super) async fn update_product(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
     Json(body): Json<rp_db::SingleProductUpdate>,
 ) -> HandlerResult<Product> {
-    rp_db::update_single_product(edge.pool(), edge.config().org_id, id, &body)
+    let before = rp_db::get_product(edge.pool(), id).await.ok();
+    let product = rp_db::update_single_product(edge.pool(), edge.config().org_id, id, &body)
         .await
-        .map(Json)
         .map_err(EdgeError::from)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    let mut entry = audit::entry(
+        &edge,
+        &auth,
+        action::PRODUCT_UPDATE,
+        "product",
+        product.id.to_string(),
+    )
+    .after(product_audit_json(&product));
+    if let Some(before) = &before {
+        entry = entry.before(product_audit_json(before));
+    }
+    audit::record(&edge, entry).await.map_err(err_response)?;
+    // A list-price / cost move is also a price edit, so the
+    // price_edit filter finds it without scanning product edits.
+    // (Checkout-time manual discounts stay in `price_exceptions`
+    // — Wave 5 #18 — and are not duplicated here.)
+    if let Some(before) = &before
+        && (before.list_price != product.list_price
+            || before.standard_cost != product.standard_cost)
+    {
+        audit::record(
+            &edge,
+            audit::entry(
+                &edge,
+                &auth,
+                action::PRICE_EDIT,
+                "product",
+                product.id.to_string(),
+            )
+            .before(product_audit_json(before))
+            .after(product_audit_json(&product)),
+        )
+        .await
+        .map_err(err_response)?;
+    }
+    Ok(Json(product))
 }
 
 pub(super) async fn suggest_replenishment(
@@ -427,12 +508,30 @@ pub(super) async fn list_pricing_rules(
 
 pub(super) async fn bulk_pricing(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Json(body): Json<BulkPricingRequest>,
 ) -> HandlerResult<Vec<PricingRuleRow>> {
-    edge.bulk_update_pricing_rules(body)
+    let rules = edge
+        .bulk_update_pricing_rules(body)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::PRICE_EDIT,
+            "pricing_rules",
+            edge.config().store_id.to_string(),
+        )
+        .after(serde_json::json!({
+            "rule_count": rules.len(),
+            "rule_ids": rules.iter().map(|r| r.id.to_string()).collect::<Vec<_>>(),
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(rules))
 }
 
 /// `GET /pricing/matrix?q=&category=&line_code=&manufacturer_code=&page=&page_size=`:
@@ -478,13 +577,32 @@ pub(super) async fn get_price_matrix(
 /// and nothing is written.
 pub(super) async fn update_matrix_product(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
     Json(body): Json<MatrixProductUpdate>,
 ) -> HandlerResult<PriceMatrixRow> {
-    edge.update_matrix_product(id, body)
+    let before = rp_db::get_product(edge.pool(), id).await.ok();
+    let row = edge
+        .update_matrix_product(id, body)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    let mut entry = audit::entry(
+        &edge,
+        &auth,
+        action::PRICE_EDIT,
+        "product",
+        row.product_id.to_string(),
+    )
+    .after(serde_json::json!({
+        "sku": row.sku,
+        "list_price": row.list_price.to_string(),
+        "standard_cost": row.standard_cost.to_string(),
+    }));
+    if let Some(before) = &before {
+        entry = entry.before(product_audit_json(before));
+    }
+    audit::record(&edge, entry).await.map_err(err_response)?;
+    Ok(Json(row))
 }
 
 /// Preview a bulk cost/price update (`POST
@@ -506,12 +624,30 @@ pub(super) async fn preview_bulk_matrix_update(
 /// rest apply.
 pub(super) async fn apply_bulk_matrix_update(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Json(body): Json<BulkMatrixUpdateRequest>,
 ) -> HandlerResult<BulkMatrixResult> {
-    edge.apply_bulk_matrix_update(body)
+    let result = edge
+        .apply_bulk_matrix_update(body)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::PRICE_EDIT,
+            "product_bulk",
+            edge.config().store_id.to_string(),
+        )
+        .after(serde_json::json!({
+            "updated": result.updated,
+            "skipped": result.skipped.len(),
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(result))
 }
 
 pub(super) async fn ar_customer_summary(

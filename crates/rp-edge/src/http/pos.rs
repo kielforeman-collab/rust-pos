@@ -19,7 +19,7 @@ use rp_sync::{ApplyReport, SyncState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ErrorResponse, HandlerResult, err_response};
+use super::{ErrorResponse, HandlerResult, audit, err_response};
 use crate::counter::{ProductSearchResult, TransactionView};
 use crate::customers::CustomerInput;
 use crate::edge::Edge;
@@ -27,6 +27,7 @@ use crate::invoice::{InvoiceNoteView, InvoiceSearchPage, InvoiceView};
 use crate::till_closeout::{DenominationCount, TillCloseoutView};
 use crate::tinting::{ColorantView, CreateTintFormulaRequest};
 use crate::types::{CompletedSale, PricePreview, ReturnLineInput, SaleInput, TenderInput};
+use rp_db::audit::action;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenTillRequest {
@@ -76,6 +77,23 @@ pub struct LayawayRequest {
     pub deposit: TenderInput,
 }
 
+/// Audit summary of a customer row: identity + the commercial
+/// controls an edit can move, without copying contact PII into
+/// the log.
+fn customer_audit_json(customer: &Customer) -> serde_json::Value {
+    serde_json::json!({
+        "account_number": customer.account_number,
+        "customer_type": customer.customer_type,
+        "company_name": customer.company_name,
+        "price_level_id": customer.price_level_id.map(|id| id.to_string()),
+        "charge_enabled": customer.charge_enabled,
+        "credit_limit": customer.credit_limit.to_string(),
+        "credit_hold": customer.credit_hold,
+        "payment_terms": customer.payment_terms,
+        "portal_enabled": customer.portal_enabled,
+    })
+}
+
 pub(super) async fn open_till(
     State(edge): State<Arc<Edge>>,
     Extension(auth): Extension<AuthSession>,
@@ -86,10 +104,27 @@ pub(super) async fn open_till(
     // so a till can never be opened as another user. Checkout
     // inherits the till's cashier (see `Edge::checkout`), so the
     // sale's `cashier_id` is the session user too. See docs/auth.md.
-    edge.open_till(auth.user_id, body.opening_float)
+    let till = edge
+        .open_till(auth.user_id, body.opening_float)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::TILL_OPEN,
+            "till_session",
+            till.id.to_string(),
+        )
+        .after(serde_json::json!({
+            "opening_float": till.opening_float.to_string(),
+            "status": till.status,
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(till))
 }
 
 pub(super) async fn close_till(
@@ -99,10 +134,30 @@ pub(super) async fn close_till(
     Json(body): Json<CloseTillRequest>,
 ) -> HandlerResult<TillCloseoutView> {
     let input = super::till_closeout::closeout_input_from(body);
-    edge.close_till_detailed(till_id, input, Some(auth.user_id))
+    let closeout = edge
+        .close_till_detailed(till_id, input, Some(auth.user_id))
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::TILL_CLOSE,
+            "till_session",
+            till_id.to_string(),
+        )
+        .after(serde_json::json!({
+            "counted_cash": closeout.z.counted_cash.amount().to_string(),
+            "expected_cash": closeout.z.expected_cash.amount().to_string(),
+            "over_short": closeout.z.over_short.amount().to_string(),
+            "sale_count": closeout.z.sale_count,
+            "return_count": closeout.z.return_count,
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(closeout))
 }
 
 pub(super) async fn price_preview(
@@ -128,17 +183,26 @@ pub(super) async fn checkout(
 
 pub(super) async fn void_transaction(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
 ) -> HandlerResult<VoidResponse> {
-    edge.void_transaction(id)
-        .await
-        .map(|tx: Transaction| {
-            Json(VoidResponse {
-                transaction_id: tx.id,
-                status: tx.status,
-            })
-        })
-        .map_err(err_response)
+    let tx: Transaction = edge.void_transaction(id).await.map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(&edge, &auth, action::VOID, "transaction", tx.id.to_string())
+            .before(serde_json::json!({"status": "completed"}))
+            .after(serde_json::json!({
+                "status": tx.status,
+                "doc_number": tx.doc_number,
+                "grand_total": tx.grand_total.to_string(),
+            })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(VoidResponse {
+        transaction_id: tx.id,
+        status: tx.status,
+    }))
 }
 
 pub(super) async fn return_transaction(
@@ -147,10 +211,23 @@ pub(super) async fn return_transaction(
     Path(id): Path<Uuid>,
     Json(lines): Json<Vec<ReturnLineInput>>,
 ) -> HandlerResult<CompletedSale> {
-    edge.record_return_as(id, lines, Some(auth.user_id))
+    let sale = edge
+        .record_return_as(id, lines, Some(auth.user_id))
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(&edge, &auth, action::REFUND, "transaction", id.to_string()).after(
+            serde_json::json!({
+                "return_transaction_id": sale.transaction_id.to_string(),
+                "doc_number": sale.doc_number,
+                "grand_total": sale.grand_total.amount().to_string(),
+            }),
+        ),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(sale))
 }
 
 pub(super) async fn park_hold(
@@ -432,10 +509,24 @@ pub(super) async fn create_customer(
     Json(body): Json<CustomerInput>,
 ) -> HandlerResult<Customer> {
     let allow_credit = auth.role.has_permission(Permission::ArPayment);
-    edge.create_customer(body, allow_credit)
+    let customer = edge
+        .create_customer(body, allow_credit)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::CUSTOMER_CREATE,
+            "customer",
+            customer.id.to_string(),
+        )
+        .after(customer_audit_json(&customer)),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(customer))
 }
 
 pub(super) async fn update_customer(
@@ -445,21 +536,51 @@ pub(super) async fn update_customer(
     Json(body): Json<CustomerInput>,
 ) -> HandlerResult<Customer> {
     let allow_credit = auth.role.has_permission(Permission::ArPayment);
-    edge.update_customer(id, body, allow_credit)
+    let before = rp_db::get_customer(edge.pool(), id).await.ok();
+    let customer = edge
+        .update_customer(id, body, allow_credit)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    let mut entry = audit::entry(
+        &edge,
+        &auth,
+        action::CUSTOMER_UPDATE,
+        "customer",
+        customer.id.to_string(),
+    )
+    .after(customer_audit_json(&customer));
+    if let Some(before) = &before {
+        entry = entry.before(customer_audit_json(before));
+    }
+    audit::record(&edge, entry).await.map_err(err_response)?;
+    Ok(Json(customer))
 }
 
 pub(super) async fn set_customer_price_level(
     State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
     Json(body): Json<SetPriceLevelRequest>,
 ) -> HandlerResult<Customer> {
-    edge.set_customer_price_level(id, body.price_level_id)
+    let before = rp_db::get_customer(edge.pool(), id).await.ok();
+    let customer = edge
+        .set_customer_price_level(id, body.price_level_id)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    let mut entry = audit::entry(
+        &edge,
+        &auth,
+        action::CUSTOMER_UPDATE,
+        "customer",
+        customer.id.to_string(),
+    )
+    .reason("price_level")
+    .after(customer_audit_json(&customer));
+    if let Some(before) = &before {
+        entry = entry.before(customer_audit_json(before));
+    }
+    audit::record(&edge, entry).await.map_err(err_response)?;
+    Ok(Json(customer))
 }
 
 pub(super) async fn customer_transactions(

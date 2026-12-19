@@ -384,6 +384,17 @@ pub fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+/// The session token a request presents, Bearer header first,
+/// then the session cookie — the same two credentials [`gate`]
+/// accepts. For public-but-attributable endpoints (manager
+/// override verify, Wave 6 #22): the handler validates the token
+/// itself to name the audit actor, without making the route
+/// require a session. Returns the raw token; validate it with
+/// `rp_db::validate_session_token` before trusting it.
+pub fn presented_session_token(headers: &HeaderMap) -> Option<String> {
+    bearer_token(headers).or_else(|| cookie_session_token(headers))
+}
+
 /// Validate the bearer token and enforce the route group's rule.
 ///
 /// * No pool → 503 (HQ started without `--db`).

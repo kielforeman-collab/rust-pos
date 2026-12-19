@@ -29,6 +29,9 @@
 //! * `POST /pos/customers/jobs/{job_id}/update` — partial job update
 //! * `POST /pos/customers/jobs/{job_id}/delete` — delete a job with
 //!   no AR entries (blocked otherwise — deactivate instead)
+//! * `GET /admin/audit-logs?actor_user_id=&action=&entity_type=&entity_id=&from=&to=&limit=`
+//!   — user log / audit trail viewer (Wave 6 #22; Admin only,
+//!   `SystemAdmin`; Cashier/Manager 403)
 //! * `GET /admin/backups` + `POST /admin/backups` — list / take a
 //!   local SQLite backup (Admin only; `SystemAdmin`)
 //! * `POST /admin/backups/{name}/restore` — stage a backup for the
@@ -106,6 +109,10 @@
 //! * `GET /bi/sales-reports?from=&to=&months=&store_id=&format=json|csv`
 //!   — sales by rep / UTC hour, top 50 customers, lapsed
 //!   customers (defaults: month to date, 12 months; Wave 5 #14)
+//! * `GET /bi/inventory-valuation?store_id=&format=json|csv`
+//!   — inventory valuation + stock status: balances × cost and
+//!   × list, grouped by category/vendor, negative-stock flags
+//!   (Wave 6 #25; `ReportView`)
 //! * `GET /bi/eco?start=&end=&format=json|csv` — PaintCare/eco-fee
 //!   remittance by jurisdiction (defaults to the month to date)
 //! * `GET /bi/inquiry?store_id=&start=&end=&customer_id=&product_id=&doc_type=`
@@ -122,6 +129,10 @@
 //! * `POST /pos/reports/low-stock/thresholds` — set the
 //!   operator-configured product thresholds the low-stock report
 //!   uses (`Vec<ProductThreshold>`)
+//! * `GET /inventory/history?store_id=&product_id=&from=&to=&movement_type=&format=json|csv`
+//!   — inventory transaction history: ledger movements with
+//!   clerk, reason, qty delta and running on-hand balance
+//!   (Wave 6 #20; `InventoryView` or `ReportView`)
 //! * `GET /inventory/balances?store_id=` — stock positions
 //!   (on-hand / committed / on-order / in-transit) per product
 //! * `POST /pos/inventory/import` — GUI product import: parsed
@@ -305,6 +316,7 @@
 //! customer.
 
 mod admin;
+mod audit;
 mod auth;
 mod bi;
 mod crm;
@@ -381,7 +393,8 @@ use auth::{
 };
 use bi::{
     bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_inquiry,
-    bi_kpi, bi_price_exceptions, bi_sales_reports, bi_send_queued_mail, bi_slow_stock,
+    bi_inventory_valuation, bi_kpi, bi_price_exceptions, bi_sales_reports, bi_send_queued_mail,
+    bi_slow_stock, inventory_history,
 };
 use crm::{
     cancel_appointment, complete_activity, create_activity, create_appointment, create_saved_view,
@@ -739,6 +752,8 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/admin/backups", get(list_backups).post(create_backup))
         .route("/admin/backups/{name}/restore", post(restore_backup))
         .route("/admin/backups/{name}/replicate", post(replicate_backup))
+        // User log / audit trail viewer (Wave 6 #22): Admin only.
+        .route("/admin/audit-logs", get(audit::list_audit_logs))
         .route_layer(system_admin_gate);
 
     // Staff/user management and store service tokens: Admin only (`UserManage`).
@@ -863,6 +878,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/bi/credit-hold", get(bi_credit_hold))
         .route("/bi/price-exceptions", get(bi_price_exceptions))
         .route("/bi/sales-reports", get(bi_sales_reports))
+        .route("/bi/inventory-valuation", get(bi_inventory_valuation))
         .route("/bi/eco", get(bi_eco))
         .route("/bi/inquiry", get(bi_inquiry))
         .route("/bi/email-outbox", get(bi_email_outbox))
@@ -924,6 +940,18 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/vendors/{id}", get(get_vendor))
         .route("/stores", get(list_stores))
         .route_layer(inventory_view_gate);
+
+    // Inventory transaction history (Wave 6 #20): the product
+    // drawer is an inventory screen (`InventoryView` — Warehouse
+    // / Sales) and the Reports view is a report (`ReportView` —
+    // Manager / Admin), so either permission opens the one
+    // read-only endpoint. Cashier holds neither and gets 403.
+    let inventory_history_routes = Router::new()
+        .route("/inventory/history", get(inventory_history))
+        .route_layer(gate(AuthRule::AnyOf(vec![
+            Permission::InventoryView,
+            Permission::ReportView,
+        ])));
 
     let inventory_adjust_routes = Router::new()
         .route("/inventory/reorder-points", post(set_reorder_point))
@@ -1173,6 +1201,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(pricing_routes)
         .merge(product_import_routes)
         .merge(inventory_view_routes)
+        .merge(inventory_history_routes)
         .merge(inventory_adjust_routes)
         .merge(purchasing_routes)
         .merge(receive_routes)

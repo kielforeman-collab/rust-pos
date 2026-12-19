@@ -454,6 +454,8 @@ async fn manager_override_requires_manager_or_admin() {
         &pool,
         "manager@example.invalid",
         &OverrideCredential::Password("correct horse battery staple".to_string()),
+        "price_below_floor",
+        None,
     )
     .await
     .unwrap();
@@ -462,6 +464,8 @@ async fn manager_override_requires_manager_or_admin() {
         &pool,
         "manager@example.invalid",
         &OverrideCredential::Pin("4821".to_string()),
+        "price_below_floor",
+        None,
     )
     .await
     .unwrap();
@@ -472,6 +476,8 @@ async fn manager_override_requires_manager_or_admin() {
             &pool,
             "cashier@example.invalid",
             &OverrideCredential::Password("correct horse battery staple".to_string()),
+            "price_below_floor",
+            None,
         )
         .await
         .unwrap_err(),
@@ -483,6 +489,8 @@ async fn manager_override_requires_manager_or_admin() {
             &pool,
             "manager@example.invalid",
             &OverrideCredential::Password("wrong password".to_string()),
+            "price_below_floor",
+            None,
         )
         .await
         .unwrap_err(),

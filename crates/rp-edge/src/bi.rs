@@ -26,6 +26,11 @@
 //!   lines in a date range (Wave 5 #18).
 //! * [`Edge::sales_reports`] — sales by rep / UTC hour, top 50
 //!   customers, lapsed customers (Wave 5 #14).
+//! * [`Edge::inventory_history_report`] — every stock movement
+//!   with running on-hand balance (Wave 6 #20).
+//! * [`Edge::inventory_valuation_report`] — stock valuation at
+//!   cost and list, grouped by category/vendor, with
+//!   negative-stock flags and stock status (Wave 6 #25).
 //! * [`Edge::email_outbox`] — the queued scheduled-email
 //!   deliveries from `manifest.json` in the configured outbox
 //!   directory. Refused (`NotFound`) when no outbox directory is
@@ -43,7 +48,8 @@ use rp_accounting::{AccountingJournal, ExportFormat};
 use rp_mail::SendQueuedSummary;
 use rp_reports::{
     AdHocInquiry, CreditHoldReport, DashboardAggregate, EcoRemittanceReport, EmailDelivery,
-    InquiryRow, KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport,
+    InquiryRow, InventoryHistoryFilter, InventoryHistoryReport, InventoryValuationReport,
+    KpiDashboard, PriceExceptionReport, SalesReports, SlowStockReport,
 };
 use uuid::Uuid;
 
@@ -189,6 +195,36 @@ impl Edge {
             from,
             to,
             months,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Inventory transaction history for this org under
+    /// `filter` (Wave 6 #20): receipt / sale / transfer /
+    /// adjustment movements from the append-only ledger with
+    /// exact running on-hand balances. `store_id: None` in the
+    /// filter is every store; the HTTP handler passes the
+    /// caller's pick through unchanged.
+    pub async fn inventory_history_report(
+        &self,
+        filter: &InventoryHistoryFilter,
+    ) -> Result<InventoryHistoryReport, EdgeError> {
+        Ok(rp_reports::inventory_history_report(self.pool(), self.config().org_id, filter).await?)
+    }
+
+    /// Inventory valuation + stock status for one store
+    /// (Wave 6 #25): on-hand balances valued at `avg_cost` and
+    /// at list price, grouped by category/vendor, negative
+    /// stock flagged. Read-only.
+    pub async fn inventory_valuation_report(
+        &self,
+        store_id: Uuid,
+    ) -> Result<InventoryValuationReport, EdgeError> {
+        Ok(rp_reports::inventory_valuation_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
             self.currency(),
         )
         .await?)

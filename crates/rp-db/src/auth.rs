@@ -43,6 +43,7 @@ use sqlx::any::AnyRow;
 use sqlx::{AnyPool, Executor, Row};
 use uuid::Uuid;
 
+use crate::audit::{NewAuditLog, action, insert_audit_log_exec, record_audit_log};
 use crate::error::DbError;
 use crate::models::{Organization, UserRow};
 
@@ -436,6 +437,20 @@ pub async fn setup_first_admin(
         now,
     );
     insert_session_exec(&mut *tx, &session).await?;
+    // Wave 6 #22: first-run setup is also the first login — the
+    // audit row joins the same transaction.
+    insert_audit_log_exec(
+        &mut *tx,
+        &NewAuditLog::new(
+            org_id,
+            user.id,
+            action::LOGIN,
+            "session",
+            session.id.to_string(),
+        )
+        .after(serde_json::json!({"method": "setup", "role": "Admin"})),
+    )
+    .await?;
     tx.commit().await.map_err(DbError::Sqlx)?;
     Ok(LoginOutcome {
         user,
@@ -598,14 +613,52 @@ pub async fn get_session_by_token_hash(
     session_from_row(&row)
 }
 
-/// Revoke one session by id (sets `revoked_at` to now). Revoked
-/// sessions stay in the table as an audit trail.
+/// Load a session by id, if it exists.
+pub async fn get_session_by_id(
+    pool: &AnyPool,
+    session_id: Uuid,
+) -> Result<Option<Session>, DbError> {
+    let row = sqlx::query("SELECT * FROM sessions WHERE id = $1")
+        .bind(uuid_str(session_id))
+        .fetch_optional(pool)
+        .await?;
+    row.as_ref().map(session_from_row).transpose()
+}
+
+/// Revoke one session by id (sets `revoked_at` to now) — the
+/// logout choke point. Revoked sessions stay in the table, and
+/// Wave 6 #22 appends a `logout` audit row (actor = the session's
+/// user) when a live session is actually revoked. An unknown or
+/// already-revoked id is a no-op with no audit row, matching the
+/// old UPDATE-only behaviour.
 pub async fn revoke_session(pool: &AnyPool, session_id: Uuid) -> Result<(), DbError> {
+    let Some(session) = get_session_by_id(pool, session_id).await? else {
+        return Ok(());
+    };
+    if session.revoked_at.is_some() {
+        return Ok(());
+    }
     sqlx::query("UPDATE sessions SET revoked_at = $1 WHERE id = $2")
         .bind(dt_str(Utc::now()))
         .bind(uuid_str(session_id))
         .execute(pool)
         .await?;
+    // Org comes from the user row; a session whose user row is
+    // gone still revokes, it just cannot be attributed to an org.
+    if let Ok(user) = get_user_by_id(pool, session.user_id).await {
+        record_audit_log(
+            pool,
+            &NewAuditLog::new(
+                user.org_id,
+                session.user_id,
+                action::LOGOUT,
+                "session",
+                session_id.to_string(),
+            )
+            .after(serde_json::json!({"role": session.role.as_str()})),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -699,6 +752,7 @@ async fn issue_login_session(
     pool: &AnyPool,
     user: &UserRow,
     remember_me: bool,
+    method: &str,
 ) -> Result<LoginOutcome, AuthError> {
     let auth_user = user_to_auth_user(user)?;
     let ttl = session_ttl(auth_user.role, remember_me);
@@ -708,6 +762,23 @@ async fn issue_login_session(
         None
     };
     let (token, session) = create_session(pool, user, ttl, customer_id).await?;
+    // Wave 6 #22: every login kind funnels through here, so this
+    // is the one `login` audit hook (edge + HQ alike). Actor is
+    // the credential-verified user. If the audit write fails the
+    // login fails closed — the orphan session row expires unused
+    // because its token is never returned.
+    record_audit_log(
+        pool,
+        &NewAuditLog::new(
+            user.org_id,
+            user.id,
+            action::LOGIN,
+            "session",
+            session.id.to_string(),
+        )
+        .after(serde_json::json!({"method": method, "role": auth_user.role.as_str()})),
+    )
+    .await?;
     Ok(LoginOutcome {
         user: user.clone(),
         session,
@@ -738,7 +809,7 @@ pub async fn login_with_password(
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
     verify_password_login(&auth_user, password)?;
-    issue_login_session(pool, &user, remember_me).await
+    issue_login_session(pool, &user, remember_me, "password").await
 }
 
 /// Counter PIN login (spec §6.1 `POST /auth/counter-switch`):
@@ -754,7 +825,7 @@ pub async fn login_with_pin(
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
     verify_pin_login(&auth_user, pin)?;
-    issue_login_session(pool, &user, false).await
+    issue_login_session(pool, &user, false, "pin").await
 }
 
 /// Counter badge login (spec §6.1 `POST /auth/counter-switch`):
@@ -768,7 +839,7 @@ pub async fn login_with_badge(
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
     verify_badge_login(&auth_user, badge_token)?;
-    issue_login_session(pool, &user, false).await
+    issue_login_session(pool, &user, false, "badge").await
 }
 
 /// Portal login (spec §6.1 `/portal/v1`, closes F4): email +
@@ -785,21 +856,49 @@ pub async fn login_portal(
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
     verify_portal_login(&auth_user, password)?;
-    issue_login_session(pool, &user, remember_me).await
+    issue_login_session(pool, &user, remember_me, "portal").await
 }
 
 /// Manager override verification (spec §6.1
 /// `POST /auth/override-verify`): the approver's email + password
 /// or PIN. Returns the audit fields on success; no session is
 /// issued — an override is a one-shot approval, not a login.
+///
+/// Wave 6 #22: a successful verification appends an `override`
+/// audit row. `actor_user_id` is the signed-in session user who
+/// asked for the override (resolved by the HTTP layer from the
+/// presented token, never from the request body); when no live
+/// session was presented the actor is the approver, whose
+/// identity the PIN/password just verified — the body's approver
+/// id alone is never trusted as an actor.
 pub async fn verify_manager_override(
     pool: &AnyPool,
     email: &str,
     credential: &OverrideCredential,
+    reason_code: &str,
+    actor_user_id: Option<Uuid>,
 ) -> Result<OverrideApproval, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_override_pure(&auth_user, credential, Utc::now())
+    let approval = verify_override_pure(&auth_user, credential, Utc::now())?;
+    record_audit_log(
+        pool,
+        &NewAuditLog::new(
+            user.org_id,
+            actor_user_id.unwrap_or(approval.approver_user_id),
+            action::OVERRIDE,
+            "user",
+            approval.approver_user_id.to_string(),
+        )
+        .approver(approval.approver_user_id)
+        .reason(reason_code)
+        .after(serde_json::json!({
+            "approver_role": approval.approver_role.as_str(),
+            "method": format!("{:?}", approval.method).to_lowercase(),
+        })),
+    )
+    .await?;
+    Ok(approval)
 }
 
 /// Per-request session validation — the check the HTTP workers run

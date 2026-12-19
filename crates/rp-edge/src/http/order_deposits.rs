@@ -39,11 +39,12 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{HandlerResult, StoreQuery, err_response, store_or_default};
+use super::{HandlerResult, StoreQuery, audit, err_response, store_or_default};
 use crate::edge::{Edge, OrderDepositLedger, OrderDepositSummary};
 use crate::error::EdgeError;
 use crate::payments::TenderKind;
 use rp_ar::DepositReconciliation;
+use rp_db::audit::action;
 
 /// `{"amount": "100.00", "tender": "cash", "reference"?,
 /// "note"?}` for `POST /pos/orders/{id}/deposits`. The amount is
@@ -116,10 +117,29 @@ pub(super) async fn refund_order_deposit(
     Extension(auth): Extension<AuthSession>,
     Path((order_id, deposit_id)): Path<(Uuid, Uuid)>,
 ) -> HandlerResult<OrderDeposit> {
-    edge.refund_order_deposit(order_id, deposit_id, Some(auth.user_id))
+    let deposit = edge
+        .refund_order_deposit(order_id, deposit_id, Some(auth.user_id))
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::REFUND,
+            "order_deposit",
+            deposit.id.to_string(),
+        )
+        .after(serde_json::json!({
+            "order_id": order_id.to_string(),
+            "amount": deposit.amount.to_string(),
+            "tender": deposit.tender,
+            "status": deposit.status,
+        })),
+    )
+    .await
+    .map_err(err_response)?;
+    Ok(Json(deposit))
 }
 
 pub(super) async fn apply_order_deposit(

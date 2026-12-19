@@ -15,7 +15,7 @@
 | **Workspace** | 22 `rp-*` crates, Rust `1.85+` (2024 edition), Apache-2.0 OR MIT |
 | **Frontends** | `pos-desktop` (absorbed `web-backoffice`), `mobile-pwa`, `web-portal`, `web-storefront`, plus `shared-themes` |
 | **Database migrations** | `0001`–`0032` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0033`** |
-| **Feature parity** | **16 done / 5 partial / 8 not started** (13 remaining of 29 Decor Enterprise ideas) |
+| **Feature parity** | **19 done / 4 partial / 6 not started** (10 remaining of 29 Decor Enterprise ideas; Wave 6 done locally Dec 19, 2026 — PR pending) |
 | **Remote branches** | `origin/main` only (`muse/wave-5` already deleted) |
 
 ### Standing Scope Decisions
@@ -62,30 +62,40 @@ Synced with [`docs/security-review-v1.0.md`](docs/security-review-v1.0.md) (fixe
 
 ---
 
-## Sequenced Roadmap — 13 Remaining Features
+## Sequenced Roadmap — 10 Remaining Features (Wave 6 done, PR pending)
 
 Ordered by **dependency, risk, and operational payoff** rather than legacy decompile ID. Each wave should end with: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, targeted + neighbour tests green, `pos-desktop` `npm run build` clean, and live PG verification if a migration is added.
 
-### Wave 6 — Trust the Numbers *(Recommended Next)*
-**Theme:** Read-mostly ledger visibility + audit trail foundation. Zero/minimal migration risk; `#22` unblocks safe `#12` merges and `#27` void-actor tracking.
+### Wave 6 — Trust the Numbers — ✅ DONE Dec 19, 2026 (PR pending)
+**Theme:** Read-mostly ledger visibility + audit trail foundation. Zero/minimal migration risk; `#22` unblocks safe `#12` merges and `#27` void-actor tracking. **All three items implemented locally Dec 19, 2026 with no migration (next free is still `0033`); push/PR pending — see Detailed progress below.**
 
-#### 1. `#20` Inventory transaction history — 🔄 Partial · Effort: S · Risk: Low · Migration: None
+#### 1. `#20` Inventory transaction history — ✅ Done (Wave 6, PR pending) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `frmInventoryTransaction`, `FrmReportingInventoryTransaction`
 - **Gap:** Append-only inventory ledger and balances exist, but no per-product movement API or UI screen.
 - **Scope:** Read-only endpoint + CSV over the ledger filtered by product/store/date/movement type; add Product Drawer tab and Reports view showing receipt, sale, transfer, adjustment, clerk, date, and reason.
 - **Exit criteria:** Sale, receipt, transfer, and count adjustment all appear chronologically with exact running/net deltas; CSV matches JSON; RBAC gated (`InventoryView` / `ReportView`).
 
-#### 2. `#22` User log / audit trail — 🔄 Partial · Effort: M · Risk: Low · Migration: Maybe (extend `audit_logs`)
+#### 2. `#22` User log / audit trail — ✅ Done (Wave 6, PR pending) · Effort: M · Risk: Low · Migration: None (existing `audit_logs` schema sufficed)
 - **Legacy:** `frmPosUserLog`, `frmSysLog`
 - **Gap:** `audit_logs` table has existed since `0001`, but writer coverage and an admin viewer are missing (`#18` only covers manual discounts).
 - **Scope:** Central audit writer hooked into login/logout, override, void, refund, till open/close, price edit, and customer/product edits; admin-only filterable viewer (actor, action, entity, date range).
 - **Exit criteria:** Every listed choke point writes an append-only row with session-derived actor ID (never request body); Cashier gets `403` on the viewer.
 
-#### 3. `#25` Inventory valuation + stock status — ⬜ Not started · Effort: S · Risk: Low · Migration: None
+#### 3. `#25` Inventory valuation + stock status — ✅ Done (Wave 6, PR pending) · Effort: S · Risk: Low · Migration: None
 - **Legacy:** `FrmReportInvValuation`, `FrmReportInvStockStatus`
 - **Gap:** Dashboards show sales and turns, not total stock value on hand.
 - **Scope:** Read-only report over balances × cost and × list price, grouped by category/vendor; negative-stock flags; summary totals; CSV export.
 - **Exit criteria:** Hand-checked fixture reconciles unit qty, extended cost, and extended retail to the cent; negative-stock lines are flagged; CSV includes a `TOTAL` row.
+
+#### Wave 6 — Detailed progress (Dec 19, 2026)
+
+- **`#20` Inventory transaction history — done.** `GET /inventory/history` (JSON + CSV) over the append-only `inventory_ledger`, filtered by store/product/date range/movement type (receipt/sale/return/transfer/adjustment/order/migration/other, raw `reason_type` aliases accepted), exact running on-hand balance per (store, product) including the opening balance before the range, clerk/reason best-effort joins. Product Drawer tab + Reports view in `pos-desktop`. Gated `InventoryView` **or** `ReportView` (Cashier 403). No migration.
+- **`#22` User log / audit trail — done.** Central append-only audit writer over the existing `audit_logs` table (since `0001`; no schema extension, no migration) hooked into login/logout, manager override, void, refund, till open/close, price edits, and customer/product create/update/import. Actor always from the authenticated session (or credential-verified user for login/override), never a request body. Admin-only filterable viewer `GET /admin/audit-logs` (actor/action/entity/date range; Cashier and Manager 403) + Admin screen panel in `pos-desktop`.
+- **`#25` Inventory valuation + stock status — done.** `GET /bi/inventory-valuation` (JSON + CSV with `TOTAL` row): one store's ledger-derived balances valued at on-hand × `avg_cost` and × `list_price`, grouped by category and by primary vendor (`Uncategorized` / `No vendor` buckets), summary totals + potential margin, per-line stock status (`in_stock` / `out_of_stock` / `negative`) with negative-stock flags valued with their sign, never clamped. Rows list products with a non-zero balance component; summary status counts cover the whole catalog. Reports tab in `pos-desktop` (summary, category/vendor tables, status-filterable stock-status table, CSV download). Gated `ReportView` (valuation exposes cost; Warehouse/Cashier 403). No migration.
+- **Feature-parity recount (honest):** the pre-Wave-6 snapshot line said 16 done / 5 partial / 8 not started, but the tracker rows themselves counted 16 / 6 / 7 (partials were `#19`, `#20`, `#21`, `#22`, `#23`, `#24`). With `#20`/`#22`/`#25` done: **19 done / 4 partial (`#19`, `#21`, `#23`, `#24`) / 6 not started (`#12`, `#15`, `#26`, `#27`, `#28`, `#29`)** — 10 remaining of 29.
+- **Verification (Dec 19, 2026, local):** `cargo fmt --all -- --check` clean; `cargo clippy -p rp-reports -p rp-edge --all-targets -- -D warnings` clean; `cargo check --workspace --all-targets` clean; `cargo test -p rp-reports` 41/41 (incl. the `#25` hand-checked fixture: qty 9.5, extended cost 448.3250, extended retail 877.7750, negative line flagged, category/vendor group totals and CSV `TOTAL` row reconciling with the JSON summary); Wave 6 edge integration tests 3/3 (`wave6_inventory_history`, `wave6_audit_log`, `wave6_inventory_valuation` — RBAC, filters, CSV); neighbour BI HTTP tests 3/3; `pos-desktop` `npm run build` clean (tsc + Vite); float grep (`f32`/`f64`, comments included) clean in the new/touched report files. The fmt/clippy/check runs cover the whole current tree, steps 1–2 (`#20`, `#22`) included.
+- **Unverified:** live PostgreSQL (no PG server in the VM — Wave 6 report/audit SQL is SQLite-verified only, same standing caveat as Waves 4/5); live UI (build/types verified, not visually exercised in a running app); `#20` clerk/reason are `null` where the schema records no actor/note (receipts, transfers) — never invented; `#22` audit rows are edge-local (written and viewed on the edge; no sync to HQ / HQ viewer yet).
+- **Migrations:** none added in Wave 6 — **next free is still `0033`**.
 
 ---
 
@@ -195,12 +205,12 @@ Ordered by **dependency, risk, and operational payoff** rather than legacy decom
 | 17 | Price-list matrix | ✅ Done | Wave 1 · PR #2 |
 | 18 | Daily price exception report | ✅ Done | Wave 5 · PR #16 · `0032` |
 | 19 | In-app email | 🔄 Partial | **Wave 8** (needs SMTP creds) |
-| 20 | Inventory transaction history | 🔄 Partial | **Wave 6** |
+| 20 | Inventory transaction history | ✅ Done | Wave 6 · PR pending |
 | 21 | Order fulfilment queue | 🔄 Partial | **Wave 7** |
-| 22 | User log / audit trail | 🔄 Partial | **Wave 6** |
+| 22 | User log / audit trail | ✅ Done | Wave 6 · PR pending |
 | 23 | Tax-exempt groups | 🔄 Partial | **Wave 8** |
 | 24 | Eco-fee + tax remittance reports | 🔄 Partial | **Wave 7** |
-| 25 | Inventory valuation + stock status | ⬜ Not started | **Wave 6** |
+| 25 | Inventory valuation + stock status | ✅ Done | Wave 6 · PR pending |
 | 26 | Delivery directions + ship-to | ⬜ Not started | **Wave 7** |
 | 27 | Return reason codes + voided/duplicate reports | ⬜ Not started | **Wave 7** |
 | 28 | Item prompts at the till | ⬜ Not started | **Wave 8** |

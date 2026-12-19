@@ -267,6 +267,192 @@ pub async fn list_inventory_entries_for_store(
     rows.iter().map(inventory_entry_from_row).collect()
 }
 
+/// Filters for [`list_inventory_movements`]. `from` / `to` are
+/// RFC 3339 text bounds on `created_at` (stored as RFC 3339 text
+/// in both dialects, so the text range is the time range):
+/// `from` inclusive, `to` **exclusive**. Every field except
+/// `org_id` is optional; `None` disables that clause. Movement
+/// type is deliberately not a clause here: the history report
+/// needs every type in range to keep its running on-hand balance
+/// exact, then filters the rows it displays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InventoryMovementFilter {
+    pub org_id: Uuid,
+    pub store_id: Option<Uuid>,
+    pub product_id: Option<Uuid>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// One `inventory_ledger` row joined with what the movement
+/// history screen shows beside it (Wave 6 #20): product SKU /
+/// name / UOM, store code / name, and — where the ledger's
+/// `reference_id` names a document that carries them — the clerk
+/// and a human reference / reason. The ledger itself stores no
+/// clerk or free-text reason, so:
+///
+/// * `clerk_id` / `clerk_name` come from the referenced
+///   transaction's cashier (else its salesperson); receipts,
+///   transfers and count adjustments record no actor anywhere in
+///   the schema and honestly report `None`.
+/// * `reference_label` is the transaction doc number, the PO
+///   number, the transfer reference, or the physical count's
+///   name, whichever document `reference_id` names.
+/// * `reason` is the count line's per-line note for a
+///   `count_adj` row; `None` for every other movement.
+///
+/// Product / store fields are `Option` because the edge schema
+/// deliberately allows ledger rows whose reference data has not
+/// synced down yet.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InventoryMovementRow {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub store_code: Option<String>,
+    pub store_name: Option<String>,
+    pub product_id: Uuid,
+    pub sku: Option<String>,
+    pub product_name: Option<String>,
+    pub base_uom: Option<String>,
+    pub lot_number: Option<String>,
+    pub delta_on_hand: Decimal,
+    pub delta_committed: Decimal,
+    pub delta_on_order: Decimal,
+    pub delta_in_transit: Decimal,
+    pub unit_cost: Decimal,
+    pub reason_type: String,
+    pub reference_id: Uuid,
+    pub reference_label: Option<String>,
+    pub clerk_id: Option<Uuid>,
+    pub clerk_name: Option<String>,
+    pub reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn inventory_movement_from_row(row: &sqlx::any::AnyRow) -> Result<InventoryMovementRow, DbError> {
+    Ok(InventoryMovementRow {
+        id: uuid_col(row, "id")?,
+        store_id: uuid_col(row, "store_id")?,
+        store_code: opt_text_col(row, "store_code")?,
+        store_name: opt_text_col(row, "store_name")?,
+        product_id: uuid_col(row, "product_id")?,
+        sku: opt_text_col(row, "sku")?,
+        product_name: opt_text_col(row, "product_name")?,
+        base_uom: opt_text_col(row, "base_uom")?,
+        lot_number: opt_text_col(row, "lot_number")?,
+        delta_on_hand: dec_col(row, "delta_on_hand")?,
+        delta_committed: dec_col(row, "delta_committed")?,
+        delta_on_order: dec_col(row, "delta_on_order")?,
+        delta_in_transit: dec_col(row, "delta_in_transit")?,
+        unit_cost: dec_col(row, "unit_cost")?,
+        reason_type: text_col(row, "reason_type")?,
+        reference_id: uuid_col(row, "reference_id")?,
+        reference_label: opt_text_col(row, "reference_label")?,
+        clerk_id: opt_uuid_col(row, "clerk_id")?,
+        clerk_name: opt_text_col(row, "clerk_name")?,
+        reason: opt_text_col(row, "reason")?,
+        created_at: dt_col(row, "created_at")?,
+    })
+}
+
+/// Inventory movements for one org matching `filter`, oldest
+/// first — the raw material for the Wave 6 #20 transaction
+/// history report. Every movement type in range is returned
+/// (see [`InventoryMovementFilter`]).
+pub async fn list_inventory_movements(
+    pool: &AnyPool,
+    filter: &InventoryMovementFilter,
+) -> Result<Vec<InventoryMovementRow>, DbError> {
+    let rows = sqlx::query(
+        "SELECT l.id AS id, l.store_id AS store_id, s.code AS store_code, \
+         s.name AS store_name, l.product_id AS product_id, p.sku AS sku, \
+         p.name AS product_name, p.base_uom AS base_uom, \
+         l.lot_number AS lot_number, l.delta_on_hand AS delta_on_hand, \
+         l.delta_committed AS delta_committed, \
+         l.delta_on_order AS delta_on_order, \
+         l.delta_in_transit AS delta_in_transit, \
+         l.unit_cost AS unit_cost, l.reason_type AS reason_type, \
+         l.reference_id AS reference_id, \
+         COALESCE(t.doc_number, po.po_number, tr.reference, pc.name) \
+           AS reference_label, \
+         COALESCE(t.cashier_id, t.salesperson_id) AS clerk_id, \
+         u.display_name AS clerk_name, \
+         (SELECT cl.reason FROM count_lines cl \
+           WHERE cl.count_id = l.reference_id \
+             AND cl.product_id = l.product_id LIMIT 1) AS reason, \
+         l.created_at AS created_at \
+         FROM inventory_ledger l \
+         LEFT JOIN products p ON p.id = l.product_id \
+         LEFT JOIN stores s ON s.id = l.store_id \
+         LEFT JOIN transactions t ON t.id = l.reference_id \
+         LEFT JOIN users u \
+           ON u.id = COALESCE(t.cashier_id, t.salesperson_id) \
+         LEFT JOIN purchase_orders po ON po.id = l.reference_id \
+         LEFT JOIN inventory_transfers tr ON tr.id = l.reference_id \
+         LEFT JOIN physical_counts pc ON pc.id = l.reference_id \
+         WHERE l.org_id = $1 \
+           AND ($2 IS NULL OR l.store_id = $2) \
+           AND ($3 IS NULL OR l.product_id = $3) \
+           AND ($4 IS NULL OR l.created_at >= $4) \
+           AND ($5 IS NULL OR l.created_at < $5) \
+         ORDER BY l.created_at ASC, l.id ASC",
+    )
+    .bind(uuid_str(filter.org_id))
+    .bind(opt_uuid_str(filter.store_id))
+    .bind(opt_uuid_str(filter.product_id))
+    .bind(filter.from.clone())
+    .bind(filter.to.clone())
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(inventory_movement_from_row).collect()
+}
+
+/// One pre-range ledger delta: the opening-balance raw material
+/// for the movement history report (summed per store + product
+/// in Rust — decimals are TEXT, so SQL `SUM` would be inexact).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InventoryOpeningDelta {
+    pub store_id: Uuid,
+    pub product_id: Uuid,
+    pub delta_on_hand: Decimal,
+}
+
+/// Every `delta_on_hand` posted before `before` (RFC 3339 text
+/// bound, exclusive) for one org, optionally narrowed to one
+/// store / product. The caller sums these into the opening
+/// on-hand balance each history row's running balance starts
+/// from.
+pub async fn list_inventory_deltas_before(
+    pool: &AnyPool,
+    org_id: Uuid,
+    store_id: Option<Uuid>,
+    product_id: Option<Uuid>,
+    before: &str,
+) -> Result<Vec<InventoryOpeningDelta>, DbError> {
+    let rows = sqlx::query(
+        "SELECT store_id, product_id, delta_on_hand FROM inventory_ledger \
+         WHERE org_id = $1 \
+           AND ($2 IS NULL OR store_id = $2) \
+           AND ($3 IS NULL OR product_id = $3) \
+           AND created_at < $4",
+    )
+    .bind(uuid_str(org_id))
+    .bind(opt_uuid_str(store_id))
+    .bind(opt_uuid_str(product_id))
+    .bind(before)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(InventoryOpeningDelta {
+                store_id: uuid_col(row, "store_id")?,
+                product_id: uuid_col(row, "product_id")?,
+                delta_on_hand: dec_col(row, "delta_on_hand")?,
+            })
+        })
+        .collect()
+}
+
 // --- till sessions ----------------------------------------------------------
 
 pub async fn insert_till_session<'e, E>(executor: E, till: &TillSession) -> Result<(), DbError>

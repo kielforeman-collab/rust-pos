@@ -9,7 +9,8 @@ use rp_auth::{OverrideCredential, SCOPE_SYNC_INGEST, ServiceToken};
 use rp_auth_http::{
     AuthSession, ErrorBody, LoginResponse, LogoutResponse, OverrideVerifyResponse, SetupRequest,
     SetupStatusResponse, SyncIdentity, clear_session_and_csrf_cookies, generate_csrf_token,
-    login_error, set_session_and_csrf_cookies, setup_admin_response, setup_status_response,
+    login_error, presented_session_token, set_session_and_csrf_cookies, setup_admin_response,
+    setup_status_response,
 };
 use rp_db::AnyPool;
 use rp_sync::{ApplyReport, DeltaBatch, HqSink, SyncConflictRow};
@@ -483,6 +484,7 @@ pub async fn oidc_callback() -> (StatusCode, Json<ErrorResponse>) {
 )]
 pub async fn override_verify(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(body): Json<OverrideVerifyRequest>,
 ) -> AuthResult<OverrideVerifyResponse> {
     let pool = api_pool(&state)?;
@@ -506,8 +508,24 @@ pub async fn override_verify(
     let user = rp_db::get_user_by_id(&pool, user_id)
         .await
         .map_err(|_| login_error(rp_auth::AuthError::InvalidCredentials))?;
-    rp_db::verify_manager_override(&pool, &user.email, &OverrideCredential::Pin(body.pin))
-        .await
-        .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
-        .map_err(login_error)
+    // Wave 6 #22 audit actor: session user from the presented
+    // token when one is live, else the PIN-verified approver.
+    // Never a body-supplied id.
+    let actor_user_id = match presented_session_token(&headers) {
+        Some(token) => rp_db::validate_session_token(&pool, &token)
+            .await
+            .ok()
+            .map(|session| session.user_id),
+        None => None,
+    };
+    rp_db::verify_manager_override(
+        &pool,
+        &user.email,
+        &OverrideCredential::Pin(body.pin),
+        &body.reason_code,
+        actor_user_id,
+    )
+    .await
+    .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
+    .map_err(login_error)
 }
