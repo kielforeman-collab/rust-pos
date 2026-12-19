@@ -17,6 +17,10 @@
 //!   verifying the rendered file's SHA-256 against the manifest
 //!   before sending, then marks the entry `sent` or `failed` (with
 //!   the reason) via `rp-reports`.
+//! * [`send_queued_email_log`] — the Wave 8 #19 counterpart
+//!   for in-app email: sends the DB sent log's `queued` /
+//!   `failed` rows (compose dialog on the invoice / customer
+//!   screens) and records the real status per row.
 //! * [`LettreTransport`] — the real transport, built on lettre's
 //!   async SMTP transport (STARTTLS on 587, implicit TLS on 465,
 //!   or plaintext for a local relay).
@@ -33,8 +37,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod email_log;
 pub mod lettre_transport;
 
+pub use email_log::{
+    EmailLogSendSummary, FailedEmailLogDelivery, resolve_email_log_attachment,
+    send_email_log_entry, send_queued_email_log,
+};
 pub use lettre_transport::LettreTransport;
 
 /// Errors sending mail: bad configuration, a transport failure, or
@@ -47,6 +56,8 @@ pub enum MailError {
     Transport(String),
     #[error("email outbox error: {0}")]
     Outbox(#[from] rp_reports::ReportError),
+    #[error("email sent-log error: {0}")]
+    Db(#[from] rp_db::DbError),
 }
 
 /// How the SMTP connection is encrypted.

@@ -20,6 +20,10 @@ pub struct ReceiptLine {
     pub qty: Decimal,
     pub unit_price: Money,
     pub line_total: Money,
+    /// Sub-lines printed indented under the line, e.g. item
+    /// prompt answers (Wave 8 #28: `Colour? BM White`).
+    /// Truncated to the receipt width like descriptions.
+    pub notes: Vec<String>,
 }
 
 /// A payment shown on the receipt, e.g. `Cash $40.00`.
@@ -48,6 +52,10 @@ pub struct ReceiptData {
     pub grand_total: Money,
     pub payments: Vec<PaymentSummary>,
     pub change_due: Money,
+    /// Preformatted discount-card label (Wave 8 #15, e.g.
+    /// `Contractor loyalty (CARD-1, 10% off)`), printed
+    /// above the totals when a card set a line's price.
+    pub discount_card: Option<String>,
 }
 
 /// Builds ESC/POS receipt bytes from a [`ReceiptData`].
@@ -78,8 +86,14 @@ impl ReceiptBuilder {
                 format_money(line.unit_price)
             );
             push_right_aligned(&mut out, &detail, &format_money(line.line_total));
+            for note in &line.notes {
+                push_line(&mut out, &truncate(&format!("  {note}"), RECEIPT_WIDTH));
+            }
         }
         push_line(&mut out, &"-".repeat(RECEIPT_WIDTH));
+        if let Some(card) = &receipt.discount_card {
+            push_line(&mut out, &truncate(card, RECEIPT_WIDTH));
+        }
 
         push_kv(&mut out, "Subtotal", receipt.subtotal);
         push_kv(&mut out, "Tax", receipt.tax_total);
@@ -167,12 +181,14 @@ mod tests {
                     qty: Decimal::from(2),
                     unit_price: money("45.9900"),
                     line_total: money("91.9800"),
+                    notes: vec!["Colour? BM White".to_string()],
                 },
                 ReceiptLine {
                     description: "2 in Angle Brush".to_string(),
                     qty: Decimal::from(1),
                     unit_price: money("12.5000"),
                     line_total: money("12.5000"),
+                    notes: Vec::new(),
                 },
             ],
             subtotal: money("104.4800"),
@@ -185,6 +201,7 @@ mod tests {
                 amount: money("120.0000"),
             }],
             change_due: money("2.3300"),
+            discount_card: Some("Contractor loyalty (CARD-1, 10% off)".to_string()),
         }
     }
 
@@ -217,6 +234,11 @@ mod tests {
         assert!(text.contains("$117.67"));
         assert!(text.contains("Cash"));
         assert!(text.contains("$120.00"));
+        assert!(text.contains("Colour? BM White"), "prompt answer prints");
+        assert!(
+            text.contains("Contractor loyalty (CARD-1, 10% off)"),
+            "discount card named"
+        );
         assert!(text.contains("Change due"));
         assert!(text.contains("$2.33"));
     }

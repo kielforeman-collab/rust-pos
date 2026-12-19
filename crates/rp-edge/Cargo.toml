@@ -41,10 +41,12 @@ uuid = { workspace = true }
 [dev-dependencies]
 rp-auth-http = { workspace = true }
 rp-db = { workspace = true }
+rp-mail = { workspace = true }
 rp-domain = { workspace = true }
 rp-sync = { workspace = true }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { workspace = true }
 tokio-tungstenite = "0.29"
 tokio = { workspace = true }
 tower = { workspace = true }

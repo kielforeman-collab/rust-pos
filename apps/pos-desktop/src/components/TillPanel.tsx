@@ -59,6 +59,15 @@ interface TillPanelProps {
   /** Temporary per-order ship-to (Wave 7 #26). */
   shipTo?: ShipToAddress
   onShipTo?: (v: ShipToAddress) => void
+  /** Discount / loyalty card (Wave 8 #15): the number
+   * being typed/scanned, the applied number sent with the
+   * sale, and apply/clear actions. Applying validates the
+   * card server-side first. */
+  discountCardInput?: string
+  onDiscountCardInput?: (v: string) => void
+  appliedDiscountCard?: string | null
+  onApplyDiscountCard?: () => void
+  onClearDiscountCard?: () => void
   /** Show the fulfilment dropdown. Sale tab only — the old
    * button row above the ticket never rendered on the other
    * transaction tabs either. */
@@ -96,7 +105,8 @@ export default function TillPanel(props: TillPanelProps) {
     customer, summary, onSelectCustomer, priceLevels, priceLevelId, onPriceLevel,
     salespeople, salespersonId, onSalespersonId,
     emailInvoices, onEmailInvoices, onHistory, preview, discountsTotal, paintItemCount,
-    fulfilment, deliveryFee, onDeliveryFee, onFulfilment, showFulfilment, requiredBy, onRequiredBy, shipTo, onShipTo, grandDue, tillOpen, openingFloat, onOpeningFloat,
+    fulfilment, deliveryFee, onDeliveryFee, onFulfilment, showFulfilment, requiredBy, onRequiredBy, shipTo, onShipTo,
+    discountCardInput, onDiscountCardInput, appliedDiscountCard, onApplyDiscountCard, onClearDiscountCard, grandDue, tillOpen, openingFloat, onOpeningFloat,
     onOpenTill, countedCash, onCountedCash, onCloseTill, onComplete, completeDisabled,
     onHold, onQuote, onVoid, onOpenDrawer, pendingSync, onSync, provider, providerSwitchable,
     onProvider, zReport, saleEmpty, jobs: jobsProp, jobId: jobIdProp, onJobId,
@@ -382,6 +392,52 @@ export default function TillPanel(props: TillPanelProps) {
 
       <section className="till-section till-totals">
         <h2>Totals</h2>
+        {onApplyDiscountCard && (
+          <div className="total-row">
+            <span>Discount card</span>
+            {appliedDiscountCard ? (
+              <span>
+                {preview?.discount_card_name
+                  ? `${preview.discount_card_name} (${appliedDiscountCard})`
+                  : appliedDiscountCard}
+                {preview?.discount_card_pct
+                  ? ` · ${Number(preview.discount_card_pct)}% off`
+                  : ''}
+                {' '}
+                <button type="button" className="walkin-btn" onClick={onClearDiscountCard}>
+                  Clear
+                </button>
+              </span>
+            ) : (
+              <span>
+                <input
+                  value={discountCardInput ?? ''}
+                  placeholder="Scan or type card #"
+                  aria-label="Discount card number"
+                  onChange={(e) => onDiscountCardInput?.(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') onApplyDiscountCard()
+                  }}
+                />{' '}
+                <button
+                  type="button"
+                  className="walkin-btn"
+                  disabled={!(discountCardInput ?? '').trim()}
+                  onClick={onApplyDiscountCard}
+                >
+                  Apply
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+        {appliedDiscountCard && preview && !preview.discount_card_applied && (
+          <p className="hint">
+            Card {appliedDiscountCard} presented — the price level /
+            promotion is already lower, so the card adds no further
+            discount.
+          </p>
+        )}
         {preview ? (
           <>
             <div className="total-row"><span>Subtotal</span><strong>{fmtMoney(preview.subtotal)}</strong></div>
@@ -402,7 +458,10 @@ export default function TillPanel(props: TillPanelProps) {
                 onChange={(e) => onDeliveryFee(e.target.value.replace(/[^0-9.]/g, ''))}
               />
             </div>
-            <div className="total-row"><span>Tax (GST+PST)</span><strong>{fmtMoney(preview.tax_total)}</strong></div>
+            <div className="total-row"><span>Tax (GST+PST){preview.tax_exempt ? ` — exempt${preview.tax_exempt_cert ? ` (${preview.tax_exempt_cert})` : ''}` : ''}</span><strong>{fmtMoney(preview.tax_total)}</strong></div>
+            {preview.tax_exempt_warning && (
+              <p className="hint" role="alert">{preview.tax_exempt_warning}</p>
+            )}
             {Number(preview.pos_fee_total.amount) !== 0 && (
               <div className="total-row"><span>POS fee</span><strong>{fmtMoney(preview.pos_fee_total)}</strong></div>
             )}

@@ -93,9 +93,12 @@ pub mod codec;
 pub mod crm;
 pub mod crm_reports;
 pub mod delivery;
+pub mod discount_cards;
+pub mod email_log;
 pub mod error;
 pub mod fulfilment;
 pub mod inventory;
+pub mod item_prompts;
 pub mod mobile_idempotency;
 pub mod models;
 pub mod order_deposits;
@@ -107,6 +110,7 @@ pub mod repos;
 pub mod return_reason_codes;
 pub mod scheduling;
 pub mod spiffs;
+pub mod tax_exempt_groups;
 pub mod till_closeout;
 pub mod tint;
 pub mod transactions;
@@ -115,16 +119,19 @@ pub mod voided_duplicates;
 
 pub use ar::*;
 pub use audit::{
-    AuditLogEntry, AuditLogFilter, NewAuditLog, insert_audit_log_exec, list_audit_logs,
-    record_audit_log,
+    AuditLogEntry, AuditLogFilter, NewAuditLog, customer_opened_dates, insert_audit_log_exec,
+    list_audit_logs, record_audit_log,
 };
 pub use auth::*;
 pub use crm::*;
 pub use crm_reports::*;
 pub use delivery::*;
+pub use discount_cards::*;
+pub use email_log::*;
 pub use error::DbError;
 pub use fulfilment::*;
 pub use inventory::*;
+pub use item_prompts::*;
 pub use mobile_idempotency::*;
 pub use models::*;
 pub use order_deposits::*;
@@ -137,6 +144,7 @@ pub use return_reason_codes::*;
 pub use scheduling::*;
 pub use spiffs::*;
 pub use sqlx::AnyPool;
+pub use tax_exempt_groups::*;
 pub use till_closeout::*;
 pub use tint::*;
 pub use transactions::*;

@@ -528,6 +528,31 @@ export interface TaxRemittanceReport {
   notes: string[]
 }
 
+/** Tax-exempt cert expiry warnings (Wave 8 #23). */
+export interface TaxExemptExpiryRow {
+  entity_type: 'group' | 'customer'
+  entity_id: string
+  name: string
+  account_number: string | null
+  group_id: string | null
+  group_name: string | null
+  source: string
+  cert_number: string
+  expires_on: string
+  days_until_expiry: number
+  status: 'expired' | 'expiring_soon'
+  member_count: number | null
+}
+
+export interface TaxExemptExpiryReport {
+  org_id: string
+  as_of: string
+  within_days: number
+  rows: TaxExemptExpiryRow[]
+  expired_count: number
+  expiring_soon_count: number
+}
+
 export interface InquiryRow {
   transaction_id: string
   doc_number: string
@@ -848,6 +873,98 @@ export interface SendQueuedMailSummary {
   sent: number
   failed: FailedDelivery[]
   skipped: number
+}
+
+/** In-app email sent log (Wave 8 #19). Status is real:
+ * `sent` only after the SMTP transport accepted it;
+ * `queued` with the not-configured note when no SMTP is
+ * set up — never a fake sent. */
+export interface EmailLogEntry {
+  id: string
+  org_id: string
+  store_id: string | null
+  customer_id: string | null
+  transaction_id: string | null
+  recipient: string
+  subject: string
+  body: string
+  attachment_type: 'invoice' | 'statement' | 'none'
+  attachment_ref: string | null
+  attachment_file_name: string | null
+  status: 'queued' | 'sent' | 'failed'
+  error: string | null
+  attempts: number
+  queued_by: string | null
+  created_at: string
+  last_attempt_at: string | null
+  sent_at: string | null
+}
+
+export interface FailedEmailLogDelivery {
+  id: string
+  recipient: string
+  reason: string
+}
+
+export interface EmailLogSendSummary {
+  smtp_configured: boolean
+  total: number
+  sent: number
+  failed: FailedEmailLogDelivery[]
+}
+
+/** Same-store sales + new accounts (Wave 8 #29). Prior-year
+ * figures are null (N/A) when a store had no prior-period
+ * activity — never an invented zero; change_pct is a
+ * decimal string, null when prior is N/A or zero. */
+export interface SameStoreRow {
+  store_id: string
+  store_code: string
+  store_name: string
+  comparable: boolean
+  current_net_sales: Money
+  current_sale_count: number
+  current_return_count: number
+  prior_net_sales: Money | null
+  prior_sale_count: number
+  prior_return_count: number
+  change: Money | null
+  change_pct: string | null
+}
+
+export interface NewAccountRow {
+  customer_id: string
+  account_number: string
+  customer_name: string
+  email: string | null
+  opened_on: string
+}
+
+export interface NewAccountsMonthRow {
+  month: string
+  opened_count: number
+}
+
+export interface SameStoreReport {
+  org_id: string
+  store_id: string | null
+  from: string
+  to: string
+  prior_from: string
+  prior_to: string
+  rows: SameStoreRow[]
+  store_count: number
+  comparable_store_count: number
+  current_total_all_stores: Money
+  same_store_current: Money
+  same_store_prior: Money | null
+  same_store_change: Money | null
+  same_store_change_pct: string | null
+  new_accounts: NewAccountRow[]
+  new_accounts_prior_12_months: NewAccountRow[]
+  new_accounts_by_month: NewAccountsMonthRow[]
+  total_customers: number
+  unknown_opened_count: number
 }
 
 // --- Scheduling+ (Phase 6) -------------------------------------------------

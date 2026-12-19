@@ -17,9 +17,9 @@
 //! All money is `Decimal` — never floats.
 
 use chrono::NaiveDate;
-use rp_ar::{AgingSummary, Statement, StatementLine};
+use rp_ar::Statement;
 use rp_db::models::{Customer, CustomerJob, StatementRow};
-use rp_domain::{Currency, Money};
+use rp_domain::Money;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -67,6 +67,12 @@ pub struct CustomerInput {
     pub price_level_id: Option<Uuid>,
     pub tax_exempt_cert: Option<String>,
     pub tax_exempt_expires: Option<NaiveDate>,
+    /// Tax-exempt group membership (Wave 8 #23): absent =
+    /// leave membership unchanged (older clients must not
+    /// clear it), explicit `null` = no group, value = join.
+    /// The own cert pair above overrides the group's when set.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub tax_exempt_group_id: Option<Option<Uuid>>,
     pub require_po_number: bool,
     pub require_job_name: bool,
     // --- credit controls (Manager / Admin only) ---
@@ -77,6 +83,16 @@ pub struct CustomerInput {
     pub finance_rate_pct_monthly: Option<Decimal>,
     pub credit_hold: bool,
     pub portal_enabled: bool,
+}
+
+/// Distinguish absent (`None` = leave) from explicit `null`
+/// (`Some(None)` = clear) for `tax_exempt_group_id`.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
 fn clean(value: Option<String>) -> Option<String> {
@@ -249,6 +265,10 @@ impl Edge {
         input: CustomerInput,
         allow_credit: bool,
     ) -> Result<Customer, EdgeError> {
+        if let Some(Some(group_id)) = input.tax_exempt_group_id {
+            self.require_active_tax_exempt_group(group_id).await?;
+        }
+        let tax_exempt_group_id = input.tax_exempt_group_id.flatten();
         let ship_to = match &input.ship_to {
             Some(_) => Some(validate_ship_to(input.ship_to.as_ref())?),
             None => None,
@@ -295,6 +315,7 @@ impl Edge {
             customer.account_number = next_account_number(&existing);
         }
         rp_db::insert_customer(self.pool(), &customer).await?;
+        rp_db::set_customer_tax_exempt_group(self.pool(), customer.id, tax_exempt_group_id).await?;
         if let Some(ship_to) = &ship_to {
             rp_db::set_customer_ship_to(self.pool(), customer.id, ship_to.as_ref()).await?;
         }
@@ -311,6 +332,10 @@ impl Edge {
         input: CustomerInput,
         allow_credit: bool,
     ) -> Result<Customer, EdgeError> {
+        if let Some(Some(group_id)) = input.tax_exempt_group_id {
+            self.require_active_tax_exempt_group(group_id).await?;
+        }
+        let tax_exempt_group_id = input.tax_exempt_group_id;
         let ship_to = match &input.ship_to {
             Some(_) => Some(validate_ship_to(input.ship_to.as_ref())?),
             None => None,
@@ -327,6 +352,9 @@ impl Edge {
             ));
         }
         rp_db::update_customer(self.pool(), &customer).await?;
+        if let Some(group_id) = tax_exempt_group_id {
+            rp_db::set_customer_tax_exempt_group(self.pool(), id, group_id).await?;
+        }
         if let Some(ship_to) = &ship_to {
             rp_db::set_customer_ship_to(self.pool(), id, ship_to.as_ref()).await?;
         }
@@ -407,102 +435,31 @@ pub struct StatementRunSummary {
 }
 
 /// Parse a `"YYYY-MM"` period into its first and last day.
-/// A malformed period is a 400, not a silent default.
+/// A malformed period is a 400, not a silent default. The
+/// parser lives in `rp-reports` (shared with the frozen
+/// statement renderer); this wrapper keeps the edge's
+/// 400 mapping.
 fn parse_statement_period(period: &str) -> Result<(NaiveDate, NaiveDate), EdgeError> {
-    let invalid = || EdgeError::InvalidInput(format!("period must be YYYY-MM, got {period:?}"));
-    let (year, month) = period.split_once('-').ok_or_else(invalid)?;
-    if year.len() != 4 || month.len() != 2 {
-        return Err(invalid());
+    rp_reports::parse_statement_period(period)
+        .map_err(|_| EdgeError::InvalidInput(format!("period must be YYYY-MM, got {period:?}")))
+}
+
+/// Map a frozen-statement report error back to the edge
+/// statuses the statement endpoints have always returned:
+/// invalid input / domain figures are 400s, the rest pass
+/// through as report errors.
+fn statement_report_error(err: rp_reports::ReportError) -> EdgeError {
+    match err {
+        rp_reports::ReportError::InvalidInput(message) => EdgeError::InvalidInput(message),
+        rp_reports::ReportError::Domain(err) => EdgeError::Domain(err),
+        other => EdgeError::Report(other),
     }
-    let year: i32 = year.parse().map_err(|_| invalid())?;
-    let month: u32 = month.parse().map_err(|_| invalid())?;
-    let start = NaiveDate::from_ymd_opt(year, month, 1).ok_or_else(invalid)?;
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let end = NaiveDate::from_ymd_opt(next_year, next_month, 1)
-        .ok_or_else(invalid)?
-        .pred_opt()
-        .ok_or_else(invalid)?;
-    Ok((start, end))
-}
-
-/// One aging bucket out of a stored `aging_json` value. Two
-/// writers freeze statements: the edge batch stores plain decimal
-/// strings (`{"current": "553.75", …}`), while `rp-reports`'
-/// `persist_statement` serialises `Money` objects
-/// (`{"current": {"amount": "553.75", "currency": "Usd"}, …}`).
-/// Both read back to the same figures.
-fn aging_bucket(
-    value: &serde_json::Value,
-    key: &str,
-    currency: Currency,
-) -> Result<Money, EdgeError> {
-    let bucket = value.get(key).ok_or_else(|| {
-        EdgeError::InvalidInput(format!("statement aging_json is missing bucket {key}"))
-    })?;
-    match bucket {
-        serde_json::Value::String(text) => {
-            Money::from_str_amount(text, currency).map_err(EdgeError::Domain)
-        }
-        serde_json::Value::Object(map) => {
-            let text = map.get("amount").and_then(|v| v.as_str()).ok_or_else(|| {
-                EdgeError::InvalidInput(format!("statement aging_json bucket {key} has no amount"))
-            })?;
-            Money::from_str_amount(text, currency).map_err(EdgeError::Domain)
-        }
-        _ => Err(EdgeError::InvalidInput(format!(
-            "statement aging_json bucket {key} is not a decimal"
-        ))),
-    }
-}
-
-fn aging_from_json(
-    value: &serde_json::Value,
-    currency: Currency,
-) -> Result<AgingSummary, EdgeError> {
-    Ok(AgingSummary {
-        current: aging_bucket(value, "current", currency)?,
-        days_31_60: aging_bucket(value, "31-60", currency)?,
-        days_61_90: aging_bucket(value, "61-90", currency)?,
-        days_91_120: aging_bucket(value, "91-120", currency)?,
-        over_120: aging_bucket(value, "120+", currency)?,
-    })
-}
-
-/// Ledger lines for a frozen statement: entries dated inside the
-/// period, oldest first, with the ledger's signed amounts.
-fn frozen_statement_lines(
-    entries: &[rp_db::models::ArLedgerEntry],
-    period_start: NaiveDate,
-    period_end: NaiveDate,
-    currency: Currency,
-) -> Vec<StatementLine> {
-    let mut lines: Vec<StatementLine> = entries
-        .iter()
-        .filter(|e| {
-            let day = e.created_at.date_naive();
-            day >= period_start && day <= period_end
-        })
-        .map(|e| StatementLine {
-            entry_id: e.id,
-            entry_date: e.created_at.date_naive(),
-            entry_type: e.entry_type.clone(),
-            reference: e.reference_id.to_string(),
-            amount: Money::new(e.amount, currency),
-            due_date: e.due_date,
-        })
-        .collect();
-    lines.sort_by_key(|l| l.entry_date);
-    lines
 }
 
 impl Edge {
     /// The customer row for a job operation, or 404 when the id is
     /// unknown or belongs to another org (this edge serves one org).
-    async fn customer_in_org(&self, id: Uuid) -> Result<Customer, EdgeError> {
+    pub(crate) async fn customer_in_org(&self, id: Uuid) -> Result<Customer, EdgeError> {
         let customer = rp_db::get_customer(self.pool(), id).await?;
         if customer.org_id != self.config().org_id {
             return Err(EdgeError::NotFound(format!("customer {id}")));
@@ -648,38 +605,25 @@ impl Edge {
     /// Rebuild a frozen [`Statement`] from its stored row plus the
     /// append-only ledger (the lines are stable — the ledger is
     /// never rewritten). 404 when the batch has not run for this
-    /// account + period yet.
+    /// account + period yet. Reconstruction lives in
+    /// `rp-reports` (`frozen_statement`), shared with the
+    /// statement-email attachment.
     pub async fn statement_preview(
         &self,
         customer_id: Uuid,
         period: &str,
     ) -> Result<Statement, EdgeError> {
         let customer = self.customer_in_org(customer_id).await?;
-        let (start, end) = parse_statement_period(period)?;
-        let row = rp_db::get_statement(self.pool(), customer_id, start, end)
-            .await?
+        // Parse first so a malformed period stays a 400.
+        parse_statement_period(period)?;
+        rp_reports::frozen_statement(self.pool(), &customer, period, self.currency())
+            .await
+            .map_err(statement_report_error)?
             .ok_or_else(|| {
                 EdgeError::NotFound(format!(
                     "no statement for customer {customer_id} in period {period} — run the batch first"
                 ))
-            })?;
-        let currency = self.currency();
-        let entries = rp_db::list_ar_entries_for_customer(self.pool(), customer_id).await?;
-        Ok(Statement {
-            id: row.id,
-            customer_id: row.customer_id,
-            account_number: customer.account_number.clone(),
-            currency,
-            period_start: row.period_start,
-            period_end: row.period_end,
-            opening_balance: Money::new(row.opening_balance, currency),
-            charges_total: Money::new(row.charges_total, currency),
-            payments_total: Money::new(row.payments_total, currency),
-            finance_charge_total: Money::new(row.finance_charge_total, currency),
-            closing_balance: Money::new(row.closing_balance, currency),
-            aging: aging_from_json(&row.aging_json, currency)?,
-            lines: frozen_statement_lines(&entries, start, end, currency),
-        })
+            })
     }
 
     /// Render a frozen statement to real Typst PDF bytes
@@ -687,38 +631,28 @@ impl Edge {
     /// (also recorded on the frozen row), and the download file
     /// name. 404 when the batch has not run for the period yet;
     /// fails — never a fake PDF — when no Typst binary resolves.
+    /// Rendering lives in `rp-reports` (`frozen_statement_pdf`),
+    /// shared with the statement-email attachment.
     pub async fn statement_pdf(
         &self,
         customer_id: Uuid,
         period: &str,
     ) -> Result<(Vec<u8>, String, String), EdgeError> {
-        let customer = self.customer_in_org(customer_id).await?;
-        let statement = self.statement_preview(customer_id, period).await?;
-        let org_name = rp_db::get_organization(self.pool(), self.config().org_id)
-            .await
-            .map(|org| org.name)
-            .unwrap_or_else(|_| self.config().store_name.clone());
-        let store_name = rp_db::get_store(self.pool(), self.config().store_id)
-            .await
-            .map(|store| store.name)
-            .unwrap_or_else(|_| self.config().store_name.clone());
-        let header =
-            rp_reports::header_for(&customer, &org_name, &store_name, statement.period_end);
-        let pdf = rp_reports::render_statement_pdf(&statement, &header, None)?;
-        let sha256 = rp_reports::statement_pdf_sha256(&pdf);
-        rp_db::set_statement_pdf_sha256(self.pool(), statement.id, &sha256).await?;
-        let safe_account: String = customer
-            .account_number
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Ok((pdf, sha256, format!("{safe_account}-{period}.pdf")))
+        self.customer_in_org(customer_id).await?;
+        parse_statement_period(period)?;
+        // Preserve the 404 for a period the batch has not run.
+        self.statement_preview(customer_id, period).await?;
+        rp_reports::frozen_statement_pdf(
+            self.pool(),
+            self.config().org_id,
+            self.config().store_id,
+            customer_id,
+            period,
+            self.currency(),
+            &self.config().store_name,
+        )
+        .await
+        .map_err(statement_report_error)
     }
 
     /// Run the month-end statement batch for a period

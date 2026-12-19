@@ -114,6 +114,7 @@ fn diagnostics_receipt(currency: Currency) -> ReceiptData {
             qty: Decimal::ONE,
             unit_price: ten,
             line_total: ten,
+            notes: Vec::new(),
         }],
         subtotal: ten,
         tax_total: zero,
@@ -125,6 +126,7 @@ fn diagnostics_receipt(currency: Currency) -> ReceiptData {
             amount: ten,
         }],
         change_due: zero,
+        discount_card: None,
     }
 }
 

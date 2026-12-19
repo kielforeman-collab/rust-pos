@@ -333,6 +333,8 @@ customers' AR summaries through the unscoped staff AR routes).
 | `GET /pos/tinting/colorants` | `PosCheckout` **or** `InventoryView` | Org colorant catalog (formula tracking) |
 | `GET /pos/reports/daily-usage`, `/pos/reports/low-stock`, `/bi/kpi`, `/bi/dashboard`, `/bi/eco`, `/bi/inquiry`, `/bi/email-outbox`, `/bi/accounting-export`, `/bi/price-exceptions`, `/bi/sales-reports`, `/bi/voided-orders`, `/bi/duplicate-invoices` | `ReportView` | Voided/duplicate reports are Wave 7 #27 |
 | `POST /bi/email-outbox/send` | `ReportView` | Sends queued mail over SMTP when `RP_SMTP_*` is configured; reports the queue untouched when it is not |
+| `POST /pos/email/queue`, `GET /pos/email/log`, `POST /pos/email/send-queued` | `CustomerManage` **or** `ArView` | In-app email compose + sent log (Wave 8 #19); queue/send audited; status is real (`queued` with the not-configured note when no SMTP is set up, never a fake `sent`); Warehouse/Driver/portal get 403 |
+| `GET /bi/same-store` | `ReportView` | YoY same-store net sales + new accounts (Wave 8 #29); missing prior year is `null`/`N/A`, never zero |
 | `POST /pos/reports/low-stock/thresholds`, `/pricing/rules` (GET+POST) | `PricingManage` | |
 | `/pricing/promotions` (GET+POST), `/pricing/promotions/{id}`, `/pricing/promotions/{id}/end` | `PricingManage` | Promotional pricing management (Manager/Admin only) |
 | `POST /admin/return-reason-codes`, `/admin/return-reason-codes/{id}` | `PricingManage` | Return reason code management (Wave 7 #27; retire is `active: false`, no delete; the till pick list is `PosCheckout` above) |

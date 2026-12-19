@@ -54,6 +54,13 @@ pub mod action {
     pub const ORDER_FULFILLED: &str = "order_fulfilled";
     pub const ORDER_FULFILMENT_UPDATE: &str = "order_fulfilment_update";
     pub const CUSTOMER_SHIP_TO_UPDATE: &str = "customer_ship_to_update";
+    /// In-app email composed and queued (Wave 8 #19); the
+    /// after-json records recipient, attachment type/ref and
+    /// the real status after any immediate send attempt.
+    pub const EMAIL_QUEUED: &str = "email_queued";
+    /// A send-queued run over the email sent log (Wave 8
+    /// #19); the after-json records the run summary counts.
+    pub const EMAIL_SEND_QUEUED: &str = "email_send_queued";
 }
 
 /// One audit row to append. `id` and `created_at` are minted by
@@ -262,6 +269,42 @@ pub async fn list_audit_logs(
     .fetch_all(pool)
     .await?;
     rows.iter().map(audit_from_row).collect()
+}
+
+/// Earliest `customer_create` audit instant per customer in
+/// one org — the account-opened date the Wave 8 #29
+/// new-accounts report uses. The `customers` table carries
+/// no `created_at`, and a customer's UUIDv7 mint time is
+/// **not** an opened date (the legacy migrator mints fresh
+/// ids at import), so the audit row is the only honest
+/// source: a customer with no `customer_create` row
+/// (imported, synced, or created before the audit hook)
+/// is absent from the map and reported as opened-date
+/// unknown, never assigned an invented date. `MIN` over
+/// the RFC 3339 text orders correctly for the UTC form the
+/// writer stores, on both dialects.
+pub async fn customer_opened_dates(
+    pool: &AnyPool,
+    org_id: Uuid,
+) -> Result<std::collections::BTreeMap<Uuid, DateTime<Utc>>, DbError> {
+    let rows = sqlx::query(
+        "SELECT entity_id, MIN(created_at) AS opened_at FROM audit_logs \
+         WHERE org_id = $1 AND action = $2 AND entity_type = 'customer' \
+         GROUP BY entity_id",
+    )
+    .bind(uuid_str(org_id))
+    .bind(action::CUSTOMER_CREATE)
+    .fetch_all(pool)
+    .await?;
+    let mut opened = std::collections::BTreeMap::new();
+    for row in &rows {
+        // A non-UUID entity id cannot name a customer; skip
+        // it rather than failing the whole report.
+        if let Ok(customer_id) = uuid_col(row, "entity_id") {
+            opened.insert(customer_id, dt_col(row, "opened_at")?);
+        }
+    }
+    Ok(opened)
 }
 
 #[cfg(test)]

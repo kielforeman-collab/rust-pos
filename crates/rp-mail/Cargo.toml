@@ -8,6 +8,8 @@ description = "Optional SMTP delivery for the rust-pos email outbox: reads the r
 
 [dependencies]
 chrono = { workspace = true }
+rp-db = { workspace = true }
+rp-domain = { workspace = true }
 rp-reports = { workspace = true }
 lettre = { workspace = true }
 serde = { workspace = true }

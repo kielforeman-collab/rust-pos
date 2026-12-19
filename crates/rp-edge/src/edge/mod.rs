@@ -632,12 +632,22 @@ impl Edge {
         )
         .await;
         let price_level_id = self.effective_price_level(input).await;
+        // A presented discount card (#15) is validated here
+        // too, so the till hears about a bad card in the
+        // preview, not at tender time. Item prompts (#28)
+        // deliberately do not block the preview — totals
+        // stay live while the modal is being answered;
+        // checkout enforces required prompts.
+        let discount_card = self
+            .resolve_discount_card(input.discount_card_number.as_deref(), input.customer_id)
+            .await?;
         let priced = price_lines(
             &self.pool,
             &ctx,
             input.customer_id,
             input.job_id,
             price_level_id,
+            discount_card.as_ref(),
             &input.lines,
         )
         .await?;
@@ -671,6 +681,7 @@ impl Edge {
                     eco_fee_amount: l.eco_fee_amount,
                     promotion_id: l.promotion_id,
                     promotion_name: l.promotion_name.clone(),
+                    discount_card_applied: l.discount_card_applied,
                 })
                 .collect(),
             subtotal: priced.subtotal,
@@ -678,6 +689,13 @@ impl Edge {
             eco_fee_total: priced.eco_fee_total,
             pos_fee_total,
             grand_total,
+            tax_exempt: priced.tax_exemption.exempt,
+            tax_exempt_cert: priced.tax_exemption.cert_number.clone(),
+            tax_exempt_warning: priced.tax_exemption.warning(),
+            discount_card_number: priced.discount_card.as_ref().map(|c| c.number.clone()),
+            discount_card_name: priced.discount_card.as_ref().and_then(|c| c.name.clone()),
+            discount_card_pct: priced.discount_card.as_ref().map(|c| c.discount_pct),
+            discount_card_applied: priced.discount_card_applied,
         })
     }
 
@@ -910,6 +928,7 @@ pub(crate) mod test_support {
                 unit_cost: Money::from_units(50, Currency::Usd),
                 list_unit_price: None,
                 manual_discount_pct: None,
+                prompt_answers: Vec::new(),
             }],
             tenders: vec![TenderInput {
                 kind: tender,
@@ -921,6 +940,7 @@ pub(crate) mod test_support {
             fulfilment_mode: None,
             required_by: None,
             ship_to: None,
+            discount_card_number: None,
         }
     }
 

@@ -6,6 +6,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { listStores, type Store } from '../api'
 import AuditLogPanel from './AuditLogPanel'
+import TaxExemptGroupsPanel from './TaxExemptGroupsPanel'
+import DiscountCardsPanel from './DiscountCardsPanel'
+import ItemPromptsPanel from './ItemPromptsPanel'
 import {
   createAdminServiceToken,
   createAdminUser,
@@ -39,7 +42,16 @@ import type {
   ReplicaStatus,
 } from '../backofficeApi'
 
-type AdminTab = 'store' | 'hardware' | 'users' | 'tokens' | 'backups' | 'audit'
+type AdminTab =
+  | 'store'
+  | 'hardware'
+  | 'users'
+  | 'tokens'
+  | 'backups'
+  | 'audit'
+  | 'tax-exempt'
+  | 'discount-cards'
+  | 'item-prompts'
 
 const ROLES = [
   'Cashier',
@@ -584,6 +596,9 @@ export default function AdminScreen({
               ['tokens', 'Service tokens'],
               ['backups', 'Backups'],
               ['audit', 'User log'],
+              ['tax-exempt', 'Tax-exempt groups'],
+              ['discount-cards', 'Discount cards'],
+              ['item-prompts', 'Item prompts'],
             ] as [AdminTab, string][]
           ).map(([id, label]) => (
             <button
@@ -1719,6 +1734,45 @@ export default function AdminScreen({
           </>
         )
       )}
+      {tab === 'tax-exempt' &&
+        (!canReadStore ? (
+          <div className="screen-panel">
+            <h3>Tax-exempt groups</h3>
+            <p className="screen-note">
+              Signed in as <strong>{userRole}</strong>. Managing tax-exempt
+              groups requires a <strong>Manager</strong> or{' '}
+              <strong>Admin</strong> role.
+            </p>
+          </div>
+        ) : (
+          <TaxExemptGroupsPanel onToast={onToast} />
+        ))}
+      {tab === 'discount-cards' &&
+        (!canReadStore ? (
+          <div className="screen-panel">
+            <h3>Discount / loyalty cards</h3>
+            <p className="screen-note">
+              Signed in as <strong>{userRole}</strong>. Managing discount
+              cards requires a <strong>Manager</strong> or{' '}
+              <strong>Admin</strong> role.
+            </p>
+          </div>
+        ) : (
+          <DiscountCardsPanel onToast={onToast} />
+        ))}
+      {tab === 'item-prompts' &&
+        (!canReadStore ? (
+          <div className="screen-panel">
+            <h3>Item prompts</h3>
+            <p className="screen-note">
+              Signed in as <strong>{userRole}</strong>. Managing item
+              prompts requires a <strong>Manager</strong> or{' '}
+              <strong>Admin</strong> role.
+            </p>
+          </div>
+        ) : (
+          <ItemPromptsPanel onToast={onToast} />
+        ))}
       {tab === 'audit' &&
         (!isAdmin ? (
           <div className="screen-panel">

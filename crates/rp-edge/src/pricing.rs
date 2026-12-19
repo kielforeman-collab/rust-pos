@@ -9,7 +9,18 @@
 //! `list price x (1 - pct_off/100)`. A promotion therefore never
 //! raises a price above the customer's level price, and the lowest
 //! candidate wins when several active promotions match a line
-//! (product scope and/or category scope). Tax comes from the
+//! (product scope and/or category scope). A discount / loyalty
+//! card (Wave 8 #15, migration `0037`) adds one more candidate,
+//! `entered price x (1 - discount_pct/100)`, so the final price
+//! is `min(level, promo, card)` — the card never stacks with a
+//! level or promotion, never raises a price, and never logs a
+//! #18 price exception (non-manual). A customer with a
+//! valid tax-exempt cert — own cert overriding, else the
+//! active tax-exempt group's cert inherited (Wave 8 #23) —
+//! pays zero tax; an expired cert taxes and carries a
+//! warning on the priced sale for the till. Eco fees still
+//! apply to exempt sales (the exemption is from tax, not
+//! the eco levy). Tax comes from the
 //! `rp-domain` presets for the store's country/region,
 //! and eco fees from the product's category + container volume. Tax
 //! is computed per line on `line_total + eco_fee` (eco fees are
@@ -38,6 +49,7 @@ use crate::types::SaleLineInput;
 /// Store tax/eco context, loaded once per pricing run.
 #[derive(Debug, Clone)]
 pub struct PricingContext {
+    pub org_id: Uuid,
     pub currency: Currency,
     pub country: Option<Country>,
     pub region: Option<String>,
@@ -77,6 +89,7 @@ impl PricingContext {
             .await
             .unwrap_or_default();
         Self {
+            org_id,
             currency,
             country,
             region,
@@ -104,6 +117,9 @@ pub struct PricedLine {
     /// candidate beat the matrix/level price.
     pub promotion_id: Option<Uuid>,
     pub promotion_name: Option<String>,
+    /// True when the discount-card candidate beat the
+    /// matrix/level and promo prices on this line.
+    pub discount_card_applied: bool,
 }
 
 /// Priced lines plus the pre-surcharge totals.
@@ -113,6 +129,18 @@ pub struct PricedSale {
     pub subtotal: Money,
     pub tax_total: Money,
     pub eco_fee_total: Money,
+    /// Resolved exemption for the sale's customer (Wave 8
+    /// #23): `exempt` zeroed the tax; `expired` /
+    /// `group_inactive` carry the till warning.
+    pub tax_exemption: rp_db::EffectiveTaxExemption,
+    /// The validated discount card presented for this sale
+    /// (Wave 8 #15), when one was entered — named on the
+    /// preview whether or not it won any line.
+    pub discount_card: Option<rp_db::DiscountCard>,
+    /// True when the card candidate set at least one line's
+    /// price; only then is the card stamped on the
+    /// transaction / named on the invoice.
+    pub discount_card_applied: bool,
 }
 
 fn eco_category(text: Option<&str>) -> EcoFeeCategory {
@@ -133,9 +161,10 @@ pub async fn tax_and_eco_for(
     product_id: Uuid,
     line_total: Money,
     qty: Decimal,
+    tax_exempt: bool,
 ) -> Result<(Money, Money), EdgeError> {
     let product: Option<Product> = rp_db::get_product(pool, product_id).await.ok();
-    tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty)
+    tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty, tax_exempt)
 }
 
 /// [`tax_and_eco_for`] with the product already loaded — sale
@@ -146,6 +175,7 @@ fn tax_and_eco_with_product(
     product: Option<&Product>,
     line_total: Money,
     qty: Decimal,
+    tax_exempt: bool,
 ) -> Result<(Money, Money), EdgeError> {
     let currency = ctx.currency;
     let today = Utc::now().date_naive();
@@ -173,7 +203,7 @@ fn tax_and_eco_with_product(
     let taxable = line_total.checked_add(eco_fee)?;
     let tax_amount = match (&ctx.country, &ctx.region) {
         (Some(country), Some(region)) => match find_tax_rule(&tax_presets(), *country, region) {
-            Some(rule) => compute_tax(rule, taxable, false)?.total,
+            Some(rule) => compute_tax(rule, taxable, tax_exempt)?.total,
             None => Money::zero(currency),
         },
         _ => Money::zero(currency),
@@ -225,10 +255,17 @@ pub async fn price_lines(
     customer_id: Option<Uuid>,
     job_id: Option<Uuid>,
     price_level_id: Option<Uuid>,
+    discount_card: Option<&rp_db::DiscountCard>,
     lines: &[SaleLineInput],
 ) -> Result<PricedSale, EdgeError> {
     let currency = ctx.currency;
     let today = Utc::now().date_naive();
+    // Tax exemption (Wave 8 #23): own cert overrides, else
+    // inherit the active group's. A failed lookup taxes —
+    // never zero tax on an error, never fail the sale.
+    let tax_exemption = rp_db::resolve_tax_exemption(pool, ctx.org_id, customer_id, today)
+        .await
+        .unwrap_or_else(|_| rp_db::EffectiveTaxExemption::none(customer_id));
     let mut priced = Vec::with_capacity(lines.len());
     let mut subtotal = Money::zero(currency);
     let mut tax_total = Money::zero(currency);
@@ -274,9 +311,26 @@ pub async fn price_lines(
                 promotion_name = Some(promo.name.clone());
             }
         }
+        // Discount card (Wave 8 #15): one more candidate off
+        // the entered unit price, taken only when strictly
+        // lowest — min(level, promo, card), never stacked,
+        // never raised. A tie leaves the level/promo naming
+        // the line and the card unapplied.
+        let mut discount_card_applied = false;
+        if let Some(card) = discount_card {
+            let candidate = line
+                .unit_price
+                .mul_decimal(Decimal::ONE - card.discount_pct / Decimal::from(100));
+            if candidate.amount() < unit_price.amount() {
+                unit_price = candidate;
+                promotion_id = None;
+                promotion_name = None;
+                discount_card_applied = true;
+            }
+        }
         let line_total = unit_price.mul_decimal(qty);
         let (tax_amount, eco_fee) =
-            tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty)?;
+            tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty, tax_exemption.exempt)?;
 
         subtotal = subtotal.checked_add(line_total)?;
         tax_total = tax_total.checked_add(tax_amount)?;
@@ -295,14 +349,19 @@ pub async fn price_lines(
             rule_id: outcome.rule_id,
             promotion_id,
             promotion_name,
+            discount_card_applied,
         });
     }
 
+    let discount_card_applied = priced.iter().any(|l| l.discount_card_applied);
     Ok(PricedSale {
         lines: priced,
         subtotal,
         tax_total,
         eco_fee_total,
+        tax_exemption,
+        discount_card: discount_card.cloned(),
+        discount_card_applied,
     })
 }
 
@@ -369,6 +428,7 @@ mod tests {
             product_id,
             Money::from_units(100, Currency::Cad),
             Decimal::ONE,
+            false,
         )
         .await
         .expect("mismatched-currency eco fee must not fail the sale");
@@ -399,6 +459,7 @@ mod tests {
             product_id,
             Money::from_units(100, Currency::Cad),
             Decimal::ONE,
+            false,
         )
         .await
         .unwrap();
@@ -431,6 +492,7 @@ mod tests {
             product_id,
             Money::from_units(100, Currency::Usd),
             Decimal::ONE,
+            false,
         )
         .await
         .unwrap();

@@ -127,6 +127,7 @@ fn sale_input(qty: &str, tender: TenderKind, tender_amount: Option<&str>) -> Sal
             unit_cost: money("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            prompt_answers: Vec::new(),
         }],
         tenders: vec![TenderInput {
             kind: tender,
@@ -138,6 +139,7 @@ fn sale_input(qty: &str, tender: TenderKind, tender_amount: Option<&str>) -> Sal
         fulfilment_mode: None,
         required_by: None,
         ship_to: None,
+        discount_card_number: None,
         job_name: None,
         price_level_id: None,
     }

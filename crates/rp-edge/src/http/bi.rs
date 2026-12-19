@@ -632,3 +632,57 @@ pub(super) async fn bi_inventory_valuation(
             .unwrap()),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct BiSameStoreQuery {
+    pub store_id: Option<Uuid>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub format: Option<String>,
+}
+
+/// `GET /bi/same-store?from=&to=&store_id=` — YoY same-store
+/// net sales against the same period twelve months earlier,
+/// plus new accounts opened in the period and in the prior
+/// 12 months (Wave 8 #29; defaults to the month to date, all
+/// stores). A store with no prior-period activity reports
+/// prior/change/percent as `null` (`N/A` in CSV and the UI),
+/// never an invented zero; a zero-net prior period keeps its
+/// zero with a `null` percent. `format=csv` downloads the
+/// same sections as one CSV. Gated `ReportView` with the
+/// other BI reports in the router.
+pub(super) async fn bi_same_store(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiSameStoreQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let from = bi_date("from", &query.from, month_start)?;
+    let to = bi_date("to", &query.to, today)?;
+    if from > to {
+        return Err(bad_request(format!("from {from} is after to {to}")));
+    }
+    let report = edge
+        .same_store_report(query.store_id, from, to)
+        .await
+        .map_err(err_response)?;
+    match query.format.as_deref() {
+        Some("csv") => {
+            let csv = rp_reports::render_same_store_csv(&report);
+            Ok(axum::response::Response::builder()
+                .header("content-type", "text/csv")
+                .header(
+                    "content-disposition",
+                    format!("attachment; filename=\"same-store-{from}-{to}.csv\""),
+                )
+                .body(axum::body::Body::from(csv))
+                .unwrap())
+        }
+        _ => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(&report).unwrap(),
+            ))
+            .unwrap()),
+    }
+}

@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { TENDER_LABELS, fmtMoney, shipToLines, type InvoiceData } from '../types'
+import EmailComposeModal from './EmailComposeModal'
 
 interface InvoiceViewProps {
   invoice: InvoiceData
@@ -32,30 +33,22 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
     '',
     'Thank you for shopping at North Shore Decorating Centre.',
   ]
-  const mailto = email
-    ? `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join('\n'))}`
-    : null
+  const [composing, setComposing] = useState(false)
 
-  // Contractor accounts with emailed invoices ticked get the compose
-  // window automatically, 700ms after the invoice opens.
+  // Contractor accounts with emailed invoices ticked get the
+  // in-app compose dialog automatically, 700ms after the
+  // invoice opens (Wave 8 #19 — queueing records the real
+  // status in the sent log; it no longer opens a mailto:).
   useEffect(() => {
-    if (!autoEmail || !mailto || emailedRef.current) return
+    if (!autoEmail || !email || emailedRef.current) return
     emailedRef.current = true
-    const t = window.setTimeout(() => {
-      window.location.href = mailto
-    }, 700)
+    const t = window.setTimeout(() => setComposing(true), 700)
     return () => window.clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoEmail, mailto])
+  }, [autoEmail, email])
 
   const doPrint = () => window.print()
-  const doEmail = () => {
-    if (!mailto) {
-      onToast('No email address on file for this customer — type an address to email the invoice.')
-      return
-    }
-    window.location.href = mailto
-  }
+  const doEmail = () => setComposing(true)
   // No PDF library ships in the webview and a hand-rolled
   // %PDF-1.4 blob is deliberately NOT reproduced: the print dialog's
   // "Save as PDF" produces the real letter PDF from this same sheet.
@@ -131,6 +124,11 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
                     {l.description}
                     {l.size_label && <span className="sheet-size"> · {l.size_label}</span>}
                     {l.tint && <div className="sheet-tint">TINT: {l.tint}</div>}
+                    {(l.prompt_answers ?? []).map((a, ai) => (
+                      <div key={ai} className="sheet-tint">
+                        {a.text} {a.answer}
+                      </div>
+                    ))}
                   </td>
                   <td>{l.qty}</td>
                   <td>{l.uom}</td>
@@ -182,6 +180,9 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
             </div>
             <div className="sheet-totals">
               <div><span>Subtotal</span><strong>{money(t.subtotal)}</strong></div>
+              {invoice.discount_card && (
+                <div><span>{invoice.discount_card.label}</span><strong>applied</strong></div>
+              )}
               {Number(t.discounts.amount) !== 0 && <div><span>Discounts</span><strong>−{money(t.discounts)}</strong></div>}
               {Number(t.eco_fee_total.amount) !== 0 && <div><span>Eco fees</span><strong>{money(t.eco_fee_total)}</strong></div>}
               {Number(t.delivery.amount) !== 0 && <div><span>Delivery</span><strong>{money(t.delivery)}</strong></div>}
@@ -222,6 +223,20 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
           <button type="button" className="new-sale-btn" onClick={onNewSale}>New sale</button>
         </div>
       </div>
+      {composing && (
+        <EmailComposeModal
+          initial={{
+            recipient: email ?? '',
+            subject,
+            body: bodyLines.join('\n'),
+            transactionId: invoice.id ?? null,
+            attachmentType: invoice.id ? 'invoice' : 'none',
+            attachmentRef: invoice.id ? invoice.doc_number : null,
+          }}
+          onClose={() => setComposing(false)}
+          onToast={onToast}
+        />
+      )}
     </div>
   )
 }

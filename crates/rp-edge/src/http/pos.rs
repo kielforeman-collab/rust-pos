@@ -94,6 +94,49 @@ fn customer_audit_json(customer: &Customer) -> serde_json::Value {
     })
 }
 
+/// Customer JSON with `tax_exempt_group_id` merged in (Wave 8
+/// #23): membership is a side column the `Customer` model
+/// does not carry, so the wire shape adds it here. Extra
+/// field only — existing consumers are unaffected.
+async fn customer_json(edge: &Edge, customer: &Customer) -> serde_json::Value {
+    let group_id = rp_db::get_customer_tax_exempt_group_id(edge.pool(), customer.id)
+        .await
+        .ok()
+        .flatten();
+    let mut value = serde_json::to_value(customer).unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "tax_exempt_group_id".to_string(),
+            group_id
+                .map(|id| serde_json::Value::String(id.to_string()))
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
+async fn customers_json(edge: &Edge, customers: &[Customer]) -> Vec<serde_json::Value> {
+    let memberships = rp_db::list_customer_tax_exempt_group_ids(edge.pool(), edge.config().org_id)
+        .await
+        .unwrap_or_default();
+    customers
+        .iter()
+        .map(|customer| {
+            let mut value = serde_json::to_value(customer).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "tax_exempt_group_id".to_string(),
+                    memberships
+                        .get(&customer.id)
+                        .map(|id| serde_json::Value::String(id.to_string()))
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            value
+        })
+        .collect()
+}
+
 pub(super) async fn open_till(
     State(edge): State<Arc<Edge>>,
     Extension(auth): Extension<AuthSession>,
@@ -511,28 +554,29 @@ pub(super) async fn search_products(
 pub(super) async fn search_customers(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<CustomerSearchQuery>,
-) -> HandlerResult<Vec<Customer>> {
-    edge.search_customers(query.q.as_deref())
+) -> HandlerResult<Vec<serde_json::Value>> {
+    let customers = edge
+        .search_customers(query.q.as_deref())
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    Ok(Json(customers_json(&edge, &customers).await))
 }
 
 pub(super) async fn get_customer(
     State(edge): State<Arc<Edge>>,
     Path(id): Path<Uuid>,
-) -> HandlerResult<Customer> {
-    rp_db::get_customer(edge.pool(), id)
+) -> HandlerResult<serde_json::Value> {
+    let customer = rp_db::get_customer(edge.pool(), id)
         .await
-        .map(Json)
-        .map_err(|err| err_response(err.into()))
+        .map_err(|err| err_response(err.into()))?;
+    Ok(Json(customer_json(&edge, &customer).await))
 }
 
 pub(super) async fn create_customer(
     State(edge): State<Arc<Edge>>,
     Extension(auth): Extension<AuthSession>,
     Json(body): Json<CustomerInput>,
-) -> HandlerResult<Customer> {
+) -> HandlerResult<serde_json::Value> {
     let allow_credit = auth.role.has_permission(Permission::ArPayment);
     let customer = edge
         .create_customer(body, allow_credit)
@@ -551,7 +595,7 @@ pub(super) async fn create_customer(
     )
     .await
     .map_err(err_response)?;
-    Ok(Json(customer))
+    Ok(Json(customer_json(&edge, &customer).await))
 }
 
 pub(super) async fn update_customer(
@@ -559,7 +603,7 @@ pub(super) async fn update_customer(
     Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
     Json(body): Json<CustomerInput>,
-) -> HandlerResult<Customer> {
+) -> HandlerResult<serde_json::Value> {
     let allow_credit = auth.role.has_permission(Permission::ArPayment);
     let before = rp_db::get_customer(edge.pool(), id).await.ok();
     let customer = edge
@@ -578,7 +622,7 @@ pub(super) async fn update_customer(
         entry = entry.before(customer_audit_json(before));
     }
     audit::record(&edge, entry).await.map_err(err_response)?;
-    Ok(Json(customer))
+    Ok(Json(customer_json(&edge, &customer).await))
 }
 
 pub(super) async fn set_customer_price_level(
@@ -586,7 +630,7 @@ pub(super) async fn set_customer_price_level(
     Extension(auth): Extension<AuthSession>,
     Path(id): Path<Uuid>,
     Json(body): Json<SetPriceLevelRequest>,
-) -> HandlerResult<Customer> {
+) -> HandlerResult<serde_json::Value> {
     let before = rp_db::get_customer(edge.pool(), id).await.ok();
     let customer = edge
         .set_customer_price_level(id, body.price_level_id)
@@ -605,7 +649,7 @@ pub(super) async fn set_customer_price_level(
         entry = entry.before(customer_audit_json(before));
     }
     audit::record(&edge, entry).await.map_err(err_response)?;
-    Ok(Json(customer))
+    Ok(Json(customer_json(&edge, &customer).await))
 }
 
 pub(super) async fn customer_transactions(

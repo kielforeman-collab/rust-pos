@@ -46,14 +46,17 @@ pub mod counter;
 pub mod crm;
 pub mod customers;
 pub mod delivery;
+pub mod discount_cards;
 pub mod edge;
 pub mod edi;
+pub mod email;
 pub mod error;
 pub mod fulfilment;
 pub mod http;
 pub mod hw;
 pub mod inventory;
 pub mod invoice;
+pub mod item_prompts;
 pub mod payments;
 pub mod portal;
 pub mod pricing;
@@ -61,6 +64,7 @@ pub mod promotions;
 pub mod return_reason_codes;
 pub mod scheduling;
 pub mod spiffs;
+pub mod tax_exempt_groups;
 pub mod till_closeout;
 pub mod tinting;
 pub mod types;
@@ -78,10 +82,14 @@ pub use delivery::{
     POD_PHOTO_REF_PREFIX, PackingSlipLine, PackingSlipView, PodPhotoUploadResult,
     SetDeliveryStatusRequest, SubmitPodRequest, UploadPodPhotoRequest,
 };
+pub use discount_cards::{CreateDiscountCardRequest, UpdateDiscountCardRequest};
 pub use edge::{Edge, HardwareApplyOutcome, OrderDepositLedger, OrderDepositSummary};
 pub use edi::{
     CatalogImportError, CatalogImportResponse, EDI_SENDER_ID, IntakeRequest, IntakeResponse,
     MarkPriceApplicationAppliedRequest, SendPoRequest, SendPoResponse,
+};
+pub use email::{
+    MAX_EMAIL_BODY_CHARS, MAX_EMAIL_SUBJECT_CHARS, QueueEmailRequest, SMTP_NOT_CONFIGURED_NOTE,
 };
 pub use error::EdgeError;
 pub use fulfilment::{
@@ -104,9 +112,13 @@ pub use inventory::{
     SuggestedPurchaseOrder, Transfer, TransferLineView,
 };
 pub use invoice::{
-    InvoiceCharge, InvoiceCustomer, InvoiceFormulaLine, InvoiceLine, InvoiceNoteView,
-    InvoiceSearchPage, InvoiceTender, InvoiceTint, InvoiceTotals, InvoiceView,
-    MAX_INVOICE_NOTE_CHARS,
+    InvoiceCharge, InvoiceCustomer, InvoiceDiscountCard, InvoiceFormulaLine, InvoiceLine,
+    InvoiceNoteView, InvoicePromptAnswer, InvoiceSearchPage, InvoiceTender, InvoiceTint,
+    InvoiceTotals, InvoiceView, MAX_INVOICE_NOTE_CHARS,
+};
+pub use item_prompts::{
+    CreateItemPromptRequest, CreatePromptAssignmentRequest, CreatePromptGroupRequest,
+    MAX_PROMPT_ANSWER_CHARS, PromptGroupView, UpdateItemPromptRequest, UpdatePromptGroupRequest,
 };
 pub use payments::{
     MockTerminal, PaymentError, PaymentProvider, PaymentRequest, PaymentResult, PaymentStatus,
@@ -130,13 +142,16 @@ pub use spiffs::{
     CreateSpiffRequest, PayCommissionRequest, PayCommissionResponse, SalespersonCommission,
     SpiffRuleView, UpdateSalespersonRequest, UpdateSpiffRequest,
 };
+pub use tax_exempt_groups::{
+    CreateTaxExemptGroupRequest, SetCustomerTaxExemptGroupRequest, UpdateTaxExemptGroupRequest,
+};
 pub use till_closeout::{
     BankDepositReport, CAD_DENOMINATIONS, CloseoutInput, DEFAULT_PAYOUT_CODES, DenominationCount,
     PayoutCodeTotal, TillCloseoutView, TillPayoutView,
 };
 pub use tinting::{ColorantView, CreateFormulaColorant, CreateTintFormulaRequest};
 pub use types::{
-    CompletedSale, EdgeConfig, PricePreview, PricePreviewLine, ReturnLineInput, SaleInput,
-    SaleLineInput, SaleSignatureInput, TenderInput, ZReport,
+    CompletedSale, EdgeConfig, PricePreview, PricePreviewLine, PromptAnswerInput, ReturnLineInput,
+    SaleInput, SaleLineInput, SaleSignatureInput, TenderInput, ZReport,
 };
 pub use vendors::{CreateVendorRequest, UpdateVendorRequest, VendorDetail, VendorView};

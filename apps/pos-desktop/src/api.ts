@@ -49,6 +49,13 @@ import type {
   PayCommissionResponse,
   ProductSearchResult,
   ReturnReasonCode,
+  TaxExemptGroup,
+  EffectiveTaxExemption,
+  DiscountCard,
+  ApplicableItemPrompt,
+  ItemPrompt,
+  PromptAssignment,
+  PromptGroupView,
   FulfilmentQueueEntry,
   OrderPackingSlip,
   ShipToAddress,
@@ -286,6 +293,147 @@ export async function createReturnReasonCode(input: {
   return http('/admin/return-reason-codes', input)
 }
 
+/** Tax-exempt group pick list (Wave 8 #23). */
+export async function listTaxExemptGroups(
+  includeInactive = false,
+): Promise<TaxExemptGroup[]> {
+  return http(
+    `/pos/tax-exempt-groups${includeInactive ? '?include_inactive=true' : ''}`,
+  )
+}
+
+export async function createTaxExemptGroup(input: {
+  name: string
+  cert_number: string
+  expires_on?: string | null
+}): Promise<TaxExemptGroup> {
+  return http('/admin/tax-exempt-groups', input)
+}
+
+export async function updateTaxExemptGroup(
+  id: string,
+  input: {
+    name?: string
+    cert_number?: string
+    expires_on?: string | null
+    active?: boolean
+  },
+): Promise<TaxExemptGroup> {
+  return http(`/admin/tax-exempt-groups/${id}`, input)
+}
+
+export async function setCustomerTaxExemptGroup(
+  customerId: string,
+  groupId: string | null,
+): Promise<EffectiveTaxExemption> {
+  return http(`/pos/customers/${customerId}/tax-exempt-group`, {
+    tax_exempt_group_id: groupId,
+  })
+}
+
+/** Till scan/type discount-card lookup (Wave 8 #15):
+ * validates the card for the sale's customer; unknown /
+ * inactive / expired / other-customer cards throw the
+ * server's clear error. */
+export async function lookupDiscountCard(
+  number: string,
+  customerId?: string | null,
+): Promise<DiscountCard> {
+  const params = new URLSearchParams({ number })
+  if (customerId) params.set('customer_id', customerId)
+  return http(`/pos/discount-cards/lookup?${params.toString()}`)
+}
+
+/** Discount-card management list (Manager/Admin, #15). */
+export async function listDiscountCards(
+  includeInactive = false,
+): Promise<DiscountCard[]> {
+  return http(
+    `/admin/discount-cards${includeInactive ? '?include_inactive=true' : ''}`,
+  )
+}
+
+export async function createDiscountCard(input: {
+  number: string
+  name?: string | null
+  discount_pct: string
+  customer_id?: string | null
+  expires_on?: string | null
+}): Promise<DiscountCard> {
+  return http('/admin/discount-cards', input)
+}
+
+export async function updateDiscountCard(
+  id: string,
+  input: {
+    number?: string
+    name?: string | null
+    discount_pct?: string
+    customer_id?: string | null
+    expires_on?: string | null
+    active?: boolean
+  },
+): Promise<DiscountCard> {
+  return http(`/admin/discount-cards/${id}`, input)
+}
+
+/** Prompts applying to one product — till modal (#28). */
+export async function applicableItemPrompts(
+  productId: string,
+): Promise<ApplicableItemPrompt[]> {
+  return http(`/pos/item-prompts?product_id=${encodeURIComponent(productId)}`)
+}
+
+/** Prompt groups with prompts + assignments (admin, #28). */
+export async function listPromptGroups(
+  includeInactive = false,
+): Promise<PromptGroupView[]> {
+  return http(
+    `/admin/item-prompt-groups${includeInactive ? '?include_inactive=true' : ''}`,
+  )
+}
+
+export async function createPromptGroup(name: string): Promise<PromptGroupView> {
+  return http('/admin/item-prompt-groups', { name })
+}
+
+export async function updatePromptGroup(
+  id: string,
+  input: { name?: string; active?: boolean },
+): Promise<PromptGroupView> {
+  return http(`/admin/item-prompt-groups/${id}`, input)
+}
+
+export async function createItemPrompt(
+  groupId: string,
+  input: { text: string; required: boolean; sort_order?: number },
+): Promise<ItemPrompt> {
+  return http(`/admin/item-prompt-groups/${groupId}/prompts`, input)
+}
+
+export async function updateItemPrompt(
+  id: string,
+  input: {
+    text?: string
+    required?: boolean
+    sort_order?: number
+    active?: boolean
+  },
+): Promise<ItemPrompt> {
+  return http(`/admin/item-prompts/${id}`, input)
+}
+
+export async function createPromptAssignment(
+  groupId: string,
+  input: { product_id?: string | null; category?: string | null },
+): Promise<PromptAssignment> {
+  return http(`/admin/item-prompt-groups/${groupId}/assignments`, input)
+}
+
+export async function deletePromptAssignment(id: string): Promise<void> {
+  await http(`/admin/item-prompt-assignments/${id}/delete`, {})
+}
+
 export async function updateReturnReasonCode(
   id: string,
   input: { code?: string; name?: string; active?: boolean; sort_order?: number },
@@ -377,6 +525,7 @@ interface RawCustomer {
   price_level_id: string | null
   tax_exempt_cert?: string | null
   tax_exempt_expires?: string | null
+  tax_exempt_group_id?: string | null
   charge_enabled: boolean
   credit_limit: Dec
   payment_terms: string | null
@@ -407,6 +556,7 @@ export function mapCustomer(raw: RawCustomer): CustomerSearchResult {
     price_level_id: raw.price_level_id ?? null,
     tax_exempt_cert: raw.tax_exempt_cert ?? null,
     tax_exempt_expires: raw.tax_exempt_expires ?? null,
+    tax_exempt_group_id: raw.tax_exempt_group_id ?? null,
     charge_enabled: raw.charge_enabled,
     credit_limit: decToMoney(raw.credit_limit),
     payment_terms: raw.payment_terms ?? null,
@@ -483,6 +633,13 @@ interface RawInvoiceLine {
   line_total: Dec
   size_label?: string | null
   tint?: RawInvoiceTint | null
+  prompt_answers?: {
+    prompt_id?: string | null
+    group_name?: string | null
+    text: string
+    required: boolean
+    answer: string
+  }[]
 }
 
 interface RawInvoiceTender {
@@ -535,6 +692,12 @@ interface RawInvoice {
     image_b64: string
   } | null
   lines: RawInvoiceLine[]
+  discount_card?: {
+    number: string
+    name?: string | null
+    discount_pct: Dec
+    label: string
+  } | null
   tenders: RawInvoiceTender[]
   totals: RawInvoiceTotals
 }
@@ -596,8 +759,12 @@ export function mapInvoice(raw: RawInvoice): InvoiceData {
         tint: l.tint
           ? `TINT: ${l.tint.color_name} ${l.tint.color_code} · ${l.tint.base} · Formula: ${l.tint.formula.map((f) => `${f.code} ${f.oz} oz`).join(', ')}`
           : null,
+        prompt_answers: l.prompt_answers ?? [],
       }
     }),
+    discount_card: raw.discount_card
+      ? { ...raw.discount_card, discount_pct: String(raw.discount_card.discount_pct) }
+      : null,
     tenders: raw.tenders.map((t) => ({
       kind: tenderKindFromLabel(t.label),
       label: t.label,

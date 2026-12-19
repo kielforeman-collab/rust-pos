@@ -51,6 +51,24 @@ export interface SaleLineInput {
    * (decimal string, 10 = 10%), or `null` when none. A completed
    * sale with a pct > 0 records a price exception server-side. */
   manual_discount_pct: string | null
+  /** Item-prompt answers for this line (Wave 8 #28),
+   * collected by the till modal on add-to-cart. Required
+   * prompts block checkout server-side until answered. */
+  prompt_answers?: PromptAnswerInput[]
+}
+
+/** One item-prompt answer sent with a sale line (#28). */
+export interface PromptAnswerInput {
+  prompt_id: string
+  answer: string
+}
+
+/** An answered prompt as kept on a cart line: the answer
+ * plus the question snapshot for ticket display. */
+export interface CartPromptAnswer extends PromptAnswerInput {
+  text?: string
+  required?: boolean
+  group_name?: string | null
 }
 
 export interface TenderInput {
@@ -109,6 +127,10 @@ export interface SaleInput {
   required_by?: string | null
   /** Temporary per-order ship-to (Wave 7 #26). */
   ship_to?: ShipToAddress | null
+  /** Discount / loyalty card number scanned or typed at
+   * the till (Wave 8 #15). Pricing is min(level, promo,
+   * card); a bad card is rejected with a clear error. */
+  discount_card_number?: string | null
 }
 
 // --- Spiffs and commission (GET /pos/spiffs/*, /pos/commission/*) ----------
@@ -217,6 +239,8 @@ export interface PricePreviewLine {
    *  matrix/level price (migration 0030). */
   promotion_id?: string | null
   promotion_name?: string | null
+  /** The discount card set this line's price (#15). */
+  discount_card_applied?: boolean
 }
 
 export interface PricePreview {
@@ -226,6 +250,17 @@ export interface PricePreview {
   eco_fee_total: Money
   pos_fee_total: Money
   grand_total: Money
+  /** Valid tax-exempt cert (own or group, Wave 8 #23) zeroed tax. */
+  tax_exempt?: boolean
+  tax_exempt_cert?: string | null
+  /** Expired cert / retired group: tax applies, warn staff. */
+  tax_exempt_warning?: string | null
+  /** Discount card presented for this cart (#15), named
+   * whether or not it beat the level/promo price. */
+  discount_card_number?: string | null
+  discount_card_name?: string | null
+  discount_card_pct?: string | null
+  discount_card_applied?: boolean
 }
 
 export interface PaymentResult {
@@ -253,6 +288,13 @@ export interface CompletedSale {
   fulfilment_mode?: string | null
   required_by?: string | null
   fulfilment_state?: string | null
+  tax_exempt?: boolean
+  tax_exempt_warning?: string | null
+  /** Discount card that set a line's price (#15). */
+  discount_card_number?: string | null
+  discount_card_name?: string | null
+  discount_card_pct?: string | null
+  discount_card_applied?: boolean
 }
 
 /** One open fulfilment-queue row (Wave 7 #21/#26). */
@@ -302,6 +344,88 @@ export interface ReturnReasonCode {
   active: boolean
   sort_order: number
   created_at: string
+}
+
+/** One tax-exempt group (Wave 8 #23, migration 0036). */
+export interface TaxExemptGroup {
+  id: string
+  org_id: string
+  name: string
+  cert_number: string
+  expires_on: string | null
+  active: boolean
+  created_at: string
+  member_count: number
+}
+
+/** A customer's resolved exemption (own override vs group). */
+export interface EffectiveTaxExemption {
+  customer_id: string | null
+  group_id: string | null
+  group_name: string | null
+  source: 'customer' | 'group' | 'none'
+  cert_number: string | null
+  expires_on: string | null
+  exempt: boolean
+  expired: boolean
+  group_inactive: boolean
+}
+
+/** One discount / loyalty card (Wave 8 #15, migration 0037). */
+export interface DiscountCard {
+  id: string
+  org_id: string
+  number: string
+  name: string | null
+  /** Percent off the entered unit price (10 = 10% off). */
+  discount_pct: string
+  customer_id: string | null
+  active: boolean
+  expires_on: string | null
+  created_at: string
+}
+
+/** A prompt that applies to a product (till modal, #28). */
+export interface ApplicableItemPrompt {
+  id: string
+  group_id: string
+  group_name: string
+  text: string
+  required: boolean
+  sort_order: number
+}
+
+/** One prompt definition inside a group (#28). */
+export interface ItemPrompt {
+  id: string
+  org_id: string
+  group_id: string
+  text: string
+  required: boolean
+  sort_order: number
+  active: boolean
+  created_at: string
+}
+
+/** A group assigned to a product or a category (#28). */
+export interface PromptAssignment {
+  id: string
+  org_id: string
+  group_id: string
+  product_id: string | null
+  category: string | null
+  created_at: string
+}
+
+/** Prompt group with prompts + assignments (admin, #28). */
+export interface PromptGroupView {
+  id: string
+  org_id: string
+  name: string
+  active: boolean
+  created_at: string
+  prompts: ItemPrompt[]
+  assignments: PromptAssignment[]
 }
 
 export interface TillSession {
@@ -561,6 +685,7 @@ export interface CustomerSearchResult {
   price_level_id: string | null
   tax_exempt_cert?: string | null
   tax_exempt_expires?: string | null
+  tax_exempt_group_id?: string | null
   charge_enabled: boolean
   credit_limit: Money
   payment_terms: string | null
@@ -591,6 +716,7 @@ export interface CustomerInputPayload {
   price_level_id?: string | null
   tax_exempt_cert?: string | null
   tax_exempt_expires?: string | null
+  tax_exempt_group_id?: string | null
   require_po_number?: boolean
   require_job_name?: boolean
   charge_enabled?: boolean
@@ -626,6 +752,14 @@ export interface CustomerTransactionLine {
   amount?: Money
   size_label?: string | null
   tint?: string | null
+  /** Item-prompt answers on this line (#28). */
+  prompt_answers?: {
+    prompt_id?: string | null
+    group_name?: string | null
+    text: string
+    required: boolean
+    answer: string
+  }[]
 }
 
 export interface CustomerTransaction {
@@ -650,6 +784,14 @@ export interface InvoiceLine {
   amount: Money
   size_label?: string | null
   tint?: string | null
+  /** Item-prompt answers on this line (#28). */
+  prompt_answers?: {
+    prompt_id?: string | null
+    group_name?: string | null
+    text: string
+    required: boolean
+    answer: string
+  }[]
 }
 
 export interface InvoiceTender {
@@ -744,6 +886,13 @@ export interface InvoiceData {
     image_b64: string
   } | null
   lines: InvoiceLine[]
+  /** Discount card that applied to this sale (#15). */
+  discount_card?: {
+    number: string
+    name?: string | null
+    discount_pct: string
+    label: string
+  } | null
   tenders: InvoiceTender[]
   totals: InvoiceTotals
 }
@@ -808,6 +957,9 @@ export interface CartLine {
   sizeLabel?: string
   containerVolumeMl?: number | null
   tint?: TintInfo | null
+  /** Item-prompt answers collected for this line (#28).
+   * Answered lines are not re-prompted (holds included). */
+  promptAnswers?: CartPromptAnswer[]
 }
 
 export interface TenderRow {

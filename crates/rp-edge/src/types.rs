@@ -86,6 +86,27 @@ pub struct SaleLineInput {
     /// row for the line; `None` / zero records nothing.
     #[serde(default)]
     pub manual_discount_pct: Option<Decimal>,
+    /// Item-prompt answers for this line (Wave 8 #28),
+    /// collected by the till modal on add-to-cart. Checkout
+    /// validates them against the prompts that apply to the
+    /// product (required prompts block completion) and
+    /// snapshots the answered ones onto the line's
+    /// `prompts_json`. Holds carry them in the parked sale
+    /// payload, so a resumed hold does not re-prompt answered
+    /// lines. Empty (the serde default) = no answers yet.
+    #[serde(default)]
+    pub prompt_answers: Vec<PromptAnswerInput>,
+}
+
+/// One item-prompt answer as entered at the till (Wave 8
+/// #28). The prompt text/group are not sent — the server
+/// resolves them from `prompt_id` and snapshots them with
+/// the answer, so a later prompt edit never rewrites what
+/// was asked on a past sale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptAnswerInput {
+    pub prompt_id: Uuid,
+    pub answer: String,
 }
 
 /// One tender as entered at the counter. `amount = None` means "the
@@ -165,6 +186,15 @@ pub struct SaleInput {
     /// billing on the invoice / AR is untouched.
     #[serde(default)]
     pub ship_to: Option<rp_db::ShipToAddress>,
+    /// Discount / loyalty card number scanned or typed at
+    /// the till (Wave 8 #15). `None` / blank = no card. An
+    /// unknown, inactive, expired or other-customer card is
+    /// rejected with a clear error at preview / checkout /
+    /// quote / layaway — never silently ignored. Pricing is
+    /// `min(level, promo, card)`: never stacked, never
+    /// raised, and never a #18 price exception.
+    #[serde(default)]
+    pub discount_card_number: Option<String>,
 }
 
 /// One returned line: a quantity of a product from the original sale.
@@ -204,6 +234,29 @@ pub struct CompletedSale {
     /// `open` (queued) | `fulfilled` (take-now, or marked).
     #[serde(default)]
     pub fulfilment_state: Option<String>,
+    /// True when a valid tax-exempt cert (own or group,
+    /// Wave 8 #23) zeroed this sale's tax.
+    #[serde(default)]
+    pub tax_exempt: bool,
+    /// Till warning when tax applied despite a cert on file
+    /// (expired cert / retired group); `None` otherwise.
+    #[serde(default)]
+    pub tax_exempt_warning: Option<String>,
+    /// Discount card that set at least one line's price
+    /// (Wave 8 #15), named for the till/invoice; `None`
+    /// when no card was presented or the level/promo price
+    /// beat the card on every line. Always `None` on
+    /// returns (original price stands).
+    #[serde(default)]
+    pub discount_card_number: Option<String>,
+    #[serde(default)]
+    pub discount_card_name: Option<String>,
+    #[serde(default)]
+    pub discount_card_pct: Option<Decimal>,
+    /// True when the card candidate was the lowest price on
+    /// at least one line.
+    #[serde(default)]
+    pub discount_card_applied: bool,
 }
 
 /// One priced line in a [`PricePreview`].
@@ -222,6 +275,11 @@ pub struct PricePreviewLine {
     pub promotion_id: Option<Uuid>,
     #[serde(default)]
     pub promotion_name: Option<String>,
+    /// True when the discount-card candidate set this
+    /// line's price (Wave 8 #15; mutually exclusive with a
+    /// promotion naming the line — the lowest wins).
+    #[serde(default)]
+    pub discount_card_applied: bool,
 }
 
 /// Totals for a cart, computed without persisting anything.
@@ -233,6 +291,29 @@ pub struct PricePreview {
     pub eco_fee_total: Money,
     pub pos_fee_total: Money,
     pub grand_total: Money,
+    /// True when a valid tax-exempt cert (own or group,
+    /// Wave 8 #23) zeroed the tax.
+    #[serde(default)]
+    pub tax_exempt: bool,
+    /// Effective cert number when one is on file (own or
+    /// inherited), for the till's exempt badge.
+    #[serde(default)]
+    pub tax_exempt_cert: Option<String>,
+    /// Till warning when tax applies despite a cert on file
+    /// (expired cert / retired group); `None` otherwise.
+    #[serde(default)]
+    pub tax_exempt_warning: Option<String>,
+    /// Discount card presented for this cart (Wave 8 #15),
+    /// named whether or not it beat the level/promo price;
+    /// `discount_card_applied` says if it set any line.
+    #[serde(default)]
+    pub discount_card_number: Option<String>,
+    #[serde(default)]
+    pub discount_card_name: Option<String>,
+    #[serde(default)]
+    pub discount_card_pct: Option<Decimal>,
+    #[serde(default)]
+    pub discount_card_applied: bool,
 }
 
 /// Till close report. `gross_sales` / `tax_total` cover completed
