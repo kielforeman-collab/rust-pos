@@ -28,8 +28,8 @@ use uuid::Uuid;
 use crate::error::SyncError;
 use crate::outbox::{DeltaBatch, OutboxEntry};
 use crate::reference::{
-    ReferenceSnapshot, ReferenceSource, parse_customer_snapshot, parse_product_snapshot,
-    snapshot_version,
+    REFERENCE_TYPES, ReferenceSnapshot, ReferenceSource, parse_merge_log_snapshot,
+    snapshot_version, valid_reference_payload,
 };
 use crate::resolve;
 
@@ -120,6 +120,12 @@ struct MemoryHqInner {
     /// `reference_audit`, never silently overwritten.
     customers: HashMap<Uuid, (DateTime<Utc>, serde_json::Value)>,
     products: HashMap<Uuid, (DateTime<Utc>, serde_json::Value)>,
+    /// Generic reference rows by aggregate type, then id:
+    /// `(version, full-row payload)` — tax-exempt groups,
+    /// discount cards, prompt groups/prompts/assignments
+    /// (tombstones included), email sent log, merge_log.
+    /// Same newest-wins + loser-audit rule as customers.
+    generic: HashMap<String, HashMap<Uuid, (DateTime<Utc>, serde_json::Value)>>,
     /// Loser audit for reference resolutions (what was superseded
     /// and by which version) — the in-memory counterpart of HQ's
     /// `sync_conflicts` rows.
@@ -201,6 +207,22 @@ impl MemoryHq {
             .cloned()
     }
 
+    /// The stored generic reference snapshot for one aggregate
+    /// type + id, if applied (`(version, payload)`).
+    pub fn reference_generic(
+        &self,
+        aggregate_type: &str,
+        id: Uuid,
+    ) -> Option<(DateTime<Utc>, serde_json::Value)> {
+        self.inner
+            .lock()
+            .expect("memory hq lock")
+            .generic
+            .get(aggregate_type)
+            .and_then(|map| map.get(&id))
+            .cloned()
+    }
+
     /// Loser audit for reference resolutions (rule 3): what was
     /// superseded, and by which version. Never empty when a
     /// same-id/different-content reference entry lost.
@@ -228,32 +250,222 @@ fn payload_decimal(payload: &serde_json::Value, key: &str) -> Option<Decimal> {
     }
 }
 
-/// Rule 3, in-memory edition: apply one `customer` / `product`
-/// reference entry. The entry is always resolved (marked applied
-/// and counted) — the resolution is deterministic, so unlike a
-/// conflicting transaction it never stays pending — but the losing
+/// Known merge mapping for one kind (`duplicate -> survivor`)
+/// from stored `merge_log` payloads and stamped
+/// customer/product snapshots.
+fn known_merges(inner: &MemoryHqInner, kind: &str) -> HashMap<Uuid, Uuid> {
+    let mut map = HashMap::new();
+    if let Some(logs) = inner.generic.get("merge_log") {
+        for (_, payload) in logs.values() {
+            if payload.get("kind").and_then(|v| v.as_str()) == Some(kind)
+                && let (Some(duplicate), Some(survivor)) = (
+                    payload_uuid(payload, "duplicate_id"),
+                    payload_uuid(payload, "survivor_id"),
+                )
+            {
+                map.insert(duplicate, survivor);
+            }
+        }
+    }
+    let rows = if kind == "customer" {
+        &inner.customers
+    } else {
+        &inner.products
+    };
+    for (id, (_, payload)) in rows {
+        if let Some(survivor) = payload_uuid(payload, "merged_into") {
+            map.entry(*id).or_insert(survivor);
+        }
+    }
+    map
+}
+
+/// Follow the known `merged_into` chain for `id` to the final
+/// survivor (itself when live/unknown; a cycle stops at the
+/// last unvisited id).
+fn resolve_known(inner: &MemoryHqInner, kind: &str, id: Uuid) -> Uuid {
+    let map = known_merges(inner, kind);
+    let mut current = id;
+    let mut visited = HashSet::new();
+    while let Some(next) = map.get(&current) {
+        if !visited.insert(current) {
+            break;
+        }
+        current = *next;
+    }
+    current
+}
+
+/// Rule 4, in-memory edition: rewrite a transaction payload's
+/// merged-away customer / product line ids to their survivors.
+/// Returns the repoint notes for the audit list.
+fn repoint_transaction_payload(
+    inner: &MemoryHqInner,
+    payload: &mut serde_json::Value,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(customer_id) = payload_uuid(payload, "customer_id") {
+        let survivor = resolve_known(inner, "customer", customer_id);
+        if survivor != customer_id {
+            payload["customer_id"] = serde_json::Value::String(survivor.to_string());
+            notes.push(format!("customer {customer_id} -> {survivor}"));
+        }
+    }
+    if let Some(lines) = payload.get_mut("lines").and_then(|v| v.as_array_mut()) {
+        for line in lines.iter_mut() {
+            if let Some(product_id) = payload_uuid(line, "product_id") {
+                let survivor = resolve_known(inner, "product", product_id);
+                if survivor != product_id {
+                    line["product_id"] = serde_json::Value::String(survivor.to_string());
+                    notes.push(format!("product {product_id} -> {survivor}"));
+                }
+            }
+        }
+    }
+    notes
+}
+
+/// Apply a `merge_log` entry in memory: record the log row,
+/// stamp the duplicate snapshot (when held), move ledger
+/// balances and rewrite stored transactions to the effective
+/// survivor. Unlike the DB HQ, a survivor/duplicate snapshot
+/// missing from memory is not a conflict — there are no rows
+/// to repoint here, the log itself is the record, and the
+/// receiving edge enforces missing-row conflicts on pull. A
+/// duplicate already known merged into a *different* survivor
+/// is a conflict: recorded, not applied, never overwritten
+/// (the DB HQ handling).
+fn apply_merge_log_entry(inner: &mut MemoryHqInner, entry: &OutboxEntry, report: &mut ApplyReport) {
+    let Some(remote) = parse_merge_log_snapshot(&entry.payload) else {
+        inner.applied_entry_ids.insert(entry.id);
+        report.applied += 1;
+        report.applied_ids.push(entry.id);
+        return;
+    };
+    let kind = remote.kind.as_str();
+    let known = known_merges(inner, kind);
+    let same_log_different_merge = inner
+        .generic
+        .get("merge_log")
+        .and_then(|map| map.get(&remote.id))
+        .is_some_and(|(_, payload)| {
+            parse_merge_log_snapshot(payload).is_some_and(|stored| {
+                stored.org_id != remote.org_id
+                    || stored.kind != remote.kind
+                    || stored.survivor_id != remote.survivor_id
+                    || stored.duplicate_id != remote.duplicate_id
+            })
+        });
+    if same_log_different_merge
+        || known
+            .get(&remote.duplicate_id)
+            .is_some_and(|into| *into != remote.survivor_id)
+    {
+        let msg = format!(
+            "merge_log {} duplicate {} {} already merged into a different survivor; never overwritten",
+            remote.id, kind, remote.duplicate_id
+        );
+        if !inner.conflicts.contains(&msg) {
+            inner.conflicts.push(msg);
+        }
+        report.conflicts += 1;
+        report.conflict_ids.push(entry.id);
+        return;
+    }
+    let version = snapshot_version(&entry.payload).unwrap_or(entry.created_at);
+    inner
+        .generic
+        .entry("merge_log".to_string())
+        .or_default()
+        .entry(remote.id)
+        .or_insert((version, entry.payload.clone()));
+    // Effective survivor: end of the recorded survivor's own
+    // chain (the new log is in the map, so resolve from the
+    // duplicate and from the survivor agree).
+    let effective = resolve_known(inner, kind, remote.survivor_id);
+    // Stamp the duplicate snapshot when held.
+    let rows = if kind == "customer" {
+        &mut inner.customers
+    } else {
+        &mut inner.products
+    };
+    if let Some((_, payload)) = rows.get_mut(&remote.duplicate_id) {
+        payload["merged_into"] = serde_json::Value::String(remote.survivor_id.to_string());
+        payload["merged_at"] = serde_json::Value::String(remote.created_at.to_rfc3339());
+        if kind == "customer" {
+            payload["charge_enabled"] = serde_json::Value::Bool(false);
+            payload["portal_enabled"] = serde_json::Value::Bool(false);
+        } else {
+            payload["is_active"] = serde_json::Value::Bool(false);
+        }
+    }
+    // Move ledger balances duplicate -> effective survivor.
+    let balances = if kind == "customer" {
+        &mut inner.ar
+    } else {
+        &mut inner.inventory
+    };
+    if effective != remote.duplicate_id
+        && let Some(balance) = balances.remove(&remote.duplicate_id)
+    {
+        *balances.entry(effective).or_default() += balance;
+    }
+    // Rewrite stored transactions naming the duplicate.
+    for payload in inner.transactions.values_mut() {
+        if kind == "customer" && payload_uuid(payload, "customer_id") == Some(remote.duplicate_id) {
+            payload["customer_id"] = serde_json::Value::String(effective.to_string());
+        }
+        if kind == "product"
+            && let Some(lines) = payload.get_mut("lines").and_then(|v| v.as_array_mut())
+        {
+            for line in lines.iter_mut() {
+                if payload_uuid(line, "product_id") == Some(remote.duplicate_id) {
+                    line["product_id"] = serde_json::Value::String(effective.to_string());
+                }
+            }
+        }
+    }
+    inner.reference_audit.push(format!(
+        "merge_log {} applied: {} {} -> {} (effective survivor {})",
+        remote.id, kind, remote.duplicate_id, remote.survivor_id, effective
+    ));
+    inner.applied_entry_ids.insert(entry.id);
+    report.applied += 1;
+    report.applied_ids.push(entry.id);
+}
+
+/// Rule 3, in-memory edition: apply one reference entry
+/// (customer, product, or a generic table row). The entry is
+/// always resolved (marked applied and counted) — the
+/// resolution is deterministic, so unlike a conflicting
+/// transaction it never stays pending — but the losing
 /// version is always recorded in `reference_audit` first. The
 /// caller (`apply_batch_inner`) `continue`s after this call, so
 /// this function owns the applied-marking. An unparseable payload
 /// is recorded applied and skipped (the `MemoryHq` convention for
-/// unparseable transaction payloads).
+/// unparseable transaction payloads). `merge_log` entries go
+/// through [`apply_merge_log_entry`].
 fn apply_reference_entry(inner: &mut MemoryHqInner, entry: &OutboxEntry, report: &mut ApplyReport) {
-    let valid = match entry.aggregate_type.as_str() {
-        "customer" => parse_customer_snapshot(&entry.payload).is_some(),
-        "product" => parse_product_snapshot(&entry.payload).is_some(),
-        _ => false,
-    };
+    if entry.aggregate_type == "merge_log"
+        && valid_reference_payload(&entry.aggregate_type, &entry.payload, entry.aggregate_id)
+    {
+        apply_merge_log_entry(inner, entry, report);
+        return;
+    }
+    let valid = valid_reference_payload(&entry.aggregate_type, &entry.payload, entry.aggregate_id);
     let version = snapshot_version(&entry.payload).unwrap_or(entry.created_at);
     if valid {
-        let map = if entry.aggregate_type == "customer" {
-            &mut inner.customers
-        } else {
-            &mut inner.products
+        let stored = match entry.aggregate_type.as_str() {
+            "customer" => inner.customers.get(&entry.aggregate_id).cloned(),
+            "product" => inner.products.get(&entry.aggregate_id).cloned(),
+            _ => inner
+                .generic
+                .get(&entry.aggregate_type)
+                .and_then(|map| map.get(&entry.aggregate_id))
+                .cloned(),
         };
-        match map.get(&entry.aggregate_id) {
-            None => {
-                map.insert(entry.aggregate_id, (version, entry.payload.clone()));
-            }
+        let winner = match &stored {
+            None => true,
             Some((stored_version, stored_payload)) => {
                 if version < *stored_version {
                     inner.reference_audit.push(format!(
@@ -263,6 +475,7 @@ fn apply_reference_entry(inner: &mut MemoryHqInner, entry: &OutboxEntry, report:
                         version.to_rfc3339(),
                         stored_version.to_rfc3339()
                     ));
+                    false
                 } else {
                     if stored_payload != &entry.payload {
                         inner.reference_audit.push(format!(
@@ -273,7 +486,28 @@ fn apply_reference_entry(inner: &mut MemoryHqInner, entry: &OutboxEntry, report:
                             version.to_rfc3339()
                         ));
                     }
-                    map.insert(entry.aggregate_id, (version, entry.payload.clone()));
+                    true
+                }
+            }
+        };
+        if winner {
+            match entry.aggregate_type.as_str() {
+                "customer" => {
+                    inner
+                        .customers
+                        .insert(entry.aggregate_id, (version, entry.payload.clone()));
+                }
+                "product" => {
+                    inner
+                        .products
+                        .insert(entry.aggregate_id, (version, entry.payload.clone()));
+                }
+                _ => {
+                    inner
+                        .generic
+                        .entry(entry.aggregate_type.clone())
+                        .or_default()
+                        .insert(entry.aggregate_id, (version, entry.payload.clone()));
                 }
             }
         }
@@ -294,16 +528,18 @@ impl ReferenceSource for MemoryHq {
     > {
         let aggregate_type = aggregate_type.to_string();
         Box::pin(async move {
-            if aggregate_type != "customer" && aggregate_type != "product" {
+            if !REFERENCE_TYPES.contains(&aggregate_type.as_str()) {
                 return Err(SyncError::InvalidPayload(format!(
-                    "unknown reference type {aggregate_type:?} (expected customer or product)"
+                    "unknown reference type {aggregate_type:?} (expected one of {})",
+                    REFERENCE_TYPES.join(", ")
                 )));
             }
             let inner = self.inner.lock().expect("memory hq lock");
-            let map = if aggregate_type == "customer" {
-                &inner.customers
-            } else {
-                &inner.products
+            let empty = HashMap::new();
+            let map = match aggregate_type.as_str() {
+                "customer" => &inner.customers,
+                "product" => &inner.products,
+                _ => inner.generic.get(&aggregate_type).unwrap_or(&empty),
             };
             let mut snapshots: Vec<ReferenceSnapshot> = map
                 .iter()
@@ -335,11 +571,26 @@ impl MemoryHq {
     async fn apply_batch_inner(&self, batch: &DeltaBatch) -> Result<ApplyReport, SyncError> {
         let mut inner = self.inner.lock().expect("memory hq lock");
         let mut report = ApplyReport::empty();
-        for entry in &batch.entries {
+        // merge_log entries apply after everything else in the
+        // batch (same rule as the DB HQ): the snapshots a merge
+        // names land before the merge stamps/repoints them.
+        let mut ordered: Vec<&OutboxEntry> = batch.entries.iter().collect();
+        ordered.sort_by_key(|entry| entry.aggregate_type == "merge_log");
+        for entry in ordered {
             if inner.applied_entry_ids.contains(&entry.id) {
                 report.duplicates += 1;
                 report.applied_ids.push(entry.id);
                 continue;
+            }
+            // Rule 4 (resolve.rs): a late transaction against a
+            // merged-away customer/product repoints to the
+            // survivor before the rule-2 comparison, so a re-send
+            // of the original payload is the same transaction,
+            // not a conflict. Totals are untouched.
+            let mut tx_payload = entry.payload.clone();
+            let mut tx_repoint_notes = Vec::new();
+            if entry.aggregate_type == "transaction" {
+                tx_repoint_notes = repoint_transaction_payload(&inner, &mut tx_payload);
             }
             // Rule 2 (resolve.rs): a transaction re-send with the same
             // id but different content is a conflict. The entry is
@@ -349,7 +600,7 @@ impl MemoryHq {
             // `applied_ids`, so the edge leaves it pending.
             if entry.aggregate_type == "transaction"
                 && let Some(existing) = inner.transactions.get(&entry.aggregate_id)
-                && resolve::check_transaction_conflict(existing, &entry.payload).is_err()
+                && resolve::check_transaction_conflict(existing, &tx_payload).is_err()
             {
                 let msg = format!(
                     "transaction {} re-sent with different content",
@@ -368,7 +619,17 @@ impl MemoryHq {
                         payload_uuid(&entry.payload, "product_id"),
                         payload_decimal(&entry.payload, "delta_on_hand"),
                     ) {
-                        *inner.inventory.entry(product_id).or_default() += delta;
+                        // Rule 4: late delta against a
+                        // merged-away product lands on the
+                        // survivor, amount unchanged.
+                        let survivor = resolve_known(&inner, "product", product_id);
+                        if survivor != product_id {
+                            inner.reference_audit.push(format!(
+                                "merge repointed late inventory_ledger {} product {product_id} -> {survivor}; entry applied, totals unchanged",
+                                entry.id
+                            ));
+                        }
+                        *inner.inventory.entry(survivor).or_default() += delta;
                     }
                 }
                 "ar_ledger" => {
@@ -376,20 +637,35 @@ impl MemoryHq {
                         payload_uuid(&entry.payload, "customer_id"),
                         payload_decimal(&entry.payload, "amount"),
                     ) {
-                        *inner.ar.entry(customer_id).or_default() += amount;
+                        let survivor = resolve_known(&inner, "customer", customer_id);
+                        if survivor != customer_id {
+                            inner.reference_audit.push(format!(
+                                "merge repointed late ar_ledger {} customer {customer_id} -> {survivor}; entry applied, totals unchanged",
+                                entry.id
+                            ));
+                        }
+                        *inner.ar.entry(survivor).or_default() += amount;
                     }
                 }
                 "transaction" => {
-                    inner
-                        .transactions
-                        .insert(entry.aggregate_id, entry.payload.clone());
+                    if !tx_repoint_notes.is_empty()
+                        && !inner.transactions.contains_key(&entry.aggregate_id)
+                    {
+                        inner.reference_audit.push(format!(
+                            "merge repointed late transaction {}: {}; entry applied, totals unchanged",
+                            entry.aggregate_id,
+                            tx_repoint_notes.join(", ")
+                        ));
+                    }
+                    inner.transactions.insert(entry.aggregate_id, tx_payload);
                 }
                 // Rule 3 (resolve.rs): reference rows resolve
                 // newest-version-wins with the loser audited — never
                 // silently overwritten, never quarantined (the
                 // resolution is deterministic, so the entry still
-                // counts applied).
-                "customer" | "product" => {
+                // counts applied). merge_log applies through the
+                // in-memory merge path instead.
+                aggregate_type if REFERENCE_TYPES.contains(&aggregate_type) => {
                     apply_reference_entry(&mut inner, entry, &mut report);
                     continue;
                 }

@@ -228,6 +228,15 @@ pub struct Product {
     #[serde(default)]
     pub source_metadata: Option<serde_json::Value>,
     pub is_active: bool,
+    /// Survivor this product was merged into (Wave 9 #12,
+    /// migration `0040`); `None` for a live product. Carried in
+    /// reference-snapshot sync so a merge propagates: a
+    /// merged-away product is rejected at the till on every node.
+    #[serde(default)]
+    pub merged_into: Option<Uuid>,
+    /// When the merge happened (migration `0040`).
+    #[serde(default)]
+    pub merged_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,6 +326,49 @@ pub struct Customer {
     pub postal_code: Option<String>,
     /// Free-form account notes shown on the customer screen (migration `0019`).
     pub notes: Option<String>,
+    /// Saved ship-to name (Wave 7 #26, migration `0035`):
+    /// the customer's usual delivery destination, distinct
+    /// from the billing address above. Carried in
+    /// reference-snapshot sync.
+    #[serde(default)]
+    pub ship_to_name: Option<String>,
+    /// Saved ship-to address line 1 (migration `0035`).
+    #[serde(default)]
+    pub ship_to_address_line1: Option<String>,
+    /// Saved ship-to address line 2 (migration `0035`).
+    #[serde(default)]
+    pub ship_to_address_line2: Option<String>,
+    /// Saved ship-to city (migration `0035`).
+    #[serde(default)]
+    pub ship_to_city: Option<String>,
+    /// Saved ship-to province / state (migration `0035`).
+    #[serde(default)]
+    pub ship_to_province: Option<String>,
+    /// Saved ship-to postal / ZIP code (migration `0035`).
+    #[serde(default)]
+    pub ship_to_postal_code: Option<String>,
+    /// Saved ship-to phone (migration `0035`).
+    #[serde(default)]
+    pub ship_to_phone: Option<String>,
+    /// Saved ship-to delivery instructions (migration `0035`).
+    #[serde(default)]
+    pub ship_to_instructions: Option<String>,
+    /// Tax-exempt group membership (Wave 8 #23, migration
+    /// `0036`): one group per customer, `None` = no group.
+    /// Carried in reference-snapshot sync (the group row
+    /// itself syncs as its own reference type).
+    #[serde(default)]
+    pub tax_exempt_group_id: Option<Uuid>,
+    /// Survivor this customer was merged into (Wave 9 #12,
+    /// migration `0040`); `None` for a live customer. Carried
+    /// in reference-snapshot sync so a merge propagates: a
+    /// merged-away customer is rejected at the till on every
+    /// node.
+    #[serde(default)]
+    pub merged_into: Option<Uuid>,
+    /// When the merge happened (migration `0040`).
+    #[serde(default)]
+    pub merged_at: Option<DateTime<Utc>>,
 }
 
 /// One row of `customer_jobs` (spec §5.4): a job sub-ledger under

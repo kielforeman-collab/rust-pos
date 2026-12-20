@@ -187,6 +187,8 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
             size_code: None,
             source_metadata: None,
             is_active: true,
+            merged_into: None,
+            merged_at: None,
         },
     )
     .await

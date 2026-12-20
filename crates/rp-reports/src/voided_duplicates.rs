@@ -611,6 +611,17 @@ mod tests {
                 province: None,
                 postal_code: None,
                 notes: None,
+                ship_to_name: None,
+                ship_to_address_line1: None,
+                ship_to_address_line2: None,
+                ship_to_city: None,
+                ship_to_province: None,
+                ship_to_postal_code: None,
+                ship_to_phone: None,
+                ship_to_instructions: None,
+                tax_exempt_group_id: None,
+                merged_into: None,
+                merged_at: None,
             },
         )
         .await

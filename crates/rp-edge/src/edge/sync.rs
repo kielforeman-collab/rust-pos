@@ -1,8 +1,10 @@
 //! Outbox drain, remote/in-memory HQ sync, and sync state reporting.
 //!
-//! Bidirectional reference sync (post-v1.2.9, roadmap item 5):
-//! [`Edge::sync_bidirectional`] runs the full cycle — sweep local
-//! customer/product edits into the outbox, push the outbox to HQ,
+//! Bidirectional reference sync (post-v1.2.9, roadmap item 5;
+//! merge-sync propagation): [`Edge::sync_bidirectional`] runs
+//! the full cycle — sweep local reference edits (customers,
+//! products, tax-exempt groups, discount cards, item prompts,
+//! email sent log, merge_log) into the outbox, push it to HQ,
 //! then pull HQ's reference snapshots and apply them locally with
 //! the conflict-safe rule in `rp_sync::reference`. The live
 //! `/pos/sync/run` path ([`Edge::sync_now_with_configured_hq`])
@@ -88,7 +90,7 @@ impl Edge {
     /// this as 503).
     ///
     /// Against a remote HQ this runs the full bidirectional cycle
-    /// ([`Edge::sync_bidirectional`]): local customer/product edits
+    /// ([`Edge::sync_bidirectional`]): local reference edits
     /// are swept into the outbox, pushed, and HQ's reference
     /// snapshots are pulled and applied — so one sync run replicates
     /// in both directions. Against the in-process sink it runs the
@@ -117,13 +119,16 @@ impl Edge {
     /// tests pair two `MemoryHq`s or one `MemoryHq` with itself):
     ///
     /// 1. **Sweep** — enqueue reference outbox entries for local
-    ///    customer/product rows changed since their last-enqueued
+    ///    reference rows changed since their last-enqueued
     ///    snapshot ([`rp_sync::enqueue_reference_changes`]).
     /// 2. **Push** — drain the outbox to the sink
     ///    ([`Edge::sync_now`]); only ids the sink resolves are
     ///    marked synced, conflicts quarantine to dead-letters.
-    /// 3. **Pull** — fetch HQ's `customer` / `product` snapshots
-    ///    and apply them locally
+    /// 3. **Pull** — fetch HQ's reference snapshots in
+    ///    [`rp_sync::REFERENCE_TYPES`] order (groups/cards/
+    ///    prompts, customers/products, email log, `merge_log`
+    ///    last so a merge applies after the rows it names) and
+    ///    apply them locally
     ///    ([`rp_sync::apply_reference_pull`]): missing rows are
     ///    inserted, identical rows skipped, dirty local rows
     ///    (unpushed edits) are never overwritten, and a clean row
@@ -148,7 +153,7 @@ impl Edge {
         .await?;
         let push = self.sync_now(sink).await?;
         let mut pull = rp_sync::PullReport::empty();
-        for aggregate_type in ["customer", "product"] {
+        for aggregate_type in rp_sync::REFERENCE_TYPES {
             let snapshots = source.list_reference(aggregate_type).await?;
             let part = rp_sync::apply_reference_pull(
                 &self.pool,

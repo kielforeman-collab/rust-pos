@@ -114,6 +114,8 @@ async fn test_edge() -> Edge {
             is_active: true,
             map: None,
             msrp: None,
+            merged_into: None,
+            merged_at: None,
         },
     )
     .await

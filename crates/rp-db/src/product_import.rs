@@ -461,6 +461,8 @@ pub async fn import_products_with_options(
                     size_code: non_empty_owned(&validated.size),
                     source_metadata: validated.source_metadata.clone(),
                     is_active: true,
+                    merged_into: None,
+                    merged_at: None,
                 };
                 let pid = product.id;
                 let uom = product.base_uom.clone();
@@ -705,6 +707,8 @@ pub async fn create_single_product(
         size_code: None,
         source_metadata: None,
         is_active: req.is_active,
+        merged_into: None,
+        merged_at: None,
     };
     let pid = product.id;
     insert_product(pool, &product).await?;

@@ -129,6 +129,8 @@ async fn seed_product(edge: &Edge, spec: SeedSpec<'_>) -> Uuid {
             is_active: true,
             map: None,
             msrp: None,
+            merged_into: None,
+            merged_at: None,
         },
     )
     .await

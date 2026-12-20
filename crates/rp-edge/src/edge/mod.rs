@@ -917,6 +917,8 @@ pub(crate) mod test_support {
             is_active: true,
             map: None,
             msrp: None,
+            merged_into: None,
+            merged_at: None,
         };
         rp_db::insert_product(edge.pool(), &product).await.unwrap();
         product_id

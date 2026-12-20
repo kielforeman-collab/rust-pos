@@ -105,6 +105,8 @@ async fn store_and_product_round_trip_with_exact_money() {
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     };
     rp_db::insert_product(&pool, &product).await.unwrap();
     let back = rp_db::get_product_by_sku(&pool, org.id, "BM-REGAL-1G")
@@ -155,6 +157,8 @@ async fn color_and_tint_formula_round_trip() {
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     };
     rp_db::insert_product(&pool, &product).await.unwrap();
 
@@ -294,6 +298,17 @@ async fn ar_ledger_balance_is_derived_from_append_only_rows() {
         province: None,
         postal_code: None,
         notes: None,
+        ship_to_name: None,
+        ship_to_address_line1: None,
+        ship_to_address_line2: None,
+        ship_to_city: None,
+        ship_to_province: None,
+        ship_to_postal_code: None,
+        ship_to_phone: None,
+        ship_to_instructions: None,
+        tax_exempt_group_id: None,
+        merged_into: None,
+        merged_at: None,
     };
     rp_db::insert_customer(&pool, &customer).await.unwrap();
     let back = rp_db::get_customer_by_account(&pool, org.id, "C-1001")

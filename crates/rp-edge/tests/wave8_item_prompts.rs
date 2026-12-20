@@ -65,6 +65,8 @@ fn product(id: u128, sku: &str, name: &str, category: &str) -> Product {
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 
