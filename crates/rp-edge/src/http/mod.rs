@@ -32,6 +32,12 @@
 //! * `GET /admin/audit-logs?actor_user_id=&action=&entity_type=&entity_id=&from=&to=&limit=`
 //!   — user log / audit trail viewer (Wave 6 #22; Admin only,
 //!   `SystemAdmin`; Cashier/Manager 403)
+//! * `POST /admin/merge/customers/preview` + `POST
+//!   /admin/merge/customers` — merge a duplicate customer into a
+//!   survivor (Wave 9 #12; Admin only, `SystemAdmin`; preview
+//!   exact counts/totals, execute one transaction, audited)
+//! * `POST /admin/merge/products/preview` + `POST
+//!   /admin/merge/products` — same for inventory/products
 //! * `GET /admin/backups` + `POST /admin/backups` — list / take a
 //!   local SQLite backup (Admin only; `SystemAdmin`)
 //! * `POST /admin/backups/{name}/restore` — stage a backup for the
@@ -376,6 +382,7 @@ mod fulfilment;
 mod hardware;
 mod inventory;
 mod item_prompts;
+mod merge;
 mod order_deposits;
 mod portal;
 mod pos;
@@ -490,6 +497,7 @@ use item_prompts::{
     applicable_item_prompts, create_item_prompt, create_prompt_assignment, create_prompt_group,
     delete_prompt_assignment, list_prompt_groups, update_item_prompt, update_prompt_group,
 };
+use merge::{merge_customers, merge_products, preview_customer_merge, preview_product_merge};
 use order_deposits::{
     apply_order_deposit, get_order_deposit_reconciliation, list_open_orders_with_deposits,
     list_order_deposit_ledger, list_order_deposits, refund_order_deposit, take_order_deposit,
@@ -1049,6 +1057,20 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
             Permission::ArView,
         ])));
 
+    // Merge customers / inventory (Wave 9 #12): Admin only
+    // (`SystemAdmin`, like backups + the audit viewer — a merge
+    // rewrites historical ledger references). Manager and
+    // Cashier get 403 on preview and execute alike.
+    let merge_routes = Router::new()
+        .route(
+            "/admin/merge/customers/preview",
+            post(preview_customer_merge),
+        )
+        .route("/admin/merge/customers", post(merge_customers))
+        .route("/admin/merge/products/preview", post(preview_product_merge))
+        .route("/admin/merge/products", post(merge_products))
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::SystemAdmin])));
+
     let pricing_routes = Router::new()
         .route("/pos/reports/low-stock/thresholds", post(set_thresholds))
         .route("/pricing/rules", get(list_pricing_rules).post(bulk_pricing))
@@ -1390,6 +1412,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(discount_card_routes)
         .merge(item_prompt_routes)
         .merge(email_routes)
+        .merge(merge_routes)
         .merge(product_import_routes)
         .merge(inventory_view_routes)
         .merge(inventory_history_routes)

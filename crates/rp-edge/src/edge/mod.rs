@@ -624,6 +624,7 @@ impl Edge {
     /// Totals for a cart without persisting anything.
     pub async fn price_preview(&self, input: &SaleInput) -> Result<PricePreview, EdgeError> {
         self.validate_lines(&input.lines)?;
+        self.ensure_sale_not_merged(input).await?;
         let ctx = PricingContext::load(
             &self.pool,
             self.config.org_id,
@@ -697,6 +698,16 @@ impl Edge {
             discount_card_pct: priced.discount_card.as_ref().map(|c| c.discount_pct),
             discount_card_applied: priced.discount_card_applied,
         })
+    }
+
+    /// Wave 9 #12 merged-away guard: a sale naming a merged
+    /// customer or a merged product line is rejected before
+    /// pricing / authorization, naming the survivor to use.
+    pub(crate) async fn ensure_sale_not_merged(&self, input: &SaleInput) -> Result<(), EdgeError> {
+        rp_db::ensure_customer_not_merged(&self.pool, input.customer_id).await?;
+        let product_ids: Vec<Uuid> = input.lines.iter().map(|line| line.product_id).collect();
+        rp_db::ensure_products_not_merged(&self.pool, &product_ids).await?;
+        Ok(())
     }
 
     fn validate_lines(&self, lines: &[SaleLineInput]) -> Result<(), EdgeError> {

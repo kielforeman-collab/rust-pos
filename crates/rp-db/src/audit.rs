@@ -61,6 +61,12 @@ pub mod action {
     /// A send-queued run over the email sent log (Wave 8
     /// #19); the after-json records the run summary counts.
     pub const EMAIL_SEND_QUEUED: &str = "email_send_queued";
+    /// A duplicate customer folded into a survivor (Wave 9
+    /// #12); entity is the survivor, before/after JSON name
+    /// both sides and the exact moved counts.
+    pub const CUSTOMER_MERGE: &str = "customer_merge";
+    /// A duplicate product folded into a survivor (Wave 9 #12).
+    pub const PRODUCT_MERGE: &str = "product_merge";
 }
 
 /// One audit row to append. `id` and `created_at` are minted by

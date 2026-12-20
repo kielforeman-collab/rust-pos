@@ -188,6 +188,7 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
         self.validate_lines(&input.lines)?;
+        self.ensure_sale_not_merged(&input).await?;
         if input.tenders.is_empty() {
             return Err(EdgeError::InvalidInput("sale has no tenders".to_string()));
         }

@@ -52,6 +52,8 @@ import type {
   TaxExemptGroup,
   EffectiveTaxExemption,
   DiscountCard,
+  MergeOutcome,
+  MergePreview,
   ApplicableItemPrompt,
   ItemPrompt,
   PromptAssignment,
@@ -375,6 +377,31 @@ export async function updateDiscountCard(
   },
 ): Promise<DiscountCard> {
   return http(`/admin/discount-cards/${id}`, input)
+}
+
+/** Merge preview (Wave 9 #12, Admin only): exact per-table
+ * counts + totals, no writes. */
+export async function previewMerge(
+  kind: 'customers' | 'products',
+  survivorId: string,
+  duplicateId: string,
+): Promise<MergePreview> {
+  return http(`/admin/merge/${kind}/preview`, {
+    survivor_id: survivorId,
+    duplicate_id: duplicateId,
+  })
+}
+
+/** Execute a merge (Wave 9 #12, Admin only, one transaction). */
+export async function executeMerge(
+  kind: 'customers' | 'products',
+  survivorId: string,
+  duplicateId: string,
+): Promise<MergeOutcome> {
+  return http(`/admin/merge/${kind}`, {
+    survivor_id: survivorId,
+    duplicate_id: duplicateId,
+  })
 }
 
 /** Prompts applying to one product — till modal (#28). */

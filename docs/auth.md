@@ -365,6 +365,7 @@ customers' AR summaries through the unscoped staff AR routes).
 | `POST /scheduling/templates`, `/scheduling/shifts`, `/scheduling/shifts/{id}/status` | `SchedulingManage` | Manager/Admin only |
 | `GET /pos/sync/dead-letters`, `POST /pos/sync/dead-letters/{id}/requeue\|dismiss`, `GET /admin/store` | `SyncIngest` | Manager/Admin only — dead-letter queue triage (F8) and read-only store/tax profile |
 | `POST /admin/store` | `SystemAdmin` | Admin only — update store profile, currency, timezone, and tax/eco-fee jurisdiction |
+| `POST /admin/merge/customers/preview`, `POST /admin/merge/customers`, `POST /admin/merge/products/preview`, `POST /admin/merge/products` | `SystemAdmin` | Admin only — merge customers / merge inventory (Wave 9 #12); preview exact counts/totals, execute one transaction, actor is the session user |
 | `GET /admin/audit-logs` | `SystemAdmin` | Admin only — user log / audit trail viewer (Wave 6 #22), filterable by actor/action/entity/date range; choke points append rows with the session actor, never a body-supplied id |
 | `GET/POST /admin/users`, `POST /admin/users/{id}`, `POST /admin/users/{id}/revoke-sessions` | `UserManage` | Admin only — staff/portal account CRUD, password/PIN/badge rotation, session revocation (hashes never returned; self-deactivate/self-demote rejected) |
 | `GET/POST /admin/service-tokens`, `POST /admin/service-tokens/{id}/revoke` | `UserManage` | Admin only — issue, list (metadata only), and revoke store `rss_` sync tokens |
