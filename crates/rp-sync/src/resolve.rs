@@ -40,7 +40,32 @@
 ///    the payload — as the version: newest entry wins, equal
 ///    versions break toward the incoming record, and the loser is
 ///    kept in `sync_conflicts` (DB HQ) or the in-memory audit list
-///    (`MemoryHq`).)
+///    (`MemoryHq`). The generic reference tables (tax-exempt
+///    groups, discount cards, prompt groups/prompts/assignments,
+///    email sent log) resolve the same way; a prompt-assignment
+///    hard delete propagates as a tombstone snapshot. A
+///    `merge_log` row is append-only and applies through the
+///    merge engine on the receiving node (repoint every
+///    referencing row to the survivor, idempotent by log id);
+///    a duplicate already merged into a different survivor, or
+///    a missing survivor/duplicate, is a recorded conflict and
+///    is never overwritten.
+///
+/// 4. LATE ENTRIES AGAINST A MERGED-AWAY ID REPOINT TO THE
+///    SURVIVOR. A transaction, inventory-ledger or AR-ledger
+///    entry naming a customer/product that has since been
+///    merged away (sold on an edge that had not pulled the
+///    merge yet) is repointed through the `merged_into` chain
+///    to the final survivor before insert — customer id,
+///    product line ids, inventory product and AR customer —
+///    with totals/amounts unchanged. The entry is APPLIED
+///    (never quarantined as a conflict); the repoint is kept
+///    as a resolved audit note in `sync_conflicts` (reason
+///    prefixed `merge repointed`) on the DB HQ, or in
+///    `MemoryHq`'s audit list. This is not an edit of a
+///    completed transaction (rule 2): the sale stands exactly
+///    as rung up, only the merged-away reference resolves to
+///    the survivor the merge already chose.
 /// ```
 pub const RESOLUTION_RULES: &str = "1. Append-only ledgers merge by union \
 (keyed by UUIDv7 entry id; NEVER last-writer-wins for ledger deltas). \
@@ -48,7 +73,13 @@ pub const RESOLUTION_RULES: &str = "1. Append-only ledgers merge by union \
 the same id but different content is rejected as SyncError::Conflict and \
 recorded, never silently overwritten. \
 3. Reference data resolves newest-updated_at-wins, with the loser kept \
-in an audit list.";
+in an audit list; merge_log rows apply through the merge engine \
+(repoint to the survivor, idempotent; a different-survivor or \
+missing-row merge is a recorded conflict, never overwritten). \
+4. Late transaction/ledger entries against a merged-away id repoint \
+through the merged_into chain to the survivor before insert, totals \
+unchanged, entry applied with a resolved audit note — never \
+quarantined.";
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;

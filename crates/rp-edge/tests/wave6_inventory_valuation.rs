@@ -63,6 +63,8 @@ fn product(id: u128, sku: &str, vendor_id: Uuid, avg_cost: &str, list_price: &st
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 

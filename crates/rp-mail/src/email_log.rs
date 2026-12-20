@@ -133,7 +133,10 @@ pub async fn send_email_log_entry(
 }
 
 /// Send every deliverable (`queued` + `failed`) sent-log
-/// row for one org, oldest first, resolving each row's
+/// row for one store (the sent log syncs between stores;
+/// only the composing store sends — see
+/// `rp_db::list_deliverable_email_log`), oldest first,
+/// resolving each row's
 /// attachment through `resolve_attachment`. A resolver
 /// error marks that row `failed` with the reason and the
 /// run continues; a failure to record an outcome aborts
@@ -141,6 +144,7 @@ pub async fn send_email_log_entry(
 pub async fn send_queued_email_log<F, Fut>(
     pool: &rp_db::AnyPool,
     org_id: Uuid,
+    store_id: Option<Uuid>,
     transport: &impl MailTransport,
     resolve_attachment: F,
 ) -> Result<EmailLogSendSummary, MailError>
@@ -148,7 +152,7 @@ where
     F: Fn(&rp_db::EmailLogEntry) -> Fut,
     Fut: std::future::Future<Output = Result<Option<MailAttachment>, String>>,
 {
-    let deliverable = rp_db::list_deliverable_email_log(pool, org_id).await?;
+    let deliverable = rp_db::list_deliverable_email_log(pool, org_id, store_id).await?;
     let mut summary = EmailLogSendSummary {
         smtp_configured: true,
         total: deliverable.len(),
@@ -242,7 +246,7 @@ mod tests {
             rp_db::insert_email_log(&pool, e).await.unwrap();
         }
         let stub = StubTransport::default();
-        let summary = send_queued_email_log(&pool, org_id, &stub, |entry| {
+        let summary = send_queued_email_log(&pool, org_id, None, &stub, |entry| {
             let attachment = (entry.attachment_type == "statement").then(|| MailAttachment {
                 file_name: "CUST-1-2026-11.pdf".to_string(),
                 content_type: "application/pdf",
@@ -270,7 +274,7 @@ mod tests {
             Some("CUST-1-2026-11.pdf")
         );
         // A second run has nothing deliverable — no double-send.
-        let summary = send_queued_email_log(&pool, org_id, &stub, |_| async { Ok(None) })
+        let summary = send_queued_email_log(&pool, org_id, None, &stub, |_| async { Ok(None) })
             .await
             .unwrap();
         assert_eq!(summary.total, 0);
@@ -287,7 +291,7 @@ mod tests {
         // Attachment resolution failure: failed, never sent
         // without its attachment.
         let stub = StubTransport::default();
-        let summary = send_queued_email_log(&pool, org_id, &stub, |_| async {
+        let summary = send_queued_email_log(&pool, org_id, None, &stub, |_| async {
             Err("no typst binary found".to_string())
         })
         .await
@@ -306,7 +310,7 @@ mod tests {
             fail_with: Some("550 relay refused".to_string()),
             ..Default::default()
         };
-        let summary = send_queued_email_log(&pool, org_id, &refusing, |_| async { Ok(None) })
+        let summary = send_queued_email_log(&pool, org_id, None, &refusing, |_| async { Ok(None) })
             .await
             .unwrap();
         assert_eq!(summary.failed.len(), 1);
@@ -322,7 +326,7 @@ mod tests {
         );
 
         // Working transport on the next retry: sent.
-        let summary = send_queued_email_log(&pool, org_id, &stub, |_| async { Ok(None) })
+        let summary = send_queued_email_log(&pool, org_id, None, &stub, |_| async { Ok(None) })
             .await
             .unwrap();
         assert_eq!(summary.sent, 1);
@@ -330,5 +334,39 @@ mod tests {
         assert_eq!(logged.status, "sent");
         assert_eq!(logged.attempts, 3);
         assert_eq!(logged.error, None);
+    }
+
+    #[tokio::test]
+    async fn other_stores_synced_rows_are_not_sent_here() {
+        // The sent log syncs between edges through HQ; only
+        // the composing store may send its rows, or every
+        // store would mail every other store's queue.
+        let pool = test_pool().await;
+        let org_id = Uuid::now_v7();
+        let mine = Uuid::now_v7();
+        let theirs = Uuid::now_v7();
+        let mut own = entry(org_id, "own@example.com", "none");
+        own.store_id = Some(mine);
+        let mut foreign = entry(org_id, "foreign@example.com", "none");
+        foreign.store_id = Some(theirs);
+        for e in [&own, &foreign] {
+            rp_db::insert_email_log(&pool, e).await.unwrap();
+        }
+        let stub = StubTransport::default();
+        let summary =
+            send_queued_email_log(&pool, org_id, Some(mine), &stub, |_| async { Ok(None) })
+                .await
+                .unwrap();
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.sent, 1);
+        assert_eq!(stub.sent.lock().unwrap().len(), 1);
+        assert_eq!(
+            rp_db::get_email_log(&pool, foreign.id)
+                .await
+                .unwrap()
+                .status,
+            "queued",
+            "the other store's row stays queued for its own sender"
+        );
     }
 }

@@ -62,6 +62,17 @@ fn customer(seed: &Seed, company: &str) -> Customer {
         province: None,
         postal_code: None,
         notes: None,
+        ship_to_name: None,
+        ship_to_address_line1: None,
+        ship_to_address_line2: None,
+        ship_to_city: None,
+        ship_to_province: None,
+        ship_to_postal_code: None,
+        ship_to_phone: None,
+        ship_to_instructions: None,
+        tax_exempt_group_id: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 
@@ -97,6 +108,8 @@ fn product(seed: &Seed, name: &str) -> Product {
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 
@@ -314,13 +327,17 @@ async fn db_hq_reference_newest_wins_and_loser_is_audited_sqlite() {
             .as_deref(),
         Some("Acme New")
     );
-    // The loser is recorded in sync_conflicts for triage (one row,
-    // keyed by the losing entry's id).
+    // Both losers are recorded in sync_conflicts for triage:
+    // the HQ-seeded row the newer snapshot superseded, and the
+    // older snapshot that lost to the stored newer version.
+    // (The seeded-row audit reads the live row inside the
+    // ingest transaction; it was previously masked by a
+    // pool read that could not see the uncommitted batch.)
     let conflicts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_conflicts")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(conflicts, 1);
+    assert_eq!(conflicts, 2);
     let listed = list_reference_snapshots(&pool, seed.org_id, "customer")
         .await
         .unwrap();

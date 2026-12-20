@@ -42,8 +42,17 @@
 //!   `sync_conflicts` payloads / aggregate ids). The merge itself
 //!   appends a `merge_log` row plus an audit row naming both ids,
 //!   so the trail from duplicate to survivor is explicit.
-//!   Reference-snapshot sync does not carry `merged_into` yet —
-//!   a merge is node-local until that lands (plan.md, Wave 9).
+//!   Reference-snapshot sync carries `merged_into`/`merged_at`
+//!   on the customer/product rows and the `merge_log` row
+//!   itself as its own reference type (applied last on pull);
+//!   the receiving node runs [`apply_remote_merge`], which
+//!   repoints its referencing rows with this same engine, so a
+//!   merge propagates edge -> HQ -> edge. A duplicate snapshot
+//!   stamped `merged_into` may arrive before its `merge_log`
+//!   row: the stamp alone rejects the duplicate at the till,
+//!   and the later `merge_log` apply still repoints every
+//!   referencing row, so the final state is fully merged in
+//!   either order.
 //!
 //! Collision rules (deterministic, previewed, tested):
 //!
@@ -85,7 +94,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{AnyPool, Row};
@@ -234,6 +243,7 @@ pub struct MergeOutcome {
 struct Side {
     label: String,
     tax_exempt_group_id: Option<String>,
+    merged_into: Option<Uuid>,
 }
 
 async fn fetch_side(
@@ -261,12 +271,14 @@ async fn fetch_side(
             kind.as_str()
         )));
     }
-    if let Some(into) = opt_text_col(&row, "merged_into")? {
-        return Err(DbError::InvalidData(format!(
-            "{role} {} {id} was already merged into {into}; re-merge refused",
-            kind.as_str()
-        )));
-    }
+    let _ = role;
+    let merged_into = match opt_text_col(&row, "merged_into")? {
+        None => None,
+        Some(text) => Some(
+            Uuid::parse_str(&text)
+                .map_err(|e| DbError::InvalidData(format!("merged_into is not a UUID: {e}")))?,
+        ),
+    };
     let (label, tax_exempt_group_id) = match kind {
         MergeKind::Customer => {
             let account = text_col(&row, "account_number")?;
@@ -295,6 +307,7 @@ async fn fetch_side(
     Ok(Side {
         label,
         tax_exempt_group_id,
+        merged_into,
     })
 }
 
@@ -435,6 +448,7 @@ async fn preview_on(
     org_id: Uuid,
     survivor_id: Uuid,
     duplicate_id: Uuid,
+    relaxed: bool,
 ) -> Result<MergePreview, DbError> {
     if survivor_id == duplicate_id {
         return Err(DbError::InvalidData(format!(
@@ -444,6 +458,23 @@ async fn preview_on(
     }
     let survivor = fetch_side(conn, kind, org_id, survivor_id, "survivor").await?;
     let duplicate = fetch_side(conn, kind, org_id, duplicate_id, "duplicate").await?;
+    if !relaxed {
+        // Local merge: re-merging either side is refused. The
+        // remote-merge apply passes `relaxed` after its own
+        // checks (duplicate already merged into this survivor
+        // still needs its referencing rows repointed).
+        for (role, side, id) in [
+            ("survivor", &survivor, survivor_id),
+            ("duplicate", &duplicate, duplicate_id),
+        ] {
+            if let Some(into) = side.merged_into {
+                return Err(DbError::InvalidData(format!(
+                    "{role} {} {id} was already merged into {into}; re-merge refused",
+                    kind.as_str()
+                )));
+            }
+        }
+    }
     let references = match kind {
         MergeKind::Customer => CUSTOMER_REFERENCES,
         MergeKind::Product => PRODUCT_REFERENCES,
@@ -548,6 +579,7 @@ pub async fn preview_customer_merge(
         org_id,
         survivor_id,
         duplicate_id,
+        false,
     )
     .await
 }
@@ -566,6 +598,7 @@ pub async fn preview_product_merge(
         org_id,
         survivor_id,
         duplicate_id,
+        false,
     )
     .await
 }
@@ -957,34 +990,69 @@ struct MergeRequest {
     org_id: Uuid,
     store_id: Option<Uuid>,
     actor_user_id: Uuid,
+    /// Effective survivor: referencing rows repoint here. For a
+    /// remote merge whose recorded survivor was itself later
+    /// merged away, this is the end of that chain.
     survivor_id: Uuid,
+    /// Survivor recorded in `merge_log` / stamped into the
+    /// duplicate's `merged_into` (== `survivor_id` locally).
+    recorded_survivor_id: Uuid,
     duplicate_id: Uuid,
     fail_after_first_write: bool,
+    /// Remote apply: keep the origin `merge_log` id, timestamp
+    /// and counts verbatim, allow an already-stamped duplicate,
+    /// and audit only when something actually changed.
+    merge_log_id: Option<Uuid>,
+    merge_at: Option<DateTime<Utc>>,
+    counts_json_override: Option<String>,
+    remote: bool,
 }
 
 async fn execute_merge(pool: &AnyPool, request: MergeRequest) -> Result<MergeOutcome, DbError> {
+    let mut tx = pool.begin().await?;
+    let (outcome, _changed) = execute_merge_on(&mut tx, request).await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// The merge itself, on a caller-owned transaction (the local
+/// path opens one; HQ ingest joins its batch transaction).
+/// Returns the outcome plus whether anything changed (log row
+/// inserted, rows moved, duplicate newly stamped, tax group
+/// inherited) — a remote replay that changes nothing writes no
+/// second audit row.
+async fn execute_merge_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    request: MergeRequest,
+) -> Result<(MergeOutcome, bool), DbError> {
     let MergeRequest {
         kind,
         org_id,
         store_id,
         actor_user_id,
         survivor_id,
+        recorded_survivor_id,
         duplicate_id,
         fail_after_first_write,
+        merge_log_id,
+        merge_at,
+        counts_json_override,
+        remote,
     } = request;
-    let mut tx = pool.begin().await?;
-    let preview = preview_on(&mut tx, kind, org_id, survivor_id, duplicate_id).await?;
+    let duplicate_was_merged = merged_into_exec(tx, kind, duplicate_id).await?.is_some();
+    let mut preview = preview_on(tx, kind, org_id, survivor_id, duplicate_id, remote).await?;
+    preview.survivor_id = recorded_survivor_id;
     let mut moved: BTreeMap<String, i64> = BTreeMap::new();
     match kind {
         MergeKind::Customer => {
-            moved.extend(merge_customer_collisions(&mut tx, survivor_id, duplicate_id).await?);
+            moved.extend(merge_customer_collisions(tx, survivor_id, duplicate_id).await?);
             if fail_after_first_write {
                 return Err(DbError::InvalidData(
                     "forced merge failure (test hook)".to_string(),
                 ));
             }
             bulk_repoint(
-                &mut tx,
+                tx,
                 &mut moved,
                 CUSTOMER_REFERENCES,
                 &["customer_jobs", "statements"],
@@ -998,19 +1066,19 @@ async fn execute_merge(pool: &AnyPool, request: MergeRequest) -> Result<MergeOut
                 )
                 .bind(uuid_str(duplicate_id))
                 .bind(uuid_str(survivor_id))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
         }
         MergeKind::Product => {
-            moved.extend(merge_product_collisions(&mut tx, survivor_id, duplicate_id).await?);
+            moved.extend(merge_product_collisions(tx, survivor_id, duplicate_id).await?);
             if fail_after_first_write {
                 return Err(DbError::InvalidData(
                     "forced merge failure (test hook)".to_string(),
                 ));
             }
             bulk_repoint(
-                &mut tx,
+                tx,
                 &mut moved,
                 PRODUCT_REFERENCES,
                 &[
@@ -1025,7 +1093,7 @@ async fn execute_merge(pool: &AnyPool, request: MergeRequest) -> Result<MergeOut
             .await?;
         }
     }
-    let holds_rewritten = rewrite_pos_holds(&mut tx, kind, survivor_id, duplicate_id).await?;
+    let holds_rewritten = rewrite_pos_holds(tx, kind, survivor_id, duplicate_id).await?;
     moved.insert("pos_holds".to_string(), holds_rewritten);
 
     // Preview counts must match what actually moved, table by
@@ -1040,27 +1108,29 @@ async fn execute_merge(pool: &AnyPool, request: MergeRequest) -> Result<MergeOut
         }
     }
 
-    // Stamp the duplicate (soft-delete; the row stays).
-    let now = Utc::now();
+    // Stamp the duplicate (soft-delete; the row stays). The
+    // stamp names the recorded survivor even when referencing
+    // rows repointed to the end of its merge chain.
+    let now = merge_at.unwrap_or_else(Utc::now);
     match kind {
         MergeKind::Customer => {
             sqlx::query(
                 "UPDATE customers SET merged_into = $1, merged_at = $2, charge_enabled = FALSE, portal_enabled = FALSE WHERE id = $3",
             )
-            .bind(uuid_str(survivor_id))
+            .bind(uuid_str(recorded_survivor_id))
             .bind(dt_str(now))
             .bind(uuid_str(duplicate_id))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
         MergeKind::Product => {
             sqlx::query(
                 "UPDATE products SET merged_into = $1, merged_at = $2, is_active = FALSE WHERE id = $3",
             )
-            .bind(uuid_str(survivor_id))
+            .bind(uuid_str(recorded_survivor_id))
             .bind(dt_str(now))
             .bind(uuid_str(duplicate_id))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
     }
@@ -1080,49 +1150,75 @@ async fn execute_merge(pool: &AnyPool, request: MergeRequest) -> Result<MergeOut
         "duplicate_totals": preview.duplicate_totals,
         "combined_totals": preview.combined_totals,
     });
-    let merge_log_id = rp_domain::new_id();
-    sqlx::query(
-        "INSERT INTO merge_log (id, org_id, kind, survivor_id, duplicate_id, actor_user_id, counts_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    let merge_log_id = merge_log_id.unwrap_or_else(rp_domain::new_id);
+    let log_counts = counts_json_override.unwrap_or_else(|| counts_json.to_string());
+    let log_inserted = sqlx::query(
+        "INSERT INTO merge_log (id, org_id, kind, survivor_id, duplicate_id, actor_user_id, counts_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
     )
     .bind(uuid_str(merge_log_id))
     .bind(uuid_str(org_id))
     .bind(kind.as_str())
-    .bind(uuid_str(survivor_id))
+    .bind(uuid_str(recorded_survivor_id))
     .bind(uuid_str(duplicate_id))
     .bind(uuid_str(actor_user_id))
-    .bind(counts_json.to_string())
+    .bind(log_counts)
     .bind(dt_str(now))
-    .execute(&mut *tx)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        > 0;
 
-    let mut audit = NewAuditLog::new(
-        org_id,
-        actor_user_id,
-        match kind {
-            MergeKind::Customer => action::CUSTOMER_MERGE,
-            MergeKind::Product => action::PRODUCT_MERGE,
-        },
-        kind.as_str(),
-        uuid_str(survivor_id),
-    )
-    .before(serde_json::json!({
-        "survivor_id": uuid_str(survivor_id),
-        "survivor_label": preview.survivor_label,
-        "duplicate_id": uuid_str(duplicate_id),
-        "duplicate_label": preview.duplicate_label,
-    }))
-    .after(counts_json);
-    if let Some(store_id) = store_id {
-        audit = audit.store(store_id);
+    let moved_total: i64 = moved_vec.iter().map(|m| m.moved_rows).sum();
+    let changed = log_inserted
+        || moved_total > 0
+        || !duplicate_was_merged
+        || preview.collisions.tax_exempt_group_inherited;
+    if !remote || changed {
+        let after = if remote {
+            serde_json::json!({
+                "remote": true,
+                "merge_log_id": uuid_str(merge_log_id),
+                "recorded_survivor_id": uuid_str(recorded_survivor_id),
+                "effective_survivor_id": uuid_str(survivor_id),
+                "receiving_counts": counts_json,
+            })
+        } else {
+            counts_json
+        };
+        let mut audit = NewAuditLog::new(
+            org_id,
+            actor_user_id,
+            match kind {
+                MergeKind::Customer => action::CUSTOMER_MERGE,
+                MergeKind::Product => action::PRODUCT_MERGE,
+            },
+            kind.as_str(),
+            uuid_str(recorded_survivor_id),
+        )
+        .before(serde_json::json!({
+            "survivor_id": uuid_str(recorded_survivor_id),
+            "survivor_label": preview.survivor_label,
+            "duplicate_id": uuid_str(duplicate_id),
+            "duplicate_label": preview.duplicate_label,
+        }))
+        .after(after);
+        if remote {
+            audit = audit.reason("remote_merge");
+        }
+        if let Some(store_id) = store_id {
+            audit = audit.store(store_id);
+        }
+        insert_audit_log_exec(&mut **tx, &audit).await?;
     }
-    insert_audit_log_exec(&mut *tx, &audit).await?;
 
-    tx.commit().await?;
-    Ok(MergeOutcome {
-        merge_log_id,
-        preview,
-        moved: moved_vec,
-    })
+    Ok((
+        MergeOutcome {
+            merge_log_id,
+            preview,
+            moved: moved_vec,
+        },
+        changed,
+    ))
 }
 
 /// Execute a customer merge in one transaction (see module docs
@@ -1144,8 +1240,13 @@ pub async fn merge_customers(
             store_id,
             actor_user_id,
             survivor_id,
+            recorded_survivor_id: survivor_id,
             duplicate_id,
             fail_after_first_write: false,
+            merge_log_id: None,
+            merge_at: None,
+            counts_json_override: None,
+            remote: false,
         },
     )
     .await
@@ -1168,11 +1269,311 @@ pub async fn merge_products(
             store_id,
             actor_user_id,
             survivor_id,
+            recorded_survivor_id: survivor_id,
             duplicate_id,
             fail_after_first_write: false,
+            merge_log_id: None,
+            merge_at: None,
+            counts_json_override: None,
+            remote: false,
         },
     )
     .await
+}
+
+// --- remote merge apply (sync propagation) -----------------------------------
+
+/// One `merge_log` row as it arrives from another node (the
+/// origin edge's merge, carried by reference sync). The row is
+/// stored verbatim on the receiving node — same id, same
+/// counts — and the repoint runs through the same engine as a
+/// local merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMerge {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub kind: MergeKind,
+    pub survivor_id: Uuid,
+    pub duplicate_id: Uuid,
+    pub actor_user_id: Uuid,
+    pub counts_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Outcome of [`apply_remote_merge`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RemoteMergeOutcome {
+    /// The merge was applied on this node (repoint ran and/or
+    /// the log row / duplicate stamp landed).
+    Applied(Box<MergeOutcome>),
+    /// Already fully applied here: same log row present,
+    /// duplicate stamped into the same survivor, and no
+    /// referencing row still points at the duplicate. A replay
+    /// is a no-op success, never a second audit row.
+    AlreadyApplied,
+    /// Refused without writing anything: the duplicate is
+    /// already merged into a *different* survivor (never
+    /// overwritten), or the survivor/duplicate row is not on
+    /// this node yet, or the log id names a different merge.
+    /// The caller records the conflict (HQ: `sync_conflicts` +
+    /// edge quarantine; edge pull: `sync_conflicts` + pull
+    /// conflict count, retried next cycle) — the same handling
+    /// as a conflicting transaction re-send.
+    Conflict(String),
+}
+
+fn kind_table(kind: MergeKind) -> &'static str {
+    match kind {
+        MergeKind::Customer => "customers",
+        MergeKind::Product => "products",
+    }
+}
+
+/// `merged_into` for one row on a transaction; `Ok(None)` for a
+/// live row and for a missing row.
+pub async fn merged_into_exec(
+    conn: &mut sqlx::Transaction<'_, sqlx::Any>,
+    kind: MergeKind,
+    id: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    let sql = format!("SELECT merged_into FROM {} WHERE id = $1", kind_table(kind));
+    let row = sqlx::query(&sql)
+        .bind(uuid_str(id))
+        .fetch_optional(&mut **conn)
+        .await?;
+    match row {
+        None => Ok(None),
+        Some(row) => match opt_text_col(&row, "merged_into")? {
+            None => Ok(None),
+            Some(text) => Uuid::parse_str(&text)
+                .map(Some)
+                .map_err(|e| DbError::InvalidData(format!("merged_into is not a UUID: {e}"))),
+        },
+    }
+}
+
+/// Follow a `merged_into` chain to the final survivor:
+/// `[id, ..., final]`. A missing row ends the chain (the last
+/// recorded id stands — reference data may not have synced
+/// yet); a cycle is an error, never a loop.
+pub async fn resolve_merged_chain_exec(
+    conn: &mut sqlx::Transaction<'_, sqlx::Any>,
+    kind: MergeKind,
+    id: Uuid,
+) -> Result<Vec<Uuid>, DbError> {
+    let mut chain = vec![id];
+    loop {
+        let current = *chain.last().expect("chain is never empty");
+        match merged_into_exec(conn, kind, current).await? {
+            None => return Ok(chain),
+            Some(next) => {
+                if chain.contains(&next) {
+                    return Err(DbError::InvalidData(format!(
+                        "{} {id} merged_into chain cycles at {next}",
+                        kind.as_str()
+                    )));
+                }
+                chain.push(next);
+            }
+        }
+    }
+}
+
+/// The final survivor a customer id resolves to (itself when
+/// live or unknown).
+pub async fn resolve_merged_customer(pool: &AnyPool, id: Uuid) -> Result<Uuid, DbError> {
+    let mut tx = pool.begin().await?;
+    let chain = resolve_merged_chain_exec(&mut tx, MergeKind::Customer, id).await?;
+    Ok(*chain.last().expect("chain is never empty"))
+}
+
+/// The final survivor a product id resolves to (itself when
+/// live or unknown).
+pub async fn resolve_merged_product(pool: &AnyPool, id: Uuid) -> Result<Uuid, DbError> {
+    let mut tx = pool.begin().await?;
+    let chain = resolve_merged_chain_exec(&mut tx, MergeKind::Product, id).await?;
+    Ok(*chain.last().expect("chain is never empty"))
+}
+
+async fn side_org_and_merged(
+    conn: &mut sqlx::Transaction<'_, sqlx::Any>,
+    kind: MergeKind,
+    id: Uuid,
+) -> Result<Option<(String, Option<Uuid>)>, DbError> {
+    let sql = format!(
+        "SELECT org_id, merged_into FROM {} WHERE id = $1",
+        kind_table(kind)
+    );
+    let row = sqlx::query(&sql)
+        .bind(uuid_str(id))
+        .fetch_optional(&mut **conn)
+        .await?;
+    match row {
+        None => Ok(None),
+        Some(row) => {
+            let merged = match opt_text_col(&row, "merged_into")? {
+                None => None,
+                Some(text) => Some(Uuid::parse_str(&text).map_err(|e| {
+                    DbError::InvalidData(format!("merged_into is not a UUID: {e}"))
+                })?),
+            };
+            Ok(Some((text_col(&row, "org_id")?, merged)))
+        }
+    }
+}
+
+/// Apply a merge that happened on another node, on a
+/// caller-owned transaction (HQ ingest joins its batch
+/// transaction; the edge pull opens one). Idempotent: the
+/// `merge_log` row inserts by its origin id, a duplicate
+/// already stamped into the same survivor still gets its
+/// referencing rows repointed (snapshot-before-log order), and
+/// a fully-applied replay changes nothing and writes no second
+/// audit row. A survivor that was itself later merged away
+/// repoints referencing rows to the end of its chain while the
+/// duplicate's stamp keeps naming the recorded survivor.
+/// Conflicts write nothing — see [`RemoteMergeOutcome`].
+pub async fn apply_remote_merge_exec(
+    conn: &mut sqlx::Transaction<'_, sqlx::Any>,
+    store_id: Option<Uuid>,
+    merge: &RemoteMerge,
+) -> Result<RemoteMergeOutcome, DbError> {
+    if merge.survivor_id == merge.duplicate_id {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "remote merge {} merges {} {} into itself",
+            merge.id,
+            merge.kind.as_str(),
+            merge.duplicate_id
+        )));
+    }
+    // Same log id naming a different merge is a conflict; the
+    // same merge replayed is the idempotent path below.
+    let existing_log =
+        sqlx::query("SELECT org_id, kind, survivor_id, duplicate_id FROM merge_log WHERE id = $1")
+            .bind(uuid_str(merge.id))
+            .fetch_optional(&mut **conn)
+            .await?;
+    if let Some(row) = existing_log
+        && (text_col(&row, "org_id")? != uuid_str(merge.org_id)
+            || text_col(&row, "kind")? != merge.kind.as_str()
+            || text_col(&row, "survivor_id")? != uuid_str(merge.survivor_id)
+            || text_col(&row, "duplicate_id")? != uuid_str(merge.duplicate_id))
+    {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "merge_log {} already exists naming a different merge",
+            merge.id
+        )));
+    }
+    let duplicate = match side_org_and_merged(conn, merge.kind, merge.duplicate_id).await? {
+        None => {
+            return Ok(RemoteMergeOutcome::Conflict(format!(
+                "remote merge {} duplicate {} {} is not on this node yet",
+                merge.id,
+                merge.kind.as_str(),
+                merge.duplicate_id
+            )));
+        }
+        Some(side) => side,
+    };
+    if duplicate.0 != uuid_str(merge.org_id) {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "remote merge {} duplicate {} belongs to another organization",
+            merge.id, merge.duplicate_id
+        )));
+    }
+    if let Some(into) = duplicate.1
+        && into != merge.survivor_id
+    {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "remote merge {} duplicate {} {} is already merged into {into}, not {}; never overwritten",
+            merge.id,
+            merge.kind.as_str(),
+            merge.duplicate_id,
+            merge.survivor_id
+        )));
+    }
+    let survivor = match side_org_and_merged(conn, merge.kind, merge.survivor_id).await? {
+        None => {
+            return Ok(RemoteMergeOutcome::Conflict(format!(
+                "remote merge {} survivor {} {} is not on this node yet",
+                merge.id,
+                merge.kind.as_str(),
+                merge.survivor_id
+            )));
+        }
+        Some(side) => side,
+    };
+    if survivor.0 != uuid_str(merge.org_id) {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "remote merge {} survivor {} belongs to another organization",
+            merge.id, merge.survivor_id
+        )));
+    }
+    // Referencing rows land on the end of the survivor's own
+    // merge chain (survivor later merged away elsewhere).
+    let chain = match resolve_merged_chain_exec(conn, merge.kind, merge.survivor_id).await {
+        Ok(chain) => chain,
+        Err(err) => return Ok(RemoteMergeOutcome::Conflict(err.to_string())),
+    };
+    let effective_survivor_id = *chain.last().expect("chain is never empty");
+    if effective_survivor_id == merge.duplicate_id {
+        return Ok(RemoteMergeOutcome::Conflict(format!(
+            "remote merge {} survivor chain ends at the duplicate {}",
+            merge.id, merge.duplicate_id
+        )));
+    }
+    match side_org_and_merged(conn, merge.kind, effective_survivor_id).await? {
+        None => {
+            return Ok(RemoteMergeOutcome::Conflict(format!(
+                "remote merge {} effective survivor {} {} is not on this node yet",
+                merge.id,
+                merge.kind.as_str(),
+                effective_survivor_id
+            )));
+        }
+        Some((org, _)) if org != uuid_str(merge.org_id) => {
+            return Ok(RemoteMergeOutcome::Conflict(format!(
+                "remote merge {} effective survivor {} belongs to another organization",
+                merge.id, effective_survivor_id
+            )));
+        }
+        Some(_) => {}
+    }
+    let (outcome, changed) = execute_merge_on(
+        conn,
+        MergeRequest {
+            kind: merge.kind,
+            org_id: merge.org_id,
+            store_id,
+            actor_user_id: merge.actor_user_id,
+            survivor_id: effective_survivor_id,
+            recorded_survivor_id: merge.survivor_id,
+            duplicate_id: merge.duplicate_id,
+            fail_after_first_write: false,
+            merge_log_id: Some(merge.id),
+            merge_at: Some(merge.created_at),
+            counts_json_override: Some(merge.counts_json.clone()),
+            remote: true,
+        },
+    )
+    .await?;
+    if changed {
+        Ok(RemoteMergeOutcome::Applied(Box::new(outcome)))
+    } else {
+        Ok(RemoteMergeOutcome::AlreadyApplied)
+    }
+}
+
+/// [`apply_remote_merge_exec`] in its own transaction.
+pub async fn apply_remote_merge(
+    pool: &AnyPool,
+    store_id: Option<Uuid>,
+    merge: &RemoteMerge,
+) -> Result<RemoteMergeOutcome, DbError> {
+    let mut tx = pool.begin().await?;
+    let outcome = apply_remote_merge_exec(&mut tx, store_id, merge).await?;
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 // --- merged-away guards ------------------------------------------------------
@@ -1813,8 +2214,13 @@ mod tests {
                 store_id: Some(f.store),
                 actor_user_id: f.actor,
                 survivor_id: f.cust_s,
+                recorded_survivor_id: f.cust_s,
                 duplicate_id: f.cust_d,
                 fail_after_first_write: true,
+                merge_log_id: None,
+                merge_at: None,
+                counts_json_override: None,
+                remote: false,
             },
         )
         .await

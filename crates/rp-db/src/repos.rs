@@ -240,6 +240,8 @@ fn product_from_row(row: &AnyRow) -> Result<Product, DbError> {
         size_code: opt_text_col(row, "size_code")?,
         source_metadata: opt_json_col(row, "source_metadata_json")?,
         is_active: bool_col(row, "is_active")?,
+        merged_into: opt_uuid_col(row, "merged_into")?,
+        merged_at: opt_dt_col(row, "merged_at")?,
     })
 }
 
@@ -273,6 +275,17 @@ pub(crate) fn customer_from_row(row: &AnyRow) -> Result<Customer, DbError> {
         province: opt_text_col(row, "province")?,
         postal_code: opt_text_col(row, "postal_code")?,
         notes: opt_text_col(row, "notes")?,
+        ship_to_name: opt_text_col(row, "ship_to_name")?,
+        ship_to_address_line1: opt_text_col(row, "ship_to_address_line1")?,
+        ship_to_address_line2: opt_text_col(row, "ship_to_address_line2")?,
+        ship_to_city: opt_text_col(row, "ship_to_city")?,
+        ship_to_province: opt_text_col(row, "ship_to_province")?,
+        ship_to_postal_code: opt_text_col(row, "ship_to_postal_code")?,
+        ship_to_phone: opt_text_col(row, "ship_to_phone")?,
+        ship_to_instructions: opt_text_col(row, "ship_to_instructions")?,
+        tax_exempt_group_id: opt_uuid_col(row, "tax_exempt_group_id")?,
+        merged_into: opt_uuid_col(row, "merged_into")?,
+        merged_at: opt_dt_col(row, "merged_at")?,
     })
 }
 
@@ -602,7 +615,7 @@ pub async fn insert_product(pool: &AnyPool, product: &Product) -> Result<(), DbE
         .transpose()
         .map_err(|e| DbError::InvalidData(format!("source_metadata_json: {e}")))?;
     sqlx::query(
-        "INSERT INTO products (id, org_id, sku, manufacturer_code, name, department_id, class_id, product_line_id, primary_vendor_id, product_type, base_uom, list_price, standard_cost, avg_cost, msrp, map, min_margin_pct, sheen, paint_base_code, container_volume_ml, eco_fee_category, tax_class_id, prompt_template_id, upc, category, line_code, color_name, size_code, source_metadata_json, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
+        "INSERT INTO products (id, org_id, sku, manufacturer_code, name, department_id, class_id, product_line_id, primary_vendor_id, product_type, base_uom, list_price, standard_cost, avg_cost, msrp, map, min_margin_pct, sheen, paint_base_code, container_volume_ml, eco_fee_category, tax_class_id, prompt_template_id, upc, category, line_code, color_name, size_code, source_metadata_json, is_active, merged_into, merged_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)",
     )
     .bind(uuid_str(product.id))
     .bind(uuid_str(product.org_id))
@@ -634,6 +647,8 @@ pub async fn insert_product(pool: &AnyPool, product: &Product) -> Result<(), DbE
     .bind(&product.size_code)
     .bind(source_metadata_json)
     .bind(product.is_active)
+    .bind(opt_uuid_str(product.merged_into))
+    .bind(opt_dt_str(product.merged_at))
     .execute(pool)
     .await?;
     Ok(())
@@ -665,7 +680,9 @@ pub struct ImportedProductUpdate<'a> {
 /// UPC, category, line, color, size code, and full source spreadsheet
 /// metadata. Department, tax class, product type and UOM are left as
 /// they were — a re-import reprices and enriches metadata without
-/// reclassifying. `None` optional fields leave stored values untouched.
+/// reclassifying. `merged_into`/`merged_at` are also left alone:
+/// a re-import must never un-merge a merged-away product.
+/// `None` optional fields leave stored values untouched.
 pub async fn update_imported_product(
     pool: &AnyPool,
     update: ImportedProductUpdate<'_>,
@@ -773,9 +790,18 @@ pub async fn get_product_by_sku(
 }
 
 pub async fn get_product(pool: &AnyPool, id: Uuid) -> Result<Product, DbError> {
+    get_product_exec(pool, id).await
+}
+
+/// [`get_product`] on any executor (sync ingest reads the live
+/// row inside its batch transaction).
+pub async fn get_product_exec<'e, E>(executor: E, id: Uuid) -> Result<Product, DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
     let row = sqlx::query("SELECT * FROM products WHERE id = $1")
         .bind(uuid_str(id))
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
         .map_err(not_found(&format!("product {id}")))?;
     product_from_row(&row)
@@ -1044,7 +1070,7 @@ pub async fn list_tint_formulas_for_store(
 
 pub async fn insert_customer(pool: &AnyPool, customer: &Customer) -> Result<(), DbError> {
     sqlx::query(
-        "INSERT INTO customers (id, org_id, account_number, customer_type, company_name, first_name, last_name, email, phone, price_level_id, salesperson_id, tax_exempt_cert, tax_exempt_expires, charge_enabled, credit_limit, payment_terms, terms_days, finance_rate_pct_monthly, credit_hold, require_po_number, require_job_name, portal_enabled, address_line1, address_line2, city, province, postal_code, notes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
+        "INSERT INTO customers (id, org_id, account_number, customer_type, company_name, first_name, last_name, email, phone, price_level_id, salesperson_id, tax_exempt_cert, tax_exempt_expires, charge_enabled, credit_limit, payment_terms, terms_days, finance_rate_pct_monthly, credit_hold, require_po_number, require_job_name, portal_enabled, address_line1, address_line2, city, province, postal_code, notes, ship_to_name, ship_to_address_line1, ship_to_address_line2, ship_to_city, ship_to_province, ship_to_postal_code, ship_to_phone, ship_to_instructions, tax_exempt_group_id, merged_into, merged_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)",
     )
     .bind(uuid_str(customer.id))
     .bind(uuid_str(customer.org_id))
@@ -1074,6 +1100,17 @@ pub async fn insert_customer(pool: &AnyPool, customer: &Customer) -> Result<(), 
     .bind(&customer.province)
     .bind(&customer.postal_code)
     .bind(&customer.notes)
+    .bind(&customer.ship_to_name)
+    .bind(&customer.ship_to_address_line1)
+    .bind(&customer.ship_to_address_line2)
+    .bind(&customer.ship_to_city)
+    .bind(&customer.ship_to_province)
+    .bind(&customer.ship_to_postal_code)
+    .bind(&customer.ship_to_phone)
+    .bind(&customer.ship_to_instructions)
+    .bind(opt_uuid_str(customer.tax_exempt_group_id))
+    .bind(opt_uuid_str(customer.merged_into))
+    .bind(opt_dt_str(customer.merged_at))
     .execute(pool)
     .await?;
     Ok(())
@@ -1081,8 +1118,12 @@ pub async fn insert_customer(pool: &AnyPool, customer: &Customer) -> Result<(), 
 
 /// Replace every editable field of a customer (the counter's
 /// "Edit customer" form, `POST /pos/customers/{id}`). `id` and
-/// `org_id` are the key and never change. Returns
-/// [`DbError::NotFound`] when no row matched.
+/// `org_id` are the key and never change. Deliberately does NOT
+/// touch `ship_to_*`, `tax_exempt_group_id` or
+/// `merged_into`/`merged_at`: ship-to and group membership have
+/// their own setters (absent-in-request must not clear them),
+/// and an edit must never un-merge a merged-away customer.
+/// Returns [`DbError::NotFound`] when no row matched.
 pub async fn update_customer(pool: &AnyPool, customer: &Customer) -> Result<(), DbError> {
     let result = sqlx::query(
         "UPDATE customers SET account_number = $1, customer_type = $2, company_name = $3, first_name = $4, last_name = $5, email = $6, phone = $7, price_level_id = $8, salesperson_id = $9, tax_exempt_cert = $10, tax_exempt_expires = $11, charge_enabled = $12, credit_limit = $13, payment_terms = $14, terms_days = $15, finance_rate_pct_monthly = $16, credit_hold = $17, require_po_number = $18, require_job_name = $19, portal_enabled = $20, address_line1 = $21, address_line2 = $22, city = $23, province = $24, postal_code = $25, notes = $26 WHERE id = $27 AND org_id = $28",

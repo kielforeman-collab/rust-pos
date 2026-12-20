@@ -80,6 +80,17 @@ fn customer(company: &str) -> Customer {
         province: None,
         postal_code: None,
         notes: None,
+        ship_to_name: None,
+        ship_to_address_line1: None,
+        ship_to_address_line2: None,
+        ship_to_city: None,
+        ship_to_province: None,
+        ship_to_postal_code: None,
+        ship_to_phone: None,
+        ship_to_instructions: None,
+        tax_exempt_group_id: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 
@@ -115,6 +126,8 @@ fn product(list_price: &str) -> Product {
         is_active: true,
         map: None,
         msrp: None,
+        merged_into: None,
+        merged_at: None,
     }
 }
 
@@ -227,12 +240,13 @@ async fn two_edges_bidirectional_sync_conflict_and_resolve() {
     );
 
     // --- B → HQ → A: B reprices the product, A pulls the new price.
-    // The sweep also enqueues the customer B pulled but never
-    // enqueued locally (first sight), so two entries push.
+    // The pulled customer carries a synced baseline (merge-sync
+    // pull-apply records one), so only the reprice pushes — no
+    // echo of rows B merely pulled.
     reprice_product(edge_b.pool(), Uuid::from_u128(PRODUCT_ID), dec("120.0000")).await;
     let report = edge_b.sync_bidirectional(&hq, &hq).await.unwrap();
-    assert_eq!(report.reference_enqueued, 2);
-    assert_eq!(report.push.applied, 2);
+    assert_eq!(report.reference_enqueued, 1);
+    assert_eq!(report.push.applied, 1);
     let report = edge_a.sync_bidirectional(&hq, &hq).await.unwrap();
     assert_eq!(
         report.pull.applied, 1,
@@ -254,12 +268,11 @@ async fn two_edges_bidirectional_sync_conflict_and_resolve() {
     rp_db::update_customer(edge_a.pool(), &a_side)
         .await
         .unwrap();
-    // The sweep also re-asserts the pulled product (local 120 vs
-    // last-enqueued 100), so two entries push; HQ accepts both
-    // (same content, no conflict).
+    // Only the rename pushes: the pulled reprice has a synced
+    // baseline, so the sweep does not re-assert it.
     let report = edge_a.sync_bidirectional(&hq, &hq).await.unwrap();
-    assert_eq!(report.reference_enqueued, 2);
-    assert_eq!(report.push.applied, 2);
+    assert_eq!(report.reference_enqueued, 1);
+    assert_eq!(report.push.applied, 1);
 
     let b_side = customer("Acme B-Side");
     rp_db::update_customer(edge_b.pool(), &b_side)
@@ -272,9 +285,9 @@ async fn two_edges_bidirectional_sync_conflict_and_resolve() {
     // Three supersessions are audited, all genuine (newest-wins
     // records every loser, not just the rename): B's reprice
     // superseded A's v1 product (100 → 120), A's rename superseded
-    // B's "Acme Painting" re-assert, and B's rename superseded A's
-    // rename. The operator triages the rename loser — the row whose
-    // payload still carries the A-side name.
+    // the original "Acme Painting" customer at HQ, and B's rename
+    // superseded A's rename. The operator triages the rename
+    // loser — the row whose payload still carries the A-side name.
     assert_eq!(open.len(), 3, "every superseded version is audited");
     let rename = open
         .iter()

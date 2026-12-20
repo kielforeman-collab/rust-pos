@@ -328,7 +328,12 @@ impl Edge {
     pub async fn send_queued_email_log(&self) -> Result<EmailLogSendSummary, EdgeError> {
         let org_id = self.config().org_id;
         let Some(config) = self.smtp_config()? else {
-            let deliverable = rp_db::list_deliverable_email_log(self.pool(), org_id).await?;
+            let deliverable = rp_db::list_deliverable_email_log(
+                self.pool(),
+                org_id,
+                Some(self.config().store_id),
+            )
+            .await?;
             for entry in deliverable.iter().filter(|e| e.status == "queued") {
                 rp_db::note_email_log_queued(self.pool(), entry.id, SMTP_NOT_CONFIGURED_NOTE)
                     .await?;
@@ -345,8 +350,12 @@ impl Edge {
         let store_id = self.config().store_id;
         let currency = self.currency();
         let store_name = self.config().store_name.clone();
-        Ok(
-            rp_mail::send_queued_email_log(self.pool(), org_id, &transport, |entry| {
+        Ok(rp_mail::send_queued_email_log(
+            self.pool(),
+            org_id,
+            Some(store_id),
+            &transport,
+            |entry| {
                 let pool = pool.clone();
                 let store_name = store_name.clone();
                 let entry = entry.clone();
@@ -361,9 +370,9 @@ impl Edge {
                     )
                     .await
                 }
-            })
-            .await?,
+            },
         )
+        .await?)
     }
 }
 

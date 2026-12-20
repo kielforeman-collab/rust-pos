@@ -155,16 +155,27 @@ pub async fn list_email_log(
 /// (a transient outage marks rows failed; the next run
 /// retries them — same rule as the file outbox), oldest
 /// first so the queue drains in compose order.
+///
+/// Store-scoped since merge-sync: the sent log now syncs
+/// between edges through HQ, so an org-wide queue would
+/// let every store send every other store's mail. Only
+/// the composing store sends its rows (`store_id` match);
+/// rows composed without a store (`store_id IS NULL` —
+/// legacy/manual) are deliverable only to a sender that
+/// passes `None`.
 pub async fn list_deliverable_email_log(
     pool: &AnyPool,
     org_id: Uuid,
+    store_id: Option<Uuid>,
 ) -> Result<Vec<EmailLogEntry>, DbError> {
     let rows = sqlx::query(
         "SELECT * FROM email_sent_log WHERE org_id = $1 \
          AND status IN ('queued', 'failed') \
+         AND (($2 IS NULL AND store_id IS NULL) OR store_id = $2) \
          ORDER BY created_at ASC, id ASC",
     )
     .bind(uuid_str(org_id))
+    .bind(opt_uuid_str(store_id))
     .fetch_all(pool)
     .await?;
     rows.iter().map(entry_from_row).collect()
@@ -282,7 +293,7 @@ mod tests {
         assert_eq!(by_customer.len(), 1);
         assert_eq!(by_customer[0].id, first.id);
         assert_eq!(
-            list_deliverable_email_log(&pool, org_id)
+            list_deliverable_email_log(&pool, org_id, None)
                 .await
                 .unwrap()
                 .len(),
@@ -307,7 +318,7 @@ mod tests {
         assert!(failed.last_attempt_at.is_some());
         assert_eq!(failed.sent_at, None);
         assert_eq!(
-            list_deliverable_email_log(&pool, org_id)
+            list_deliverable_email_log(&pool, org_id, None)
                 .await
                 .unwrap()
                 .len(),
@@ -323,7 +334,9 @@ mod tests {
         assert_eq!(sent.error, None);
         assert!(sent.sent_at.is_some());
         assert_eq!(sent.attachment_file_name.as_deref(), Some("stmt.pdf"));
-        let deliverable = list_deliverable_email_log(&pool, org_id).await.unwrap();
+        let deliverable = list_deliverable_email_log(&pool, org_id, None)
+            .await
+            .unwrap();
         assert_eq!(deliverable.len(), 1);
         assert_eq!(deliverable[0].id, second.id);
     }

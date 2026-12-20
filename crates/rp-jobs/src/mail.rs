@@ -50,7 +50,7 @@ pub fn register_mail_jobs(runner: &JobRunner) {
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
                 let deliverable_log =
-                    rp_db::list_deliverable_email_log(&ctx.pool, ctx.org_id).await?;
+                    rp_db::list_deliverable_email_log(&ctx.pool, ctx.org_id, Some(ctx.store_id)).await?;
                 let outbox_dir = match &ctx.email_outbox_dir {
                     Some(dir) => Some(dir.clone()),
                     None if deliverable_log.is_empty() => {
@@ -116,6 +116,7 @@ pub fn register_mail_jobs(runner: &JobRunner) {
                 let log_summary = rp_mail::send_queued_email_log(
                     &ctx.pool,
                     ctx.org_id,
+                    Some(ctx.store_id),
                     &transport,
                     |entry| {
                         let pool = pool.clone();
@@ -345,7 +346,10 @@ mod tests {
         // the job still runs over the sent log.
         let pool = test_pool().await;
         let ctx = test_ctx(pool.clone(), None).await;
-        let row = log_entry(ctx.org_id, "customer@example.com");
+        // Composed at this store (the compose path stamps
+        // store_id; only the composing store sends its rows).
+        let mut row = log_entry(ctx.org_id, "customer@example.com");
+        row.store_id = Some(ctx.store_id);
         rp_db::insert_email_log(&pool, &row).await.unwrap();
         let runner = JobRunner::new();
         register_mail_jobs(&runner);

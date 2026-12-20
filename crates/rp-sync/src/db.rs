@@ -40,14 +40,35 @@
 //!   `rp-edge::inventory::inventory_outbox_entry` and the AR
 //!   enqueue sites) unless a row with that id already exists, in
 //!   which case the money is already counted and nothing is inserted.
-//! * `customer` / `product` — reference rows (post-v1.2.9
-//!   bidirectional sync, [`crate::reference`]): newest
-//!   `sync_version` wins (rule 3; the version is the outbox entry's
-//!   creation time — the rows carry no `updated_at`). The losing
-//!   version is kept in `sync_conflicts` (reason prefixed
-//!   `reference superseded by`), never silently overwritten. A
-//!   replay is a duplicate; an unparseable payload is recorded
-//!   applied and skipped, like a transaction.
+//! * Reference rows (`customer`, `product`, `tax_exempt_group`,
+//!   `discount_card`, `prompt_group`, `item_prompt`,
+//!   `prompt_assignment`, `email_sent_log` — post-v1.2.9
+//!   bidirectional sync plus merge-sync propagation,
+//!   [`crate::reference`]): newest `sync_version` wins (rule 3;
+//!   the version is the outbox entry's creation time — the rows
+//!   carry no `updated_at`). The losing version is kept in
+//!   `sync_conflicts` (reason prefixed `reference superseded
+//!   by`), never silently overwritten. A replay is a duplicate;
+//!   an unparseable payload is recorded applied and skipped,
+//!   like a transaction. A `prompt_assignment` tombstone
+//!   deletes the row.
+//! * `merge_log` — a merge that happened on an edge: applied
+//!   through `rp_db::apply_remote_merge` in the batch
+//!   transaction (referencing rows repoint to the survivor,
+//!   the log row lands under its origin id, an audit row is
+//!   written). A duplicate already merged into a different
+//!   survivor, or a missing survivor/duplicate, is a conflict:
+//!   recorded in `sync_conflicts`, NOT in `applied_ids`, so the
+//!   edge quarantines it for an operator — never overwritten.
+//! * Late entries against a merged-away id: a `transaction`,
+//!   `inventory_ledger` or `ar_ledger` entry naming a duplicate
+//!   customer/product (sold on an edge that had not pulled the
+//!   merge yet) is repointed through the `merged_into` chain
+//!   to the survivor before insert, totals unchanged, and the
+//!   entry is applied — with a resolved audit note in
+//!   `sync_conflicts` (reason prefixed `merge repointed`),
+//!   never a quarantine conflict. See rule 4 in
+//!   [`crate::resolve`].
 //! * Unknown aggregate types are recorded applied and ignored, like
 //!   [`MemoryHq`](crate::sink::MemoryHq): a future HQ version may
 //!   interpret them, and they must not be retried forever.
@@ -75,8 +96,10 @@ use uuid::Uuid;
 use crate::error::SyncError;
 use crate::outbox::{DeltaBatch, OutboxEntry};
 use crate::reference::{
-    ReferenceSnapshot, ReferenceSource, list_reference_snapshots, parse_customer_snapshot,
-    parse_product_snapshot, snapshot_version, upsert_customer_exec, upsert_product_exec,
+    REFERENCE_TYPES, ReferenceSnapshot, ReferenceSource, delete_generic_exec, generic_table,
+    get_generic_snapshot_exec, is_tombstone, list_reference_snapshots, parse_customer_snapshot,
+    parse_merge_log_snapshot, parse_product_snapshot, snapshot_org_id, snapshot_version,
+    upsert_customer_exec, upsert_generic_exec, upsert_product_exec, valid_reference_payload,
 };
 use crate::sink::{ApplyReport, HqSink};
 use rp_db::models::{ArLedgerEntry, InventoryLedgerEntry, Transaction};
@@ -219,7 +242,16 @@ impl DbHq {
             })?;
         let mut tx = self.pool.begin().await.map_err(SyncError::Db)?;
         let mut report = ApplyReport::empty();
-        for entry in &batch.entries {
+        // merge_log entries apply after everything else in the
+        // batch, whatever order the entry ids sort in (UUIDv7
+        // ids minted in the same millisecond do not sort by
+        // mint order): the survivor/duplicate snapshots in the
+        // same batch must land before the merge that names
+        // them, or a first-sync merge would conflict on a
+        // missing duplicate. Stable otherwise.
+        let mut ordered: Vec<&OutboxEntry> = batch.entries.iter().collect();
+        ordered.sort_by_key(|entry| entry.aggregate_type == "merge_log");
+        for entry in ordered {
             match entry.aggregate_type.as_str() {
                 "transaction" => {
                     self.apply_transaction(&mut tx, &store, batch, entry, &mut report)
@@ -229,7 +261,7 @@ impl DbHq {
                     self.apply_ledger(&mut tx, &store, batch, entry, &mut report)
                         .await?;
                 }
-                "customer" | "product" => {
+                aggregate_type if REFERENCE_TYPES.contains(&aggregate_type) => {
                     self.apply_reference(&mut tx, &store, batch, entry, &mut report)
                         .await?;
                 }
@@ -297,6 +329,37 @@ impl DbHq {
         Ok(())
     }
 
+    /// Record a resolved audit note in `sync_conflicts` for an
+    /// entry that WAS applied (a late entry repointed through a
+    /// merge chain): the row is born resolved, so it is an
+    /// audit trail, not open operator triage, and the entry
+    /// stays in `applied_ids` — never quarantined.
+    async fn record_audit_note(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        batch: &DeltaBatch,
+        entry: &OutboxEntry,
+        reason: &str,
+    ) -> Result<(), SyncError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO sync_conflicts (entry_id, store_id, aggregate_type, aggregate_id, reason, payload_json, created_at, resolved_at, resolution_note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(entry_id) DO NOTHING",
+        )
+        .bind(entry.id.to_string())
+        .bind(batch.store_id.to_string())
+        .bind(&entry.aggregate_type)
+        .bind(entry.aggregate_id.to_string())
+        .bind(reason)
+        .bind(entry.payload.to_string())
+        .bind(&now)
+        .bind(&now)
+        .bind("applied after merge repoint; totals unchanged")
+        .execute(&mut **tx)
+        .await
+        .map_err(SyncError::Db)?;
+        Ok(())
+    }
+
     async fn apply_transaction(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -305,7 +368,7 @@ impl DbHq {
         entry: &OutboxEntry,
         report: &mut ApplyReport,
     ) -> Result<(), SyncError> {
-        let Some(candidate) = transaction_from_payload(entry, store) else {
+        let Some(mut candidate) = transaction_from_payload(entry, store) else {
             // Unparseable payload: record applied, skip (MemoryHq
             // convention — the money still lands via the ledger
             // entries, which are separate outbox entries).
@@ -317,13 +380,67 @@ impl DbHq {
             report.applied_ids.push(entry.id);
             return Ok(());
         };
+        // Late sale against a merged-away customer (rule 4):
+        // repoint through the merged_into chain to the survivor
+        // before insert, totals unchanged. Product line ids in
+        // the payload (when a payload carries lines) resolve
+        // the same way for the audit note; the line stock/AR
+        // movement itself repoints in apply_ledger.
+        let mut repoint_notes: Vec<String> = Vec::new();
+        if let Some(customer_id) = candidate.customer_id {
+            let chain =
+                rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Customer, customer_id)
+                    .await
+                    .map_err(db_err)?;
+            let survivor = *chain.last().expect("chain is never empty");
+            if survivor != customer_id {
+                candidate.customer_id = Some(survivor);
+                repoint_notes.push(format!("customer {customer_id} -> {survivor}"));
+            }
+        }
+        if let Some(lines) = entry.payload.get("lines").and_then(|v| v.as_array()) {
+            for line in lines {
+                if let Some(product_id) = payload_opt_uuid(line, "product_id") {
+                    let chain =
+                        rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Product, product_id)
+                            .await
+                            .map_err(db_err)?;
+                    let survivor = *chain.last().expect("chain is never empty");
+                    if survivor != product_id {
+                        repoint_notes.push(format!("product {product_id} -> {survivor}"));
+                    }
+                }
+            }
+        }
         // Conflict check first: a stored row with different content
         // is skipped and recorded, never overwritten, and never
-        // marked applied — the edge leaves it pending.
+        // marked applied — the edge leaves it pending. A stored
+        // row naming the duplicate where the repointed candidate
+        // names the survivor is the same transaction, not a
+        // conflict: its customer repoints below.
         let existing = rp_db::get_transaction_exec(&mut **tx, entry.aggregate_id)
             .await
             .map_err(db_err)?;
+        let mut existing_customer_repoint = false;
         if let Some(stored) = &existing
+            && !transaction_same_content(stored, &candidate, &entry.payload)
+            && let Some(stored_customer) = stored.customer_id
+            && candidate.customer_id.is_some()
+            && stored_customer != candidate.customer_id.expect("checked above")
+        {
+            let chain =
+                rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Customer, stored_customer)
+                    .await
+                    .map_err(db_err)?;
+            if chain.last() == candidate.customer_id.as_ref() {
+                let mut adjusted = stored.clone();
+                adjusted.customer_id = candidate.customer_id;
+                existing_customer_repoint =
+                    transaction_same_content(&adjusted, &candidate, &entry.payload);
+            }
+        }
+        if let Some(stored) = &existing
+            && !existing_customer_repoint
             && !transaction_same_content(stored, &candidate, &entry.payload)
         {
             self.record_conflict(
@@ -345,6 +462,40 @@ impl DbHq {
                 rp_db::insert_transaction(&mut **tx, &candidate)
                     .await
                     .map_err(db_err)?;
+                if !repoint_notes.is_empty() {
+                    self.record_audit_note(
+                        tx,
+                        batch,
+                        entry,
+                        &format!(
+                            "merge repointed late transaction {}: {}; entry applied, totals unchanged",
+                            entry.aggregate_id,
+                            repoint_notes.join(", ")
+                        ),
+                    )
+                    .await?;
+                }
+            } else if existing_customer_repoint {
+                sqlx::query("UPDATE transactions SET customer_id = $1 WHERE id = $2")
+                    .bind(candidate.customer_id.map(|id| id.to_string()))
+                    .bind(candidate.id.to_string())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(SyncError::Db)?;
+                self.record_audit_note(
+                    tx,
+                    batch,
+                    entry,
+                    &format!(
+                        "merge repointed stored transaction {} customer to survivor {}; entry applied, totals unchanged",
+                        entry.aggregate_id,
+                        candidate
+                            .customer_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_default()
+                    ),
+                )
+                .await?;
             }
             // Return reason pick (Wave 7 #27): stamp it when the
             // payload carries one. Idempotent, so a same-content
@@ -389,12 +540,13 @@ impl DbHq {
         Ok(())
     }
 
-    /// Rule 3, DB edition: apply one `customer` / `product`
-    /// reference entry. Newest `sync_version` wins; equal versions
-    /// break toward the incoming record. The entry is always
-    /// resolved (marked applied) — the resolution is deterministic,
-    /// so it never stays pending — but the losing version is always
-    /// recorded in `sync_conflicts` first, so nothing is silently
+    /// Rule 3, DB edition: apply one reference entry (customer,
+    /// product, or a generic table row). Newest `sync_version`
+    /// wins; equal versions break toward the incoming record.
+    /// The entry is always resolved (marked applied) — the
+    /// resolution is deterministic, so it never stays pending —
+    /// but the losing version is always recorded in
+    /// `sync_conflicts` first, so nothing is silently
     /// overwritten:
     /// * incoming older than the newest stored applied entry → the
     ///   incoming payload is the loser (recorded, row untouched);
@@ -403,6 +555,14 @@ impl DbHq {
     /// * first sight of the id, but the HQ table already holds a
     ///   different row (HQ-seeded) → that row is the loser
     ///   (recorded from the live row, row replaced).
+    ///
+    /// `merge_log` is the exception: it applies through
+    /// `rp_db::apply_remote_merge_exec` (repoint + log insert +
+    /// audit in this batch transaction), and a merge conflict
+    /// (different survivor, missing survivor/duplicate) is
+    /// recorded and NOT marked applied, so the edge quarantines
+    /// it — the transaction-conflict handling, never an
+    /// overwrite.
     async fn apply_reference(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -411,11 +571,10 @@ impl DbHq {
         entry: &OutboxEntry,
         report: &mut ApplyReport,
     ) -> Result<(), SyncError> {
-        let valid = match entry.aggregate_type.as_str() {
-            "customer" => parse_customer_snapshot(&entry.payload).is_some(),
-            "product" => parse_product_snapshot(&entry.payload).is_some(),
-            _ => false,
-        };
+        let valid =
+            valid_reference_payload(&entry.aggregate_type, &entry.payload, entry.aggregate_id)
+                && (entry.aggregate_type != "merge_log"
+                    || parse_merge_log_snapshot(&entry.payload).is_some());
         if !valid {
             // Unparseable payload: record applied, skip (the
             // MemoryHq convention for unparseable payloads).
@@ -425,6 +584,41 @@ impl DbHq {
                 report.duplicates += 1;
             }
             report.applied_ids.push(entry.id);
+            return Ok(());
+        }
+        if entry.aggregate_type == "merge_log" {
+            // A merge for another org is recorded applied and
+            // skipped — an edge must never plant rows into an
+            // org it does not belong to.
+            if snapshot_org_id(&entry.payload) != Some(store.org_id) {
+                if self.mark_applied(tx, batch, entry).await? {
+                    report.applied += 1;
+                } else {
+                    report.duplicates += 1;
+                }
+                report.applied_ids.push(entry.id);
+                return Ok(());
+            }
+            let remote = parse_merge_log_snapshot(&entry.payload).expect("valid above");
+            let outcome = rp_db::apply_remote_merge_exec(tx, Some(store.id), &remote)
+                .await
+                .map_err(db_err)?;
+            match outcome {
+                rp_db::RemoteMergeOutcome::Applied(_)
+                | rp_db::RemoteMergeOutcome::AlreadyApplied => {
+                    if self.mark_applied(tx, batch, entry).await? {
+                        report.applied += 1;
+                    } else {
+                        report.duplicates += 1;
+                    }
+                    report.applied_ids.push(entry.id);
+                }
+                rp_db::RemoteMergeOutcome::Conflict(reason) => {
+                    self.record_conflict(tx, batch, entry, &reason).await?;
+                    report.conflicts += 1;
+                    report.conflict_ids.push(entry.id);
+                }
+            }
             return Ok(());
         }
         // The newest stored applied entry for this aggregate (if
@@ -481,15 +675,21 @@ impl DbHq {
                     }
                 } else {
                     let live = match entry.aggregate_type.as_str() {
-                        "customer" => rp_db::get_customer(&self.pool, entry.aggregate_id)
+                        "customer" => rp_db::get_customer_exec(&mut **tx, entry.aggregate_id)
                             .await
                             .ok()
                             .map(|row| crate::reference::customer_snapshot(&row)),
-                        "product" => rp_db::get_product(&self.pool, entry.aggregate_id)
+                        "product" => rp_db::get_product_exec(&mut **tx, entry.aggregate_id)
                             .await
                             .ok()
                             .map(|row| crate::reference::product_snapshot(&row)),
-                        _ => None,
+                        _ => match generic_table(&entry.aggregate_type) {
+                            Some(spec) => {
+                                get_generic_snapshot_exec(&mut **tx, spec, entry.aggregate_id)
+                                    .await?
+                            }
+                            None => None,
+                        },
                     };
                     if let Some(live) = live
                         && crate::reference::strip_version_for_compare(&live)
@@ -511,20 +711,26 @@ impl DbHq {
                 // A reference row for another org is recorded
                 // applied and skipped — an edge must never plant
                 // rows into an org it does not belong to.
-                match entry.aggregate_type.as_str() {
-                    "customer" => {
-                        let row = parse_customer_snapshot(&entry.payload).expect("valid above");
-                        if row.org_id == store.org_id {
+                if snapshot_org_id(&entry.payload) == Some(store.org_id) {
+                    match entry.aggregate_type.as_str() {
+                        "customer" => {
+                            let row = parse_customer_snapshot(&entry.payload).expect("valid above");
                             upsert_customer_exec(&mut **tx, &row).await?;
                         }
-                    }
-                    "product" => {
-                        let row = parse_product_snapshot(&entry.payload).expect("valid above");
-                        if row.org_id == store.org_id {
+                        "product" => {
+                            let row = parse_product_snapshot(&entry.payload).expect("valid above");
                             upsert_product_exec(&mut **tx, &row).await?;
                         }
+                        _ => {
+                            let spec = generic_table(&entry.aggregate_type)
+                                .expect("apply_reference is only called for reference types");
+                            if is_tombstone(&entry.payload) {
+                                delete_generic_exec(&mut **tx, spec, entry.aggregate_id).await?;
+                            } else {
+                                upsert_generic_exec(&mut **tx, spec, &entry.payload).await?;
+                            }
+                        }
                     }
-                    _ => unreachable!("apply_reference is only called for reference types"),
                 }
             }
             report.applied += 1;
@@ -623,29 +829,79 @@ impl DbHq {
             report.applied_ids.push(entry.id);
             return Ok(());
         }
+        // Late ledger entry against a merged-away id (rule 4):
+        // repoint through the merged_into chain to the survivor
+        // before insert, amount/delta unchanged, entry applied
+        // with a resolved audit note — never quarantined.
         match entry.aggregate_type.as_str() {
             "inventory_ledger" => {
-                if let Some(row) = inventory_from_payload(entry, store)
+                if let Some(mut row) = inventory_from_payload(entry, store)
                     && rp_db::get_inventory_entry_exec(&mut **tx, entry.aggregate_id)
                         .await
                         .map_err(db_err)?
                         .is_none()
                 {
+                    let chain = rp_db::resolve_merged_chain_exec(
+                        tx,
+                        rp_db::MergeKind::Product,
+                        row.product_id,
+                    )
+                    .await
+                    .map_err(db_err)?;
+                    let survivor = *chain.last().expect("chain is never empty");
+                    let repointed = survivor != row.product_id;
+                    let duplicate = row.product_id;
+                    row.product_id = survivor;
                     rp_db::insert_inventory_delta(&mut **tx, &row)
                         .await
                         .map_err(db_err)?;
+                    if repointed {
+                        self.record_audit_note(
+                            tx,
+                            batch,
+                            entry,
+                            &format!(
+                                "merge repointed late inventory_ledger {} product {duplicate} -> {survivor}; entry applied, totals unchanged",
+                                entry.aggregate_id
+                            ),
+                        )
+                        .await?;
+                    }
                 }
             }
             "ar_ledger" => {
-                if let Some(row) = ar_from_payload(entry, store)
+                if let Some(mut row) = ar_from_payload(entry, store)
                     && rp_db::get_ar_entry_exec(&mut **tx, entry.aggregate_id)
                         .await
                         .map_err(db_err)?
                         .is_none()
                 {
+                    let chain = rp_db::resolve_merged_chain_exec(
+                        tx,
+                        rp_db::MergeKind::Customer,
+                        row.customer_id,
+                    )
+                    .await
+                    .map_err(db_err)?;
+                    let survivor = *chain.last().expect("chain is never empty");
+                    let repointed = survivor != row.customer_id;
+                    let duplicate = row.customer_id;
+                    row.customer_id = survivor;
                     rp_db::insert_ar_entry_exec(&mut **tx, &row)
                         .await
                         .map_err(db_err)?;
+                    if repointed {
+                        self.record_audit_note(
+                            tx,
+                            batch,
+                            entry,
+                            &format!(
+                                "merge repointed late ar_ledger {} customer {duplicate} -> {survivor}; entry applied, totals unchanged",
+                                entry.aggregate_id
+                            ),
+                        )
+                        .await?;
+                    }
                 }
             }
             _ => unreachable!("apply_ledger is only called for ledger types"),

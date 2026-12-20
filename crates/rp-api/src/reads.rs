@@ -261,7 +261,7 @@ pub async fn edi_documents(
 }
 
 // --- Post-v1.2.9 reference pull (roadmap item 5) ---------------------------
-// `GET /api/v1/sync/reference?aggregate_type=customer|product` —
+// `GET /api/v1/sync/reference?aggregate_type=<reference type>` —
 // the HQ → edge half of bidirectional sync: the edge's
 // `RemoteHq::pull_reference` fetches HQ's current reference
 // snapshots (newest-applied version per row) and applies them
@@ -280,11 +280,12 @@ pub async fn sync_reference(
     State(state): State<ApiState>,
     Query(query): Query<SyncReferenceQuery>,
 ) -> ApiResult<Vec<rp_sync::ReferenceSnapshot>> {
-    if query.aggregate_type != "customer" && query.aggregate_type != "product" {
+    if !rp_sync::REFERENCE_TYPES.contains(&query.aggregate_type.as_str()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
             format!(
-                "aggregate_type must be 'customer' or 'product', got '{}'",
+                "aggregate_type must be one of {}, got '{}'",
+                rp_sync::REFERENCE_TYPES.join(", "),
                 query.aggregate_type
             ),
         ));

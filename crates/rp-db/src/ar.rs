@@ -141,9 +141,18 @@ fn reorder_point_from_row(row: &sqlx::any::AnyRow) -> Result<ReorderPoint, DbErr
 /// One customer by id. Needed by the edge credit check; the
 /// Phase 0 repo only had lookup by account number.
 pub async fn get_customer(pool: &AnyPool, id: Uuid) -> Result<Customer, DbError> {
+    get_customer_exec(pool, id).await
+}
+
+/// [`get_customer`] on any executor (sync ingest reads the
+/// live row inside its batch transaction).
+pub async fn get_customer_exec<'e, E>(executor: E, id: Uuid) -> Result<Customer, DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
     let row = sqlx::query("SELECT * FROM customers WHERE id = $1")
         .bind(uuid_str(id))
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
         .map_err(not_found(&format!("customer {id}")))?;
     crate::repos::customer_from_row(&row)

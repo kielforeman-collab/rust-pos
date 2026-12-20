@@ -88,7 +88,7 @@ impl RemoteHq {
     }
 
     /// Pull HQ's current reference snapshots for one aggregate type
-    /// (`customer` / `product`) — the HQ → edge half of
+    /// (any of `rp_sync::REFERENCE_TYPES`) — the HQ → edge half of
     /// bidirectional sync. Same Bearer token as the push (a staff
     /// session with `SyncIngest` or a store `rss_` service token).
     pub async fn pull_reference(
