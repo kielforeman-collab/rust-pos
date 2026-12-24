@@ -10,9 +10,13 @@
 //! * Bill pay: the amount is authorized through the configured
 //!   `PaymentProvider` (mock in dev — no live payment API, no card
 //!   data stored) and, only on approval, posted to AR with FIFO
-//!   allocation. The idempotency key makes a retried payment a
-//!   no-op: the original payment record is returned and nothing is
-//!   posted twice. No surcharge is applied to bill-pay in v0.6.
+//!   allocation — AR entry, allocations and the idempotency
+//!   record in one transaction, with the authorization voided
+//!   if posting fails (including losing a same-key race), so no
+//!   orphan charge is left behind. The idempotency key makes a
+//!   retried payment a no-op: the original payment record is
+//!   returned and nothing is posted twice. No surcharge is
+//!   applied to bill-pay in v0.6.
 //! * Formula reorder: look up a stored formula and re-create the
 //!   sale line for it — same base product, priced through the
 //!   normal matrix-pricing path, with the line linked to the
@@ -20,8 +24,9 @@
 //!   POS never drives a tint machine.
 //! * BOPIS: a public pickup order. Placing it authorizes the card
 //!   (mock in dev), reserves stock (committed) and records the
-//!   payment; the counter completes the pickup, which moves
-//!   committed stock to sold and closes the order.
+//!   payment — voiding the authorization if persisting fails,
+//!   like bill pay; the counter completes the pickup, which
+//!   moves committed stock to sold and closes the order.
 //! * Mobile KPIs: today's sales, open quotes/orders, total open
 //!   AR, deliveries out — derived at read time, never stored.
 //!
@@ -257,6 +262,13 @@ impl Edge {
         if let Some(existing) =
             rp_db::get_portal_payment(self.pool(), &intent.idempotency_key).await?
         {
+            // A key is one customer's payment: replaying another
+            // customer's key must not return (or leak) theirs.
+            if existing.customer_id != intent.customer_id {
+                return Err(EdgeError::InvalidInput(
+                    "idempotency key was already used for a different customer".to_string(),
+                ));
+            }
             let allocations =
                 rp_db::list_allocations_for_payment(self.pool(), existing.payment_entry_id).await?;
             return Ok(BillPayResult {
@@ -288,24 +300,55 @@ impl Edge {
                 authorized.status, intent.idempotency_key
             )));
         }
-        let posted = self
-            .post_ar_payment(intent.customer_id, intent.amount, &intent.method)
-            .await?;
-        let mut db_tx = self.pool().begin().await.map_err(DbError::Sqlx)?;
-        rp_db::insert_portal_payment(
-            &mut *db_tx,
-            &PortalPaymentRow {
-                idempotency_key: intent.idempotency_key.clone(),
-                customer_id: intent.customer_id,
-                payment_entry_id: posted.payment_entry_id,
-                amount: intent.amount.amount(),
-                method: intent.method.clone(),
-                provider_reference: authorized.reference.clone(),
-                created_at: Utc::now(),
-            },
-        )
-        .await?;
-        db_tx.commit().await.map_err(DbError::Sqlx)?;
+        // Post AR + allocations + idempotency record in one
+        // transaction. Any failure voids the authorization just
+        // taken — the customer is never left with an orphan
+        // charge and no AR credit. Losing a same-key race is
+        // one such failure (the winner's record insert hits the
+        // primary key first): void ours, then replay the
+        // winner's payment exactly like a sequential retry.
+        let posted = match self
+            .post_ar_payment_with_portal_record(
+                intent.customer_id,
+                intent.amount,
+                &intent.method,
+                &intent.idempotency_key,
+                &authorized.reference,
+            )
+            .await
+        {
+            Ok(posted) => posted,
+            Err(err) => {
+                self.void_authorized_cards(
+                    provider.as_ref(),
+                    std::slice::from_ref(&authorized.reference),
+                    Some(intent.customer_id),
+                    "portal_bill_pay",
+                )
+                .await;
+                if let Ok(Some(existing)) =
+                    rp_db::get_portal_payment(self.pool(), &intent.idempotency_key).await
+                    && existing.customer_id == intent.customer_id
+                {
+                    let allocations =
+                        rp_db::list_allocations_for_payment(self.pool(), existing.payment_entry_id)
+                            .await?;
+                    return Ok(BillPayResult {
+                        payment_entry_id: existing.payment_entry_id,
+                        customer_id: existing.customer_id,
+                        amount: Money::new(existing.amount, self.currency()),
+                        method: existing.method,
+                        provider_reference: existing.provider_reference,
+                        allocations: allocations
+                            .iter()
+                            .map(|a| (a.charge_entry_id, a.allocated_amount))
+                            .collect(),
+                        replayed: true,
+                    });
+                }
+                return Err(err);
+            }
+        };
         Ok(BillPayResult {
             payment_entry_id: posted.payment_entry_id,
             customer_id: posted.customer_id,
@@ -381,101 +424,124 @@ impl Edge {
                 authorized.status
             )));
         }
-        let tx_id = Uuid::now_v7();
-        let now = Utc::now();
-        let doc_number = next_doc_number(
-            rp_db::count_transactions_for_store(self.pool(), self.config().store_id).await?,
-        );
-        let mut db_tx = self.pool().begin().await.map_err(DbError::Sqlx)?;
-        self.insert_order_tx(
-            &mut db_tx,
-            OrderTxParams {
-                tx_id,
-                doc_number: &doc_number,
-                customer_id: None,
-                job_id: None,
-                priced: &priced,
-                fulfillment_mode: Fulfillment::Pickup.as_str(),
-                scheduled_at: Some(req.scheduled_at),
-                now,
-            },
-        )
-        .await?;
-        for (index, line) in priced.lines.iter().enumerate() {
-            rp_db::insert_transaction_line(
-                &mut *db_tx,
-                &TransactionLine {
-                    id: Uuid::now_v7(),
-                    transaction_id: tx_id,
-                    line_no: (index + 1) as i32,
-                    product_id: line.product_id,
-                    description: line.description.clone(),
-                    qty: line.qty,
-                    uom_code: line.uom.clone(),
-                    unit_price: line.unit_price.amount(),
-                    base_unit_cost: line.unit_cost.amount(),
-                    tint_unit_cost: Decimal::ZERO,
-                    discount_amount: Decimal::ZERO,
-                    tax_amount: line.tax_amount.amount(),
-                    eco_fee_amount: line.eco_fee_amount.amount(),
-                    line_total: line.line_total.amount(),
-                    tint_formula_id: None,
-                    prompts_json: serde_json::json!({}),
-                    vertical_spec_json: serde_json::json!({}),
-                    linked_po_line_id: None,
-                    fulfilled_qty: Decimal::ZERO,
+        // Persist order + lines + stock reservation + payment in
+        // one transaction. Any failure voids the authorization
+        // just taken (the bill-pay pattern) — the guest is never
+        // left with an orphan charge and no order; a void that
+        // itself fails lands a `void_failed` audit row via
+        // `void_authorized_cards`.
+        let persist_result: Result<(Uuid, String), EdgeError> = async {
+            let tx_id = Uuid::now_v7();
+            let now = Utc::now();
+            let doc_number = next_doc_number(
+                rp_db::count_transactions_for_store(self.pool(), self.config().store_id).await?,
+            );
+            let mut db_tx = self.pool().begin().await.map_err(DbError::Sqlx)?;
+            self.insert_order_tx(
+                &mut db_tx,
+                OrderTxParams {
+                    tx_id,
+                    doc_number: &doc_number,
+                    customer_id: None,
+                    job_id: None,
+                    priced: &priced,
+                    fulfillment_mode: Fulfillment::Pickup.as_str(),
+                    scheduled_at: Some(req.scheduled_at),
+                    now,
                 },
             )
             .await?;
-        }
-        // Reserve the stock: committed up, on-hand untouched until
-        // pickup completes.
-        for line in &priced.lines {
-            let delta_id = Uuid::now_v7();
-            rp_db::insert_inventory_delta(
+            for (index, line) in priced.lines.iter().enumerate() {
+                rp_db::insert_transaction_line(
+                    &mut *db_tx,
+                    &TransactionLine {
+                        id: Uuid::now_v7(),
+                        transaction_id: tx_id,
+                        line_no: (index + 1) as i32,
+                        product_id: line.product_id,
+                        description: line.description.clone(),
+                        qty: line.qty,
+                        uom_code: line.uom.clone(),
+                        unit_price: line.unit_price.amount(),
+                        base_unit_cost: line.unit_cost.amount(),
+                        tint_unit_cost: Decimal::ZERO,
+                        discount_amount: Decimal::ZERO,
+                        tax_amount: line.tax_amount.amount(),
+                        eco_fee_amount: line.eco_fee_amount.amount(),
+                        line_total: line.line_total.amount(),
+                        tint_formula_id: None,
+                        prompts_json: serde_json::json!({}),
+                        vertical_spec_json: serde_json::json!({}),
+                        linked_po_line_id: None,
+                        fulfilled_qty: Decimal::ZERO,
+                    },
+                )
+                .await?;
+            }
+            // Reserve the stock: committed up, on-hand untouched until
+            // pickup completes.
+            for line in &priced.lines {
+                let delta_id = Uuid::now_v7();
+                rp_db::insert_inventory_delta(
+                    &mut *db_tx,
+                    &InventoryLedgerEntry {
+                        id: delta_id,
+                        org_id: self.config().org_id,
+                        store_id: self.config().store_id,
+                        product_id: line.product_id,
+                        lot_number: None,
+                        delta_on_hand: Decimal::ZERO,
+                        delta_committed: line.qty,
+                        delta_on_order: Decimal::ZERO,
+                        delta_in_transit: Decimal::ZERO,
+                        unit_cost: line.unit_cost.amount(),
+                        reason_type: "order".to_string(),
+                        reference_id: tx_id,
+                        created_at: now,
+                    },
+                )
+                .await?;
+            }
+            rp_db::insert_payment(
                 &mut *db_tx,
-                &InventoryLedgerEntry {
-                    id: delta_id,
-                    org_id: self.config().org_id,
-                    store_id: self.config().store_id,
-                    product_id: line.product_id,
-                    lot_number: None,
-                    delta_on_hand: Decimal::ZERO,
-                    delta_committed: line.qty,
-                    delta_on_order: Decimal::ZERO,
-                    delta_in_transit: Decimal::ZERO,
-                    unit_cost: line.unit_cost.amount(),
-                    reason_type: "order".to_string(),
-                    reference_id: tx_id,
+                &PaymentRow {
+                    id: Uuid::now_v7(),
+                    transaction_id: tx_id,
+                    tender: TenderKind::Card.as_str().to_string(),
+                    amount: grand_total.amount(),
+                    reference: authorized.reference.clone(),
+                    authorization: authorized.authorization.clone(),
                     created_at: now,
                 },
             )
             .await?;
+            rp_db::insert_bopis_order(
+                &mut *db_tx,
+                &BopisOrderRow {
+                    order_id: tx_id,
+                    pickup_name: req.pickup_name.clone(),
+                    contact: req.contact.clone(),
+                    created_at: now,
+                },
+            )
+            .await?;
+            db_tx.commit().await.map_err(DbError::Sqlx)?;
+            Ok((tx_id, doc_number))
         }
-        rp_db::insert_payment(
-            &mut *db_tx,
-            &PaymentRow {
-                id: Uuid::now_v7(),
-                transaction_id: tx_id,
-                tender: TenderKind::Card.as_str().to_string(),
-                amount: grand_total.amount(),
-                reference: authorized.reference.clone(),
-                authorization: authorized.authorization.clone(),
-                created_at: now,
-            },
-        )
-        .await?;
-        rp_db::insert_bopis_order(
-            &mut *db_tx,
-            &BopisOrderRow {
-                order_id: tx_id,
-                pickup_name: req.pickup_name.clone(),
-                contact: req.contact.clone(),
-                created_at: now,
-            },
-        )
-        .await?;
-        db_tx.commit().await.map_err(DbError::Sqlx)?;
+        .await;
+        let (tx_id, doc_number) = match persist_result {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                self.void_authorized_cards(
+                    provider.as_ref(),
+                    std::slice::from_ref(&authorized.reference),
+                    None,
+                    "bopis_order",
+                )
+                .await;
+                return Err(err);
+            }
+        };
         Ok(BopisOrderResponse {
             order_id: tx_id,
             doc_number,
@@ -575,10 +641,11 @@ impl Edge {
     /// Outside Sales KPIs: today's completed sales, open
     /// quotes/orders, total open AR and deliveries out now.
     /// Derived at read time from the edge ledger, never stored.
-    /// "Today" is the UTC calendar day — the store-local day is a
-    /// follow-up once the edge carries a timezone.
+    /// "Today" is the store-local calendar day (the store row's
+    /// IANA timezone, the same helper the reports bucket by).
     pub async fn mobile_kpis(&self, store_id: Uuid) -> Result<MobileKpis, EdgeError> {
-        let today = Utc::now().date_naive();
+        let (_timezone, tz) = rp_reports::store_timezone(self.pool(), store_id).await?;
+        let today = rp_reports::local_today(tz);
         let date = today.to_string();
         let currency = self.currency();
         let transactions = rp_db::list_transactions_for_store(self.pool(), store_id).await?;
@@ -589,7 +656,7 @@ impl Edge {
         for tx in &transactions {
             if tx.status == "completed"
                 && tx.doc_type == "sale"
-                && tx.created_at.date_naive() == today
+                && rp_reports::local_date(tx.created_at, tz) == today
             {
                 sales_today += tx.grand_total;
                 sales_today_count += 1;

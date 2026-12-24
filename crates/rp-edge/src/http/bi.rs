@@ -686,3 +686,157 @@ pub(super) async fn bi_same_store(
             .unwrap()),
     }
 }
+
+// --- standard reports -------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct BiStandardReportQuery {
+    pub store_id: Option<Uuid>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub as_of: Option<String>,
+    pub dimension: Option<String>,
+    pub format: Option<String>,
+}
+
+/// Month-to-date `[from, to]` defaults shared by the standard
+/// period reports; a reversed range is a 400.
+fn standard_range(
+    query: &BiStandardReportQuery,
+) -> Result<(NaiveDate, NaiveDate), (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let from = bi_date("from", &query.from, month_start)?;
+    let to = bi_date("to", &query.to, today)?;
+    if from > to {
+        return Err(bad_request(format!("from {from} is after to {to}")));
+    }
+    Ok((from, to))
+}
+
+fn standard_dimension(
+    query: &BiStandardReportQuery,
+    default: rp_reports::SalesDimension,
+) -> Result<rp_reports::SalesDimension, (StatusCode, Json<ErrorResponse>)> {
+    match &query.dimension {
+        None => Ok(default),
+        Some(text) => {
+            rp_reports::SalesDimension::parse(text).map_err(|err| bad_request(err.to_string()))
+        }
+    }
+}
+
+/// `GET /bi/sales-breakdown?from=&to=&store_id=&dimension=`
+/// — net-of-returns sales by department / vendor / clerk /
+/// price-list category (store-local days; defaults: month to
+/// date, `category`). `format=csv` downloads the rows plus a
+/// `TOTAL` row. Gated `ReportView` with the other BI reports.
+pub(super) async fn bi_sales_breakdown(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiStandardReportQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let (from, to) = standard_range(&query)?;
+    let dimension = standard_dimension(&query, rp_reports::SalesDimension::Category)?;
+    let report = edge
+        .sales_breakdown_report(store_or_default(&edge, query.store_id), from, to, dimension)
+        .await
+        .map_err(err_response)?;
+    super::json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("sales-by-{}-{from}-{to}.csv", dimension.as_str()),
+        rp_reports::render_sales_breakdown_csv(&report),
+    )
+}
+
+/// `GET /bi/gross-margin?from=&to=&store_id=&dimension=category|vendor`
+/// — revenue / COGS / margin / percent by category (default) or
+/// vendor, net of returns. `format=csv` as above.
+pub(super) async fn bi_gross_margin(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiStandardReportQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let (from, to) = standard_range(&query)?;
+    let dimension = standard_dimension(&query, rp_reports::SalesDimension::Category)?;
+    if !matches!(
+        dimension,
+        rp_reports::SalesDimension::Category | rp_reports::SalesDimension::Vendor
+    ) {
+        return Err(bad_request(format!(
+            "gross margin dimension must be category or vendor, got {:?}",
+            dimension.as_str()
+        )));
+    }
+    let report = edge
+        .gross_margin_report(store_or_default(&edge, query.store_id), from, to, dimension)
+        .await
+        .map_err(err_response)?;
+    super::json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("gross-margin-by-{}-{from}-{to}.csv", dimension.as_str()),
+        rp_reports::render_gross_margin_csv(&report),
+    )
+}
+
+/// `GET /bi/returns-by-reason?from=&to=&store_id=` — completed
+/// returns by reason code + clerk (count / qty / amount).
+/// `format=csv` as above.
+pub(super) async fn bi_returns_by_reason(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiStandardReportQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let (from, to) = standard_range(&query)?;
+    let report = edge
+        .returns_by_reason_report(store_or_default(&edge, query.store_id), from, to)
+        .await
+        .map_err(err_response)?;
+    super::json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("returns-by-reason-{from}-{to}.csv"),
+        rp_reports::render_returns_by_reason_csv(&report),
+    )
+}
+
+/// `GET /bi/open-documents?store_id=&as_of=` — open layaways /
+/// quotes / parked holds with age buckets and balance owing
+/// (defaults: this store, today). `format=csv` as above.
+pub(super) async fn bi_open_documents(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiStandardReportQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let today = chrono::Utc::now().date_naive();
+    let as_of = bi_date("as_of", &query.as_of, today)?;
+    let report = edge
+        .open_documents_aging_report(store_or_default(&edge, query.store_id), as_of)
+        .await
+        .map_err(err_response)?;
+    super::json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("open-documents-{as_of}.csv"),
+        rp_reports::render_open_documents_csv(&report),
+    )
+}
+
+/// `GET /bi/shrinkage?from=&to=&store_id=` — period inventory
+/// adjustments / count variance at cost by reason and store.
+/// No `store_id` is every store in the org. `format=csv` as
+/// above.
+pub(super) async fn bi_shrinkage(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BiStandardReportQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let (from, to) = standard_range(&query)?;
+    let report = edge
+        .shrinkage_report(query.store_id, from, to)
+        .await
+        .map_err(err_response)?;
+    super::json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("shrinkage-{from}-{to}.csv"),
+        rp_reports::render_shrinkage_csv(&report),
+    )
+}

@@ -43,7 +43,9 @@ use rp_ar::{
     statement_period_key,
 };
 use rp_db::DbError;
-use rp_db::models::{ArAllocation, ArLedgerEntry, FinanceChargeSettings, StatementRow};
+use rp_db::models::{
+    ArAllocation, ArLedgerEntry, FinanceChargeSettings, PortalPaymentRow, StatementRow,
+};
 use rp_domain::{Currency, Money};
 use rp_sync::{Outbox, OutboxEntry};
 use rust_decimal::Decimal;
@@ -252,8 +254,34 @@ impl Edge {
         amount: Money,
         method: &str,
     ) -> Result<PostedArPayment, EdgeError> {
-        self.post_ar_payment_inner(customer_id, amount, method, None)
+        self.post_ar_payment_inner(customer_id, amount, method, None, None)
             .await
+    }
+
+    /// Portal bill pay posting: the AR payment, its FIFO
+    /// allocations, the outbox entry AND the portal idempotency
+    /// record land in ONE local transaction. The caller has
+    /// already authorized the card; if this transaction fails —
+    /// including losing a same-idempotency-key race to a
+    /// concurrent request, whose record insert hits the primary
+    /// key — nothing posts and the caller voids the
+    /// authorization, so no orphan charge and no double post.
+    pub(crate) async fn post_ar_payment_with_portal_record(
+        &self,
+        customer_id: Uuid,
+        amount: Money,
+        method: &str,
+        idempotency_key: &str,
+        provider_reference: &str,
+    ) -> Result<PostedArPayment, EdgeError> {
+        self.post_ar_payment_inner(
+            customer_id,
+            amount,
+            method,
+            None,
+            Some((idempotency_key.to_string(), provider_reference.to_string())),
+        )
+        .await
     }
 
     /// Take a payment on ONE open invoice (the Apply Payment
@@ -271,7 +299,7 @@ impl Edge {
         amount: Money,
         method: &str,
     ) -> Result<PostedArPayment, EdgeError> {
-        self.post_ar_payment_inner(customer_id, amount, method, Some(charge_entry_id))
+        self.post_ar_payment_inner(customer_id, amount, method, Some(charge_entry_id), None)
             .await
     }
 
@@ -281,6 +309,7 @@ impl Edge {
         amount: Money,
         method: &str,
         charge_entry_id: Option<Uuid>,
+        portal_record: Option<(String, String)>,
     ) -> Result<PostedArPayment, EdgeError> {
         if amount.is_negative() || amount.is_zero() {
             return Err(EdgeError::InvalidInput(format!(
@@ -373,6 +402,21 @@ impl Edge {
             ),
         )
         .await?;
+        if let Some((idempotency_key, provider_reference)) = &portal_record {
+            rp_db::insert_portal_payment(
+                &mut *db_tx,
+                &PortalPaymentRow {
+                    idempotency_key: idempotency_key.clone(),
+                    customer_id,
+                    payment_entry_id: payment_id,
+                    amount: amount.amount(),
+                    method: method.to_string(),
+                    provider_reference: provider_reference.clone(),
+                    created_at: now,
+                },
+            )
+            .await?;
+        }
         db_tx.commit().await.map_err(DbError::Sqlx)?;
         // After-balances, for the proof confirmation: the
         // customer's open balance and, for a targeted payment, the

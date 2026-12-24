@@ -5,7 +5,7 @@
 // if the role changed under it).
 
 import { useCallback, useEffect, useState } from 'react'
-import { getAuditLogs, listAdminUsers } from '../backofficeApi'
+import { getAuditLogs, getAuditLogsCsv, listAdminUsers } from '../backofficeApi'
 import type { AdminUserSummary, AuditLogEntry } from '../backofficeTypes'
 
 const ACTIONS = [
@@ -37,6 +37,15 @@ const ENTITY_TYPES = [
   'product_bulk',
   'store',
 ] as const
+
+function saveCsv(csv: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 function fmtTime(iso: string): string {
   const d = new Date(iso)
@@ -168,6 +177,32 @@ export default function AuditLogPanel({ onToast }: { onToast: (msg: string) => v
           onClick={() => void load()}
         >
           {loading ? 'Loading…' : 'Load'}
+        </button>
+        <button
+          type="button"
+          className="screen-btn"
+          disabled={loading || !rows}
+          onClick={() => {
+            getAuditLogsCsv({
+              actorUserId: actorUserId || undefined,
+              action: action || undefined,
+              entityType: entityType || undefined,
+              from: from || undefined,
+              to: to || undefined,
+              limit: 500,
+            })
+              .then((csv) => {
+                saveCsv(csv, 'audit-log.csv')
+                onToast('Audit log CSV downloaded.')
+              })
+              .catch((err) =>
+                onToast(
+                  err instanceof Error ? err.message : 'Could not download the audit log.',
+                ),
+              )
+          }}
+        >
+          Download CSV
         </button>
       </div>
       {!rows ? (

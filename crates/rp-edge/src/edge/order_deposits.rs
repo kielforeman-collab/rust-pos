@@ -17,8 +17,9 @@
 //! * [`Edge::take_order_deposit`] — take a deposit: card tenders
 //!   authorize through the edge's default provider first (auto-void
 //!   on a failed local commit, mirroring layaways); cash /
-//!   e-transfer / gift-card record the tender and reference with
-//!   no provider call. No surcharge is added — the deposit is a
+//!   e-transfer record the tender and reference with no
+//!   provider call. Gift-card tenders are rejected: no
+//!   gift-card ledger exists to approve against. No surcharge is added — the deposit is a
 //!   straight amount against the order total, so the amount
 //!   collected, the `payments` row and the credit toward the order
 //!   are the same number; any card surcharge is settled at the
@@ -50,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Edge;
-use super::checkout::void_authorized_cards;
+use super::checkout::reject_gift_card_tender;
 use crate::error::EdgeError;
 
 /// One open special order with its deposit position — the row the
@@ -240,6 +241,7 @@ impl Edge {
             note,
             cashier_id,
         } = params;
+        reject_gift_card_tender(tender)?;
         if tender == TenderKind::ChargeAccount {
             return Err(EdgeError::InvalidInput(
                 "a deposit cannot be charged to an account — it is money taken now".to_string(),
@@ -295,7 +297,8 @@ impl Edge {
                         .clone()
                         .filter(|r| !r.trim().is_empty())
                         .unwrap_or_else(|| "ETRANSFER".to_string()),
-                    TenderKind::GiftCard => "GIFT-CARD".to_string(),
+                    // Rejected up front: no gift-card ledger exists.
+                    TenderKind::GiftCard => unreachable!("gift-card tender rejected"),
                     _ => reference
                         .clone()
                         .filter(|r| !r.trim().is_empty())
@@ -376,7 +379,13 @@ impl Edge {
         match persist_result {
             Ok(deposit) => Ok(deposit),
             Err(err) => {
-                void_authorized_cards(provider, &authorized_card_refs).await;
+                self.void_authorized_cards(
+                    provider,
+                    &authorized_card_refs,
+                    cashier_id,
+                    "order_deposit",
+                )
+                .await;
                 Err(err)
             }
         }

@@ -7,9 +7,10 @@
 //!   (`salesperson_id: None`, name `"Unassigned"`), never dropped.
 //!   A rep id with no `salespeople` row (not synced yet) keeps its
 //!   id and reads `"Unknown rep"`.
-//! * **By time of day** — 24 hour buckets (0–23, UTC — the stored
-//!   `created_at` hour; no store-timezone conversion, matching the
-//!   other BI reports), always all 24, zero hours included.
+//! * **By time of day** — 24 hour buckets (0–23) in the store's
+//!   local timezone (the store row's IANA `timezone`; the report
+//!   carries the zone it bucketed by), always all 24, zero hours
+//!   included. Range/lapsed dates are store-local days too.
 //! * **Top customers** — the 50 customers with the largest sales
 //!   total in the range. Walk-ins (`customer_id` NULL) are
 //!   excluded — there is no customer to rank.
@@ -30,7 +31,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Months, NaiveDate, Timelike};
+use chrono::{Months, NaiveDate};
 use rp_domain::{Currency, Money};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -52,10 +53,10 @@ pub struct SalesByRepRow {
     pub total_sales: Money,
 }
 
-/// One UTC hour bucket of completed sales in the range.
+/// One store-local hour bucket of completed sales in the range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SalesByHourRow {
-    /// Hour of day, 0–23 UTC.
+    /// Hour of day, 0–23 store-local.
     pub hour: u32,
     pub sale_count: u32,
     pub total_sales: Money,
@@ -91,8 +92,8 @@ pub struct LapsedCustomerRow {
 }
 
 /// The four sales-report sections for one store over `[from, to]`
-/// (UTC calendar days, inclusive), lapsed window `months` ending
-/// at `to`.
+/// (store-local calendar days, inclusive), lapsed window `months`
+/// ending at `to`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SalesReports {
     pub org_id: Uuid,
@@ -101,9 +102,12 @@ pub struct SalesReports {
     pub to: NaiveDate,
     /// Lapsed window in months, ending at `to`.
     pub months: u32,
+    /// IANA timezone the days/hours were bucketed by.
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     /// By rep, largest total first (unassigned included).
     pub by_rep: Vec<SalesByRepRow>,
-    /// All 24 UTC hour buckets, 0–23.
+    /// All 24 store-local hour buckets, 0–23.
     pub by_hour: Vec<SalesByHourRow>,
     /// Top [`TOP_CUSTOMERS_LIMIT`] customers, largest total
     /// first; walk-ins excluded.
@@ -111,6 +115,10 @@ pub struct SalesReports {
     /// Never-purchased first, then longest-lapsed first, then
     /// account number.
     pub lapsed_customers: Vec<LapsedCustomerRow>,
+}
+
+fn default_timezone() -> String {
+    "UTC".to_string()
 }
 
 impl SalesReports {
@@ -132,7 +140,7 @@ impl SalesReports {
                 row.total_sales.amount()
             ));
         }
-        out.push_str("By hour (UTC):\n");
+        out.push_str(&format!("By hour ({}):\n", self.timezone));
         for row in &self.by_hour {
             out.push_str(&format!(
                 "  {:02}:00: {} sale(s), {}\n",
@@ -262,7 +270,7 @@ fn customer_display_name(customer: &rp_db::models::Customer) -> String {
 }
 
 /// Compute the sales reports set for one store over `[from, to]`
-/// (UTC calendar days, inclusive); the lapsed window is `months`
+/// (store-local calendar days, inclusive); the lapsed window is `months`
 /// ending at `to`. Completed `sale` documents only — returns are
 /// excluded, not netted (see module docs). A reversed range or a
 /// zero-month lapsed window is refused, not reported empty.
@@ -285,6 +293,7 @@ pub async fn sales_reports(
             "months must be between 1 and 120: {months}"
         )));
     }
+    let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
     let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
     let completed_sales: Vec<&rp_db::models::Transaction> = transactions
         .iter()
@@ -294,7 +303,7 @@ pub async fn sales_reports(
         .iter()
         .copied()
         .filter(|tx| {
-            let day = tx.created_at.date_naive();
+            let day = crate::standard::local_date(tx.created_at, tz);
             day >= from && day <= to
         })
         .collect();
@@ -336,7 +345,7 @@ pub async fn sales_reports(
     // --- by hour ------------------------------------------------------------
     let mut hour_totals: [(u32, Decimal); 24] = [(0, Decimal::ZERO); 24];
     for tx in &in_range {
-        let bucket = &mut hour_totals[tx.created_at.hour() as usize];
+        let bucket = &mut hour_totals[crate::standard::local_hour(tx.created_at, tz) as usize];
         bucket.0 += 1;
         bucket.1 += tx.subtotal;
     }
@@ -392,7 +401,7 @@ pub async fn sales_reports(
     // (later purchases do not un-lapse a customer in this report).
     let mut last_purchase: HashMap<Uuid, NaiveDate> = HashMap::new();
     for tx in &completed_sales {
-        let day = tx.created_at.date_naive();
+        let day = crate::standard::local_date(tx.created_at, tz);
         if day > to {
             continue;
         }
@@ -447,6 +456,7 @@ pub async fn sales_reports(
         from,
         to,
         months,
+        timezone,
         by_rep,
         by_hour,
         top_customers,
@@ -641,9 +651,9 @@ mod tests {
 
         let from = date(2026, 12, 1);
         let to = date(2026, 12, 31);
-        // Range sales: rep A 100+50 (cust 1, hours 9+14), rep B
-        // 200 (cust 2, hour 9), unassigned 25 walk-in (hour 14),
-        // rep B 10 (cust 3, hour 14).
+        // Range sales (UTC hours; Vancouver is UTC-8 in December,
+        // so local hours are 1 and 6): rep A 100+50 (cust 1),
+        // rep B 200 (cust 2), unassigned 25 walk-in, rep B 10.
         seed_tx(
             &pool,
             org_id,
@@ -764,12 +774,14 @@ mod tests {
         );
         assert_eq!(report.by_rep[2].salesperson_id, None);
 
-        // By hour: 24 buckets; 9 -> 2 sales / 300, 14 -> 3 / 85.
+        // By hour (store-local): 24 buckets; 1 -> 2 sales / 300,
+        // 6 -> 3 / 85.
+        assert_eq!(report.timezone, "America/Los_Angeles");
         assert_eq!(report.by_hour.len(), 24);
-        assert_eq!(report.by_hour[9].sale_count, 2);
-        assert_eq!(report.by_hour[9].total_sales.amount(), dec("300.0000"));
-        assert_eq!(report.by_hour[14].sale_count, 3);
-        assert_eq!(report.by_hour[14].total_sales.amount(), dec("85.0000"));
+        assert_eq!(report.by_hour[1].sale_count, 2);
+        assert_eq!(report.by_hour[1].total_sales.amount(), dec("300.0000"));
+        assert_eq!(report.by_hour[6].sale_count, 3);
+        assert_eq!(report.by_hour[6].total_sales.amount(), dec("85.0000"));
         assert_eq!(report.by_hour[0].sale_count, 0);
         assert_eq!(report.by_hour[0].total_sales.amount(), Decimal::ZERO);
 

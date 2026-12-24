@@ -26,6 +26,7 @@ import {
   notifyUnauthorized,
 } from './auth'
 import { parseScannerInput } from './scan'
+import type { XReport } from './backofficeTypes'
 import { cad } from './types'
 import type {
   ApplyReport,
@@ -108,7 +109,10 @@ async function http<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | '
       notifyUnauthorized()
       throw new UnauthorizedError()
     }
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return json as T
 }
@@ -122,6 +126,27 @@ async function httpGetOptional<T>(path: string): Promise<T | null> {
     if (e instanceof Error && e.message === 'HTTP 404') return null
     throw e
   }
+}
+
+/** CSV/text variant of `http` — same auth and error shape, raw body. */
+async function httpText(path: string): Promise<string> {
+  const res = await fetch(await apiUrl(path), {
+    headers: { ...authHeaders() },
+    credentials: 'include',
+  })
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSession()
+      notifyUnauthorized()
+      throw new UnauthorizedError()
+    }
+    const json = await res.json().catch(() => null)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
+  }
+  return res.text()
 }
 
 export const providerSwitchable = isTauri
@@ -251,6 +276,24 @@ export async function listCloseouts(limit = 20): Promise<TillCloseoutView[]> {
 
 export async function getDepositReport(till_id: string): Promise<BankDepositReport> {
   return http(`/pos/tills/${till_id}/deposit-report`)
+}
+
+/** Mid-shift X read — non-resetting, changes no state. */
+export async function getXReport(till_id: string): Promise<XReport> {
+  return http(`/pos/tills/${till_id}/x-report`)
+}
+
+export async function getXReportCsv(till_id: string): Promise<string> {
+  return httpText(`/pos/tills/${till_id}/x-report?format=csv`)
+}
+
+/** Z / close-out CSV for a closed till. */
+export async function getCloseoutCsv(till_id: string): Promise<string> {
+  return httpText(`/pos/tills/${till_id}/closeout?format=csv`)
+}
+
+export async function getDepositReportCsv(till_id: string): Promise<string> {
+  return httpText(`/pos/tills/${till_id}/deposit-report?format=csv`)
 }
 
 export async function parkHold(input: SaleInput): Promise<{ hold_id: string }> {
@@ -1299,6 +1342,10 @@ export async function getArAging(storeId: string): Promise<AgingView> {
   return http<AgingView>(`/ar/aging?store_id=${storeId}`)
 }
 
+export async function getArAgingCsv(storeId: string): Promise<string> {
+  return httpText(`/ar/aging?store_id=${encodeURIComponent(storeId)}&format=csv`)
+}
+
 export async function getArCollections(storeId: string): Promise<CollectionsView> {
   return http<CollectionsView>(`/ar/collections?store_id=${storeId}`)
 }
@@ -1716,6 +1763,11 @@ export async function listSpiffAccruals(
 export async function commissionReport(start: string, end: string): Promise<CommissionReport> {
   const q = new URLSearchParams({ start, end })
   return http<CommissionReport>(`/pos/commission/report?${q}`)
+}
+
+export async function commissionReportCsv(start: string, end: string): Promise<string> {
+  const q = new URLSearchParams({ start, end, format: 'csv' })
+  return httpText(`/pos/commission/report?${q}`)
 }
 
 export async function payCommission(req: {

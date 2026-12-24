@@ -6,6 +6,7 @@ import {
   getAccountTheme,
   getCustomerSummary,
   getInvoice,
+  getTransaction,
   getPriceLevels,
   getStatus,
   isTauri,
@@ -65,7 +66,8 @@ const TransfersScreen = lazy(() => import('./components/TransfersScreen'))
 const VendorsScreen = lazy(() => import('./components/VendorsScreen'))
 import PaymentModal from './components/PaymentModal'
 import ProductSearch from './components/ProductSearch'
-import Sidebar from './components/Sidebar'
+import Sidebar, { visibleNavItems } from './components/Sidebar'
+import type { InvoiceSearchRow } from './types'
 import Ticket from './components/Ticket'
 import TillPanel, { type FulfilmentMode } from './components/TillPanel'
 import TintModal from './components/TintModal'
@@ -237,6 +239,7 @@ function fallbackInvoice(
   jobName: string,
   requiredBy?: string,
   shipTo?: ShipToAddress,
+  storeName?: string,
 ): InvoiceData {
   const zero = cad('0.0000')
   const discounts = lines.reduce((acc, l) => {
@@ -261,7 +264,7 @@ function fallbackInvoice(
       : null
   const cashTender = tenders.find((t) => t.kind === 'Cash')
   return {
-    store_name: 'NORTH SHORE DECORATING CENTRE',
+    store_name: storeName?.trim() || 'Rust POS',
     doc_number: sale.doc_number,
     created_at: new Date().toISOString(),
     customer: customer
@@ -429,6 +432,14 @@ export default function App() {
   const [returnTxId, setReturnTxId] = useState('')
   const [returnSku, setReturnSku] = useState('')
   const [returnQty, setReturnQty] = useState('1')
+  // Return prefilled from Invoice history: the original sale's
+  // doc number + lines (qty editable, capped at the sold qty by
+  // the server), so nobody types a transaction UUID at the till.
+  const [returnDoc, setReturnDoc] = useState<string | null>(null)
+  const [returnLines, setReturnLines] = useState<
+    { product_id: string; sku: string; description: string; qty: string; soldQty: string }[]
+  >([])
+  const [returnOpen, setReturnOpen] = useState(false)
   // Return reason pick (Wave 7 #27): required — the Record
   // return button stays disabled until one is chosen, and the
   // server rejects a missing/retired code.
@@ -441,6 +452,17 @@ export default function App() {
       .then(setReturnReasonCodes)
       .catch(() => setReturnReasonCodes([]))
   }, [session])
+  // A role that cannot open the current screen (e.g. Warehouse
+  // landing on Transactions) is moved to its first visible
+  // section instead of a register that only 403s.
+  useEffect(() => {
+    if (!session) return
+    const visible = visibleNavItems(session.user.role)
+    if (visible.length > 0 && !visible.includes(activeNav)) {
+      setActiveNav(visible[0])
+    }
+  }, [session, activeNav])
+
   const [layawayDeposit, setLayawayDeposit] = useState('')
   const [layawayKind, setLayawayKind] = useState<TenderKind>('Cash')
 
@@ -745,6 +767,7 @@ export default function App() {
             jobName,
             requiredBy,
             shipTo,
+            storeName,
           ),
         reprint: false,
       })
@@ -876,24 +899,55 @@ export default function App() {
     }
   }
 
-  async function doReturn() {
-    if (!returnTxId.trim() || !returnSku.trim() || !returnReasonCodeId) return
+  async function startReturnFromHistory(row: InvoiceSearchRow) {
     try {
-      const found = await searchProducts({ sku: returnSku.trim(), limit: 1 })
-      if (found.length === 0) throw new Error(`Unknown SKU: ${returnSku.trim()}`)
-      const ret = await recordReturn(
-        returnTxId.trim(),
-        [{ product_id: found[0].product_id, qty: returnQty }],
-        returnReasonCodeId,
+      const tx = await getTransaction(row.id)
+      if (!tx) throw new Error(`Invoice ${row.doc_number} could not be loaded.`)
+      setReturnTxId(tx.id)
+      setReturnDoc(tx.doc_number)
+      setReturnLines(
+        tx.lines.map((l) => ({
+          product_id: l.product_id,
+          sku: l.sku ?? '',
+          description: l.description,
+          qty: l.qty,
+          soldQty: l.qty,
+        })),
       )
-      setLastSale(ret)
-      say(`Return ${ret.doc_number} recorded — ${fmtMoney(ret.grand_total)}.`)
-      await refreshStatus()
+      setActiveNav('Transactions')
+      setReturnOpen(true)
+      say(`Return for ${tx.doc_number} loaded — adjust quantities, pick a reason, record.`)
     } catch (e) {
       fail(e)
     }
   }
 
+  async function doReturn() {
+    if (!returnTxId.trim() || !returnReasonCodeId) return
+    try {
+      let lines: { product_id: string; qty: string }[]
+      if (returnLines.length > 0) {
+        lines = returnLines
+          .filter((l) => Number(l.qty) > 0)
+          .map((l) => ({ product_id: l.product_id, qty: l.qty }))
+        if (lines.length === 0) throw new Error('Set a return quantity above zero on at least one line.')
+      } else {
+        if (!returnSku.trim()) return
+        const found = await searchProducts({ sku: returnSku.trim(), limit: 1 })
+        if (found.length === 0) throw new Error(`Unknown SKU: ${returnSku.trim()}`)
+        lines = [{ product_id: found[0].product_id, qty: returnQty }]
+      }
+      const ret = await recordReturn(returnTxId.trim(), lines, returnReasonCodeId)
+      setLastSale(ret)
+      say(`Return ${ret.doc_number} recorded — ${fmtMoney(ret.grand_total)}.`)
+      setReturnLines([])
+      setReturnDoc(null)
+      setReturnTxId('')
+      await refreshStatus()
+    } catch (e) {
+      fail(e)
+    }
+  }
   async function doOpenTill() {
     if (!session?.user.id) {
       fail('Sign in before opening a till.')
@@ -1273,7 +1327,7 @@ export default function App() {
           setActiveNav(name)
           document.documentElement.classList.remove('nav-open')
         }}
-        onChangeLocation={() => say('Location switching is not wired in this build — single store (Main counter).')}
+        onChangeLocation={() => say('Change location is unavailable — this build serves a single store.')}
         onSwitchOperator={() => setSwitching(true)}
         onSignOut={() => void doLogout()}
       />
@@ -1281,13 +1335,13 @@ export default function App() {
       <main className="main">
         <Suspense fallback={<div className="screen-loading">Loading screen…</div>}>
         {activeNav === 'Invoice history' ? (
-          <InvoiceHistoryScreen onToast={say} />
+          <InvoiceHistoryScreen storeName={storeName} onReturn={(row) => void startReturnFromHistory(row)} onToast={say} />
         ) : activeNav === 'Fulfilment queue' ? (
           <FulfilmentQueueScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Deliveries' ? (
           <DeliveriesScreen onToast={say} />
         ) : activeNav === 'Deposits' ? (
-          <OrderDepositsScreen storeId={storeId} onToast={say} />
+          <OrderDepositsScreen storeId={storeId} userRole={session.user.role} onToast={say} />
         ) : activeNav === 'Orders' ? (
           <OrdersScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Transfers' ? (
@@ -1297,13 +1351,13 @@ export default function App() {
         ) : activeNav === 'Labels' ? (
           <LabelsScreen onToast={say} />
         ) : activeNav === 'Till close-out' ? (
-          <TillCloseoutScreen onToast={say} />
+          <TillCloseoutScreen userRole={session.user.role} onToast={say} />
         ) : activeNav === 'Customers' ? (
-          <AccountsScreen storeId={storeId} userRole={session.user.role} onToast={say} />
+          <AccountsScreen storeId={storeId} userRole={session.user.role} storeName={storeName} onToast={say} />
         ) : activeNav === 'CRM' ? (
           <CrmScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Products' ? (
-          <ProductsScreen storeId={storeId} onToast={say} />
+          <ProductsScreen storeId={storeId} userRole={session.user.role} onToast={say} />
         ) : activeNav === 'Price List' ? (
           <PriceListMatrixScreen onToast={say} />
         ) : activeNav === 'Vendors' ? (
@@ -1504,7 +1558,7 @@ export default function App() {
                         if (inv) setInvoice({ data: inv, reprint: true })
                         else {
                           setInvoice({
-                            data: fallbackInvoice(s, [], [], customer, customerSummary, fulfilment, deliveryFee, saleNote, clerkName, jobName),
+                            data: fallbackInvoice(s, [], [], customer, customerSummary, fulfilment, deliveryFee, saleNote, clerkName, jobName, undefined, undefined, storeName),
                             reprint: true,
                           })
                         }
@@ -1596,7 +1650,7 @@ export default function App() {
             onHold={() => void doParkHold()}
             onQuote={() => void doQuote()}
             onVoid={() => void doVoidSale()}
-            onOpenDrawer={() => say('Cash drawer opened.')}
+            onOpenDrawer={() => say('Open drawer is unavailable — no drawer-kick endpoint is wired in this build; the drawer opens on a cash sale or with its key.')}
             pendingSync={sync?.pending_count ?? '?'}
             onSync={() => void doSync()}
             provider={provider}
@@ -1606,22 +1660,62 @@ export default function App() {
             saleEmpty={lines.length === 0}
           />
 
-          <details className="more-section">
+          <details className="more-section" open={returnOpen} onToggle={(e) => setReturnOpen(e.currentTarget.open)}>
             <summary>Return &amp; layaway</summary>
             <div className="return-box">
-              <h3>Return</h3>
-              <label>
-                Original transaction id
-                <input value={returnTxId} onChange={(e) => setReturnTxId(e.target.value)} placeholder="UUID of the sale" />
-              </label>
-              <label>
-                Product SKU
-                <input value={returnSku} onChange={(e) => setReturnSku(e.target.value)} placeholder="SKU" />
-              </label>
-              <label>
-                Qty
-                <input value={returnQty} onChange={(e) => setReturnQty(e.target.value)} inputMode="decimal" />
-              </label>
+              <h3>Return{returnDoc ? ` — ${returnDoc}` : ''}</h3>
+              {returnLines.length > 0 ? (
+                <>
+                  <p className="hint">
+                    Lines from the original sale — set each quantity to what came back
+                    (0 = not returned). Start from Invoice history to load a different sale.
+                  </p>
+                  {returnLines.map((l, i) => (
+                    <label key={`${l.product_id}-${i}`}>
+                      {l.sku} — {l.description} (sold {l.soldQty})
+                      <input
+                        value={l.qty}
+                        inputMode="decimal"
+                        aria-label={`Return quantity for ${l.sku}`}
+                        onChange={(e) =>
+                          setReturnLines((prev) =>
+                            prev.map((x, j) => (j === i ? { ...x, qty: e.target.value } : x)),
+                          )
+                        }
+                      />
+                    </label>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReturnLines([])
+                      setReturnDoc(null)
+                      setReturnTxId('')
+                    }}
+                  >
+                    Clear loaded sale
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="hint">
+                    Tip: use Return on an Invoice history row to load the sale and its
+                    lines — no transaction id to type.
+                  </p>
+                  <label>
+                    Original transaction id (manual entry)
+                    <input value={returnTxId} onChange={(e) => setReturnTxId(e.target.value)} placeholder="UUID of the sale" />
+                  </label>
+                  <label>
+                    Product SKU
+                    <input value={returnSku} onChange={(e) => setReturnSku(e.target.value)} placeholder="SKU" />
+                  </label>
+                  <label>
+                    Qty
+                    <input value={returnQty} onChange={(e) => setReturnQty(e.target.value)} inputMode="decimal" />
+                  </label>
+                </>
+              )}
               <label>
                 Reason (required)
                 <select
@@ -1637,7 +1731,17 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              <button type="button" onClick={() => void doReturn()} disabled={!returnTxId.trim() || !returnSku.trim() || !returnReasonCodeId}>Record return</button>
+              <button
+                type="button"
+                onClick={() => void doReturn()}
+                disabled={
+                  !returnTxId.trim() ||
+                  !returnReasonCodeId ||
+                  (returnLines.length === 0 && !returnSku.trim())
+                }
+              >
+                Record return
+              </button>
             </div>
             <div className="layaway">
               <label>
@@ -1693,6 +1797,7 @@ export default function App() {
       )}
       {historyOpen && customer && (
         <HistoryModal
+          storeName={storeName}
           customer={customer}
           onReprint={(inv) => {
             setHistoryOpen(false)
@@ -1704,6 +1809,7 @@ export default function App() {
       )}
       {invoice && (
         <InvoiceView
+          storeName={storeName}
           invoice={invoice.data}
           reprint={invoice.reprint}
           autoEmail={emailInvoices && !!customer?.email}

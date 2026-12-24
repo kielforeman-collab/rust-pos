@@ -148,7 +148,7 @@ pub use tax_exempt_groups::{
 };
 pub use till_closeout::{
     BankDepositReport, CAD_DENOMINATIONS, CloseoutInput, DEFAULT_PAYOUT_CODES, DenominationCount,
-    PayoutCodeTotal, TillCloseoutView, TillPayoutView,
+    PayoutCodeTotal, TillCloseoutView, TillPayoutView, XReport, XTenderRow, render_x_report_csv,
 };
 pub use tinting::{ColorantView, CreateFormulaColorant, CreateTintFormulaRequest};
 pub use types::{

@@ -481,7 +481,7 @@ export default function TillPanel(props: TillPanelProps) {
           <button type="button" onClick={onVoid} disabled={saleEmpty}>Void</button>
           <button type="button" onClick={onHold} disabled={saleEmpty}>Hold sale (F7)</button>
           <button type="button" onClick={onQuote} disabled={saleEmpty}>Save as quote</button>
-          <button type="button" onClick={onOpenDrawer}>Open drawer</button>
+          <button type="button" onClick={onOpenDrawer} title="No drawer-kick endpoint is wired in this build">Open drawer (unavailable)</button>
           <button type="button" className="complete-btn" onClick={onComplete} disabled={completeDisabled}>
             Complete sale · {fmtMoney(cad(grandDue))}
           </button>

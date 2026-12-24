@@ -144,8 +144,21 @@
 //!   — manually discounted sale lines (defaults to today;
 //!   Wave 5 #18)
 //! * `GET /bi/sales-reports?from=&to=&months=&store_id=&format=json|csv`
-//!   — sales by rep / UTC hour, top 50 customers, lapsed
+//!   — sales by rep / store-local hour, top 50 customers, lapsed
 //!   customers (defaults: month to date, 12 months; Wave 5 #14)
+//! * `GET /bi/sales-breakdown?from=&to=&store_id=&dimension=department|vendor|clerk|category&format=json|csv`
+//!   — net-of-returns sales breakdown (`ReportView`)
+//! * `GET /bi/gross-margin?from=&to=&store_id=&dimension=category|vendor&format=json|csv`
+//!   — revenue / COGS / margin / percent (`ReportView`)
+//! * `GET /bi/returns-by-reason?from=&to=&store_id=&format=json|csv`
+//!   — returns by reason code + clerk (`ReportView`)
+//! * `GET /bi/open-documents?store_id=&as_of=&format=json|csv`
+//!   — open layaways/holds/quotes aging (`ReportView`)
+//! * `GET /bi/shrinkage?from=&to=&store_id=&format=json|csv`
+//!   — adjustments/count variance at cost by reason/store
+//!   (no `store_id` is every store; `ReportView`)
+//! * `GET /pos/tills/{id}/x-report?format=json|csv` — mid-shift
+//!   X read, non-resetting (`ReportView`)
 //! * `GET /bi/voided-orders?from=&to=&store_id=&format=json|csv`
 //!   — voided transactions with the void actor from the audit
 //!   trail (defaults to month to date; Wave 7 #27; `ReportView`)
@@ -163,7 +176,8 @@
 //!   tax, preset rates labelled unverified (defaults to the
 //!   month to date; Wave 7 #24; `ReportView`)
 //! * `GET /bi/inquiry?store_id=&start=&end=&customer_id=&product_id=&doc_type=`
-//!   — ad-hoc inquiry over completed transactions
+//!   — ad-hoc inquiry (completed documents; open quote/layaway/
+//!   order types return their open documents)
 //! * `GET /bi/email-outbox` — queued scheduled-email deliveries
 //! * `POST /bi/email-outbox/send` — deliver the outbox's queued
 //!   entries over SMTP when configured; reports the queue
@@ -452,9 +466,10 @@ use auth::{
     edge_setup, edge_setup_status, get_my_theme, update_my_theme,
 };
 use bi::{
-    bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_inquiry,
-    bi_inventory_valuation, bi_kpi, bi_price_exceptions, bi_sales_reports, bi_same_store,
-    bi_send_queued_mail, bi_slow_stock, bi_tax_remittance, inventory_history,
+    bi_accounting_export, bi_credit_hold, bi_dashboard, bi_eco, bi_email_outbox, bi_gross_margin,
+    bi_inquiry, bi_inventory_valuation, bi_kpi, bi_open_documents, bi_price_exceptions,
+    bi_returns_by_reason, bi_sales_breakdown, bi_sales_reports, bi_same_store, bi_send_queued_mail,
+    bi_shrinkage, bi_slow_stock, bi_tax_remittance, inventory_history,
 };
 use crm::{
     cancel_appointment, complete_activity, create_activity, create_appointment, create_saved_view,
@@ -540,7 +555,7 @@ use tax_exempt_groups::{
 };
 use till_closeout::{
     create_payout_code, get_cash_on_hand, get_closeout, get_current_till, get_deposit_report,
-    list_closeouts, list_payout_codes, list_payouts, list_petty_cash, record_payout,
+    get_x_report, list_closeouts, list_payout_codes, list_payouts, list_petty_cash, record_payout,
     record_petty_cash, set_payout_code_active,
 };
 
@@ -564,6 +579,44 @@ pub struct StoreQuery {
 
 fn store_or_default(edge: &Edge, store_id: Option<Uuid>) -> Uuid {
     store_id.unwrap_or(edge.config().store_id)
+}
+
+/// A CSV download response (`format=csv` on report endpoints).
+fn csv_response(filename: String, body: String) -> axum::response::Response {
+    axum::response::Response::builder()
+        .header("content-type", "text/csv")
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+/// JSON-or-CSV report response: `format=csv` downloads `csv`,
+/// omitted/`json` returns the serialized report, anything else
+/// is a 400 rather than a silent JSON fallback.
+fn json_or_csv<T: Serialize>(
+    format: Option<&str>,
+    report: &T,
+    filename: String,
+    csv: String,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    match format {
+        Some("csv") => Ok(csv_response(filename, csv)),
+        None | Some("json") => Ok(axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_string(report).unwrap(),
+            ))
+            .unwrap()),
+        Some(other) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("format must be json or csv, got {other:?}"),
+            }),
+        )),
+    }
 }
 
 /// `?date=YYYY-MM-DD` for the appointment day filter.
@@ -938,6 +991,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/pos/tills/{id}/closeout", get(get_closeout))
         .route("/pos/tills/closeouts", get(list_closeouts))
         .route("/pos/tills/{id}/deposit-report", get(get_deposit_report))
+        .route("/pos/tills/{id}/x-report", get(get_x_report))
         .route_layer(gate(AuthRule::AnyOf(vec![Permission::ReportView])));
 
     let void_routes = Router::new()
@@ -963,6 +1017,11 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/bi/credit-hold", get(bi_credit_hold))
         .route("/bi/price-exceptions", get(bi_price_exceptions))
         .route("/bi/sales-reports", get(bi_sales_reports))
+        .route("/bi/sales-breakdown", get(bi_sales_breakdown))
+        .route("/bi/gross-margin", get(bi_gross_margin))
+        .route("/bi/returns-by-reason", get(bi_returns_by_reason))
+        .route("/bi/open-documents", get(bi_open_documents))
+        .route("/bi/shrinkage", get(bi_shrinkage))
         .route("/bi/inventory-valuation", get(bi_inventory_valuation))
         .route("/bi/voided-orders", get(bi_voided_orders))
         .route("/bi/duplicate-invoices", get(bi_duplicate_invoices))

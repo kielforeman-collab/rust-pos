@@ -1,6 +1,7 @@
 //! Daily usage report (Phase 2, v0.3; spec §7 — formula tracking only).
 //!
-//! For one store and one (UTC) date:
+//! For one store and one store-local date (the store row's IANA
+//! `timezone`, carried on the report):
 //!
 //! * tracked formulas — count of `tint_formulas` recorded that day
 //!   and a per-color breakdown (by the formula's color snapshot);
@@ -66,6 +67,9 @@ pub struct DailyUsageReport {
     pub org_id: Uuid,
     pub date: NaiveDate,
     pub currency: Currency,
+    /// IANA timezone the date was bucketed by.
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     pub formulas_recorded: u32,
     /// Sorted by tint count descending, then color code.
     pub per_color: Vec<ColorUsage>,
@@ -75,12 +79,16 @@ pub struct DailyUsageReport {
     pub sales: SalesTotals,
 }
 
+fn default_timezone() -> String {
+    "UTC".to_string()
+}
+
 impl DailyUsageReport {
     /// Plain-text rendering (one section per part of the report).
     pub fn render_text(&self) -> String {
         let mut out = format!(
-            "Daily usage report — store {} — {}\n",
-            self.store_id, self.date
+            "Daily usage report — store {} — {} ({})\n",
+            self.store_id, self.date, self.timezone
         );
         out.push_str(&format!("Formulas recorded: {}\n", self.formulas_recorded));
         out.push_str("Per color:\n");
@@ -174,6 +182,7 @@ pub async fn daily_usage_report(
     currency: Currency,
 ) -> Result<DailyUsageReport, ReportError> {
     let zero = Money::zero(currency);
+    let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
     // --- tracked formulas -------------------------------------------
     let colorants = rp_db::list_colorants_for_org(pool, org_id).await?;
     let formulas = rp_db::list_tint_formulas_for_store(pool, store_id).await?;
@@ -181,7 +190,7 @@ pub async fn daily_usage_report(
     let mut per_color: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut used: BTreeMap<String, Decimal> = BTreeMap::new();
     for formula in formulas {
-        if formula.dispensed_at.date_naive() != date {
+        if crate::standard::local_date(formula.dispensed_at, tz) != date {
             continue;
         }
         formulas_recorded += 1;
@@ -238,7 +247,7 @@ pub async fn daily_usage_report(
     let mut pos_fee_total = zero;
     let mut grand_total = zero;
     for tx in transactions {
-        if tx.created_at.date_naive() != date || tx.status != "completed" {
+        if crate::standard::local_date(tx.created_at, tz) != date || tx.status != "completed" {
             continue;
         }
         match tx.doc_type.as_str() {
@@ -258,6 +267,7 @@ pub async fn daily_usage_report(
         org_id,
         date,
         currency,
+        timezone,
         formulas_recorded,
         per_color,
         colorant_used,

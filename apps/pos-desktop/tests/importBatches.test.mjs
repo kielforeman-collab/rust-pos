@@ -114,7 +114,7 @@ test('a failing batch stops the loop and reports partial totals', async () => {
       assert.ok(err instanceof ImportBatchError)
       assert.equal(err.name, 'ImportBatchError')
       assert.match(err.message, /Import stopped after 250 of 600 rows: connection reset/)
-      assert.deepEqual(err.progress, { done: 250, total: 600, created: 250, updated: 0, failed: 0 })
+      assert.deepEqual(err.progress, { batchesDone: 1, batchesTotal: 3, done: 250, total: 600, created: 250, updated: 0, failed: 0 })
       return true
     },
   )
@@ -136,7 +136,7 @@ test('a single batch fires one progress update', async () => {
   const res = await importRowsInBatches(makeRows(100), false, fake, (p) => progress.push({ ...p }))
   assert.deepEqual(calls, [100])
   assert.equal(progress.length, 1)
-  assert.deepEqual(progress[0], { done: 100, total: 100, created: 90, updated: 10, failed: 0 })
+  assert.deepEqual(progress[0], { batchesDone: 1, batchesTotal: 1, done: 100, total: 100, created: 90, updated: 10, failed: 0 })
   assert.equal(res.created, 90)
 })
 
@@ -153,4 +153,57 @@ test('empty row list calls nothing and returns zero totals', async () => {
   assert.equal(calls, 0)
   assert.equal(progressCalls, 0)
   assert.deepEqual(res, { created: 0, updated: 0, failed: 0, failures: [] })
+})
+
+test('aborting between batches stops at batch N, earlier batches imported', async () => {
+  const { importRowsInBatches, ImportCancelledError } = await loadBatches()
+  const controller = new AbortController()
+  const calls = []
+  const fake = async (rows) => {
+    calls.push(rows.length)
+    // Operator hits Stop while batch 1 is in flight: it finishes,
+    // batch 2 must never start.
+    controller.abort()
+    return { created: rows.length, updated: 0, failed: 0, failures: [] }
+  }
+  await assert.rejects(
+    importRowsInBatches(makeRows(600), false, fake, () => {}, controller.signal),
+    (err) => {
+      assert.ok(err instanceof ImportCancelledError)
+      assert.match(err.message, /stopped at batch 1 of 3/)
+      assert.match(err.message, /earlier batches are imported/)
+      assert.deepEqual(err.progress, {
+        batchesDone: 1,
+        batchesTotal: 3,
+        done: 250,
+        total: 600,
+        created: 250,
+        updated: 0,
+        failed: 0,
+      })
+      return true
+    },
+  )
+  assert.deepEqual(calls, [250])
+})
+
+test('aborting before the first batch imports nothing', async () => {
+  const { importRowsInBatches, ImportCancelledError } = await loadBatches()
+  const controller = new AbortController()
+  controller.abort()
+  let calls = 0
+  await assert.rejects(
+    importRowsInBatches(
+      makeRows(10),
+      false,
+      async () => {
+        calls += 1
+        return { created: 10, updated: 0, failed: 0, failures: [] }
+      },
+      () => {},
+      controller.signal,
+    ),
+    (err) => err instanceof ImportCancelledError && err.progress.batchesDone === 0,
+  )
+  assert.equal(calls, 0)
 })

@@ -13,6 +13,7 @@ import {
   submitPod,
 } from '../backofficeApi'
 import type { DeliveryView, PackingSlipView } from '../backofficeTypes'
+import SignaturePad from './SignaturePad'
 
 const STATUS_FILTERS = ['', 'draft', 'assigned', 'out_for_delivery', 'delivered', 'cancelled']
 
@@ -61,7 +62,10 @@ export default function DeliveriesScreen({
   const [driverId, setDriverId] = useState('')
   const [assignVehicle, setAssignVehicle] = useState('')
   const [receivedBy, setReceivedBy] = useState('')
-  const [signatureText, setSignatureText] = useState('')
+  // Drawn signature (PNG data URL from SignaturePad) — typed
+  // text is not a signature and is no longer accepted here.
+  const [signature, setSignature] = useState<string | null>(null)
+  const [padKey, setPadKey] = useState(0)
   const [photoRef, setPhotoRef] = useState('')
 
   const load = useCallback(async () => {
@@ -87,6 +91,8 @@ export default function DeliveriesScreen({
 
   async function selectDelivery(d: DeliveryView) {
     setPackingSlip(null)
+    setSignature(null)
+    setPadKey((k) => k + 1)
     setAssignVehicle(d.vehicle ?? '')
     setDriverId(d.driver_id ?? '')
     try {
@@ -181,14 +187,15 @@ export default function DeliveriesScreen({
 
   async function doSubmitPod() {
     if (!selected) return
-    if (!receivedBy.trim() || !signatureText.trim() || !photoRef.trim()) {
-      setError('POD close-out requires received-by name, signature, and photo reference.')
+    if (!receivedBy.trim() || !signature || !photoRef.trim()) {
+      setError('POD close-out requires received-by name, a drawn signature, and photo reference.')
       return
     }
     setBusy(true)
     setError(null)
     try {
-      const sigB64 = btoa(unescape(encodeURIComponent(signatureText.trim())))
+      const sigB64 = signature.split(',')[1] ?? ''
+      if (!sigB64) throw new Error('Signature pad returned no image — sign again.')
       const photoSha = await sha256Hex(photoRef.trim())
       const updated = await submitPod(selected.id, {
         signature_b64: sigB64,
@@ -198,7 +205,8 @@ export default function DeliveriesScreen({
       })
       setSelected(updated)
       setReceivedBy('')
-      setSignatureText('')
+      setSignature(null)
+      setPadKey((k) => k + 1)
       setPhotoRef('')
       onToast('POD recorded — delivery closed.')
       await load()
@@ -384,15 +392,15 @@ export default function DeliveriesScreen({
                       Received by *
                       <input className="screen-input" value={receivedBy} onChange={(e) => setReceivedBy(e.target.value)} placeholder="Foreman name" />
                     </label>
-                    <label>
-                      Signature payload *
-                      <input className="screen-input" value={signatureText} onChange={(e) => setSignatureText(e.target.value)} placeholder="Signed name / stroke data" />
-                    </label>
+                    <div>
+                      <span>Signature * — sign on the pad</span>
+                      <SignaturePad key={padKey} onChange={setSignature} />
+                    </div>
                     <label>
                       Photo reference *
                       <input className="screen-input" value={photoRef} onChange={(e) => setPhotoRef(e.target.value)} placeholder="photo://drop-001.jpg" />
                     </label>
-                    <button type="button" className="screen-btn screen-btn-primary" disabled={busy} onClick={() => void doSubmitPod()}>
+                    <button type="button" className="screen-btn screen-btn-primary" disabled={busy || !signature || !receivedBy.trim() || !photoRef.trim()} onClick={() => void doSubmitPod()}>
                       Submit POD &amp; deliver
                     </button>
                   </div>

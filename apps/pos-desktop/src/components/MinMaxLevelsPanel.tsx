@@ -15,6 +15,7 @@ import {
   type MinMaxStatus,
 } from '../api'
 import { fmtQty } from '../types'
+import { hasAnyPermission } from '../rbac'
 
 interface RowEdit {
   min_qty: string
@@ -52,11 +53,15 @@ function isDirty(level: MinMaxLevel, edit: RowEdit | undefined): boolean {
 
 export default function MinMaxLevelsPanel({
   storeId,
+  userRole,
   onToast,
 }: {
   storeId: string | null
+  userRole?: string
   onToast: (msg: string) => void
 }) {
+  // Reads are InventoryView; bulk save is InventoryAdjust.
+  const canAdjust = hasAnyPermission(userRole, 'InventoryAdjust')
   const [levels, setLevels] = useState<MinMaxLevel[]>([])
   const [edits, setEdits] = useState<Record<string, RowEdit>>({})
   const [needsOnly, setNeedsOnly] = useState(false)
@@ -169,7 +174,7 @@ export default function MinMaxLevelsPanel({
           <button
             type="button"
             className="screen-btn screen-btn-primary"
-            disabled={saving || dirtyLevels.length === 0}
+            disabled={!canAdjust || saving || dirtyLevels.length === 0}
             onClick={() => void doSaveAll()}
           >
             {saving
@@ -186,6 +191,7 @@ export default function MinMaxLevelsPanel({
         min. Only products that already have a reorder point appear here — to set one up for a
         new product, use the reorder-point form on Catalog &amp; stock. Saving sends every
         changed row at once; if any row is invalid, nothing is written.
+        {!canAdjust && ' Your role can view levels but not change them (InventoryAdjust).'}
       </p>
 
       {error && (

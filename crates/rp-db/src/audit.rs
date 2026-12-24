@@ -42,6 +42,12 @@ pub mod action {
     pub const LOGOUT: &str = "logout";
     pub const OVERRIDE: &str = "override";
     pub const VOID: &str = "void";
+    /// An automatic void of an authorized card failed (checkout
+    /// rollback, bill-pay post failure): the authorization may
+    /// still be live at the provider and needs manual follow-up.
+    /// Entity is the payment reference; after-json names the
+    /// provider error.
+    pub const VOID_FAILED: &str = "void_failed";
     pub const REFUND: &str = "refund";
     pub const TILL_OPEN: &str = "till_open";
     pub const TILL_CLOSE: &str = "till_close";

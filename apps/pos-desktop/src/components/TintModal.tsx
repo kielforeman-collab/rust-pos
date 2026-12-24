@@ -171,7 +171,7 @@ export default function TintModal({ line, customerId, onApply, onClose, onToast 
           container_volume_ml: line.containerVolumeMl ?? 3785,
           colorants: pickedOunces,
         })
-        if (!saved) onToast('Formula kept on this ticket — the tint-formula endpoint did not save it (not implemented yet).')
+        if (!saved) onToast('Formula kept on this ticket only — saving to customer history returned 404, so it was not stored.')
       } catch (e) {
         onToast(`Formula kept on this ticket — save failed: ${e instanceof Error ? e.message : String(e)}`)
       }

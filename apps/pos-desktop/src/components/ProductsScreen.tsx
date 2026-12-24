@@ -41,10 +41,12 @@ import {
 } from '../productImport'
 import {
   ImportBatchError,
+  ImportCancelledError,
   importRowsInBatches,
   type ImportProgress,
 } from '../importBatches'
 import MinMaxLevelsPanel from './MinMaxLevelsPanel'
+import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
 import PricingRulesPanel from './PricingRulesPanel'
 import PromotionsPanel from './PromotionsPanel'
 import ReturnReasonCodesPanel from './ReturnReasonCodesPanel'
@@ -241,16 +243,29 @@ async function postProduct<T>(path: string, body: unknown): Promise<T> {
 
 export default function ProductsScreen({
   storeId,
+  userRole,
   onToast,
 }: {
   storeId: string | null
+  userRole?: string
   onToast: (msg: string) => void
 }) {
+  // Backend gates: balances/reorder/history/shelf-tag
+  // InventoryView, search + price levels PosCheckout, product
+  // create/edit/import + pricing/promotions PricingManage,
+  // reorder save InventoryAdjust. A Cashier (no InventoryView)
+  // still searches; Warehouse (no PosCheckout) still sees
+  // stock — neither poisons the other half.
+  const canInventoryView = hasAnyPermission(userRole, 'InventoryView')
+  const canCheckout = hasAnyPermission(userRole, 'PosCheckout')
+  const canPricing = hasAnyPermission(userRole, 'PricingManage')
+  const canAdjust = hasAnyPermission(userRole, 'InventoryAdjust')
   const [balances, setBalances] = useState<InventoryBalance[]>([])
   const [levels, setLevels] = useState<PriceLevel[]>([])
   const [points, setPoints] = useState<ReorderPoint[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [sectionNotes, setSectionNotes] = useState<string[]>([])
 
   const [q, setQ] = useState('')
   const [results, setResults] = useState<ProductSearchResult[]>([])
@@ -285,6 +300,8 @@ export default function ProductsScreen({
   const [importing, setImporting] = useState(false)
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
+  const importAbortRef = useRef<AbortController | null>(null)
+  const [importStopped, setImportStopped] = useState<string | null>(null)
   const detailPanelRef = useRef<HTMLDivElement>(null)
 
   // Single-product New/Edit form (null = closed). `editingProductId`
@@ -298,26 +315,55 @@ export default function ProductsScreen({
     if (!storeId) return
     setLoading(true)
     setError(null)
-    try {
-      const [b, l, p] = await Promise.all([
-        inventoryBalances(storeId),
-        getPriceLevels(),
-        listReorderPoints(storeId),
-      ])
+    const [bRes, lRes, pRes] = await Promise.allSettled([
+      canInventoryView ? inventoryBalances(storeId) : Promise.resolve(null),
+      canCheckout ? getPriceLevels() : Promise.resolve(null),
+      canInventoryView ? listReorderPoints(storeId) : Promise.resolve(null),
+    ])
+    const notes: string[] = []
+    if (!canInventoryView) {
+      notes.push(permissionNote('On-hand balances and reorder points', 'InventoryView'))
+      setBalances([])
+      setPoints([])
+    }
+    if (!canCheckout) {
+      notes.push(permissionNote('Price levels and product search', 'PosCheckout'))
+      setLevels([])
+    }
+    if (bRes.status === 'fulfilled' && bRes.value) {
+      const b = bRes.value
       setBalances(b)
-      setLevels(l)
-      setPoints(p)
       setSelected((prev) => {
         if (!prev) return prev
         const fresh = b.find((x) => x.product_id === prev.product_id)
         return fresh ? detailFromBalance(fresh) : prev
       })
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLoading(false)
+    } else if (bRes.status === 'rejected') {
+      notes.push(
+        isForbidden(bRes.reason)
+          ? permissionNote('On-hand balances', 'InventoryView')
+          : `Balances unavailable: ${bRes.reason instanceof Error ? bRes.reason.message : String(bRes.reason)}`,
+      )
     }
-  }, [storeId])
+    if (lRes.status === 'fulfilled' && lRes.value) setLevels(lRes.value)
+    else if (lRes.status === 'rejected') {
+      notes.push(
+        isForbidden(lRes.reason)
+          ? permissionNote('Price levels', 'PosCheckout')
+          : `Price levels unavailable: ${lRes.reason instanceof Error ? lRes.reason.message : String(lRes.reason)}`,
+      )
+    }
+    if (pRes.status === 'fulfilled' && pRes.value) setPoints(pRes.value)
+    else if (pRes.status === 'rejected') {
+      notes.push(
+        isForbidden(pRes.reason)
+          ? permissionNote('Reorder points', 'InventoryView')
+          : `Reorder points unavailable: ${pRes.reason instanceof Error ? pRes.reason.message : String(pRes.reason)}`,
+      )
+    }
+    setSectionNotes(notes)
+    setLoading(false)
+  }, [storeId, canInventoryView, canCheckout])
 
   useEffect(() => {
     void load()
@@ -332,7 +378,16 @@ export default function ProductsScreen({
     const h = setTimeout(() => {
       searchProducts({ q: q.trim(), limit: 8 })
         .then(setResults)
-        .catch(() => setResults([]))
+        .catch((e) => {
+          setResults([])
+          setError(
+            isForbidden(e)
+              ? permissionNote('Product search', 'PosCheckout')
+              : e instanceof Error
+                ? e.message
+                : String(e),
+          )
+        })
     }, 200)
     return () => clearTimeout(h)
   }, [q])
@@ -556,14 +611,21 @@ export default function ProductsScreen({
     if (ready.length === 0) return
     const rows = ready.map((r) => r.data)
     setImporting(true)
+    setImportStopped(null)
     setError(null)
+    const controller = new AbortController()
+    importAbortRef.current = controller
     // The upload is split into batches (see importBatches.ts) so the
     // screen can show determinate progress on a large file instead of
     // a single silent POST.
-    setImportProgress({ done: 0, total: rows.length, created: 0, updated: 0, failed: 0 })
+    setImportProgress({ batchesDone: 0, batchesTotal: Math.ceil(rows.length / 250), done: 0, total: rows.length, created: 0, updated: 0, failed: 0 })
     try {
-      const res = await importRowsInBatches(rows, refreshTypeUom, importProducts, (p) =>
-        setImportProgress(p),
+      const res = await importRowsInBatches(
+        rows,
+        refreshTypeUom,
+        importProducts,
+        (p) => setImportProgress(p),
+        controller.signal,
       )
       setImportResult(res)
       setImportPreview(null)
@@ -571,7 +633,13 @@ export default function ProductsScreen({
       onToast(`Import done — ${res.created} created, ${res.updated} updated, ${res.failed} failed.`)
       await load()
     } catch (e) {
-      if (e instanceof ImportBatchError) {
+      if (e instanceof ImportCancelledError) {
+        setImportProgress(e.progress)
+        setImportStopped(
+          `${e.message} Created ${e.progress.created}, updated ${e.progress.updated}, failed ${e.progress.failed} before stopping.`,
+        )
+        await load()
+      } else if (e instanceof ImportBatchError) {
         // Rows already sent stay imported; keep the partial counts
         // visible and say exactly how far it got.
         setImportProgress(e.progress)
@@ -581,6 +649,7 @@ export default function ProductsScreen({
       }
     } finally {
       setImporting(false)
+      importAbortRef.current = null
     }
   }
 
@@ -620,6 +689,7 @@ export default function ProductsScreen({
           >
             Catalog &amp; stock
           </button>
+          {canPricing && (
           <button
             type="button"
             role="tab"
@@ -629,6 +699,8 @@ export default function ProductsScreen({
           >
             Pricing rules
           </button>
+          )}
+          {canPricing && (
           <button
             type="button"
             role="tab"
@@ -638,6 +710,8 @@ export default function ProductsScreen({
           >
             Promotions
           </button>
+          )}
+          {canInventoryView && (
           <button
             type="button"
             role="tab"
@@ -647,15 +721,20 @@ export default function ProductsScreen({
           >
             Min / max levels
           </button>
+          )}
         </div>
         {subView === 'catalog' && (
           <div className="screen-actions">
-            <button type="button" className="screen-btn" onClick={openNewProduct}>
-              New product…
-            </button>
-            <button type="button" className="screen-btn" onClick={() => importInputRef.current?.click()} disabled={importing}>
-              Import products…
-            </button>
+            {canPricing && (
+              <>
+                <button type="button" className="screen-btn" onClick={openNewProduct}>
+                  New product…
+                </button>
+                <button type="button" className="screen-btn" onClick={() => importInputRef.current?.click()} disabled={importing}>
+                  Import products…
+                </button>
+              </>
+            )}
             <input
               ref={importInputRef}
               type="file"
@@ -674,15 +753,15 @@ export default function ProductsScreen({
         )}
       </div>
 
-      {subView === 'pricing' ? (
+      {subView === 'pricing' && canPricing ? (
         <PricingRulesPanel onToast={onToast} />
-      ) : subView === 'promotions' ? (
+      ) : subView === 'promotions' && canPricing ? (
         <>
           <PromotionsPanel onToast={onToast} />
           <ReturnReasonCodesPanel onToast={onToast} />
         </>
-      ) : subView === 'min-max' ? (
-        <MinMaxLevelsPanel storeId={storeId} onToast={onToast} />
+      ) : subView === 'min-max' && canInventoryView ? (
+        <MinMaxLevelsPanel storeId={storeId} userRole={userRole} onToast={onToast} />
       ) : (
         <>
 
@@ -692,6 +771,9 @@ export default function ProductsScreen({
           <button type="button" className="banner-x" aria-label="Dismiss error" onClick={() => setError(null)}>✕</button>
         </div>
       )}
+      {sectionNotes.map((note) => (
+        <p key={note} className="screen-note">{note}</p>
+      ))}
 
       <div className="screen-form-row">
         <label>
@@ -843,8 +925,17 @@ export default function ProductsScreen({
               )}
               <div className="screen-actions">
                 <button type="button" className="screen-btn screen-btn-primary" disabled={importing || readyRows.length === 0} onClick={() => void doConfirmImport()}>
-                  Confirm import ({readyRows.length} rows)
+                  {importing ? 'Importing…' : `Confirm import (${readyRows.length} rows)`}
                 </button>
+                {importing && (
+                  <button
+                    type="button"
+                    className="screen-btn"
+                    onClick={() => importAbortRef.current?.abort()}
+                  >
+                    Stop import (earlier batches stay imported)
+                  </button>
+                )}
                 <button type="button" className="screen-btn screen-btn-ghost" onClick={() => { setImportPreview(null); setImportFileName(''); setImportFile(null); setImportProgress(null) }}>
                   Cancel
                 </button>
@@ -871,6 +962,7 @@ export default function ProductsScreen({
                     />
                   </div>
                   <p className="screen-meta">
+                    Batch {importProgress.batchesDone} of {importProgress.batchesTotal} ·{' '}
                     {importProgress.done.toLocaleString()} / {importProgress.total.toLocaleString()} rows —{' '}
                     {importProgress.created} created, {importProgress.updated} updated,{' '}
                     {importProgress.failed} failed
@@ -879,6 +971,7 @@ export default function ProductsScreen({
               )}
             </>
           )}
+          {importStopped && <p className="screen-note" role="status">{importStopped}</p>}
           {importResult && (
             <p className="screen-meta">
               Import done: {importResult.created} created, {importResult.updated} updated, {importResult.failed} failed.
@@ -1050,7 +1143,11 @@ export default function ProductsScreen({
           {loading && balances.length === 0 ? (
             <p className="screen-empty">Loading…</p>
           ) : filtered.length === 0 ? (
-            <p className="screen-empty">No products yet — import a price list above.</p>
+            <p className="screen-empty">
+              {canInventoryView
+                ? 'No products yet — import a price list above.'
+                : 'Balances unavailable for your role — use product search above.'}
+            </p>
           ) : (
             <div className="screen-scroll-pane">
               <table className="screen-table screen-table-clickable">
@@ -1085,7 +1182,7 @@ export default function ProductsScreen({
 
         <div ref={detailPanelRef} className="screen-panel">
           <h3>Product detail</h3>
-          {selected && (
+          {selected && canPricing && (
             <div className="screen-actions">
               <button type="button" className="screen-btn" disabled={loadingProduct} onClick={() => void openEditProduct()}>
                 {loadingProduct ? 'Loading…' : 'Edit product…'}
@@ -1103,6 +1200,7 @@ export default function ProductsScreen({
               >
                 Details
               </button>
+              {(canInventoryView || hasAnyPermission(userRole, 'ReportView')) && (
               <button
                 type="button"
                 role="tab"
@@ -1112,6 +1210,7 @@ export default function ProductsScreen({
               >
                 Movement history
               </button>
+              )}
             </div>
           )}
           {!selected ? (
@@ -1207,7 +1306,9 @@ export default function ProductsScreen({
 
               <h4>Price levels</h4>
               {levels.length === 0 ? (
-                <p className="screen-empty">No price levels loaded.</p>
+                <p className="screen-empty">
+                  {canCheckout ? 'No price levels loaded.' : 'Price levels need PosCheckout — unavailable for your role.'}
+                </p>
               ) : (
                 <table className="screen-table">
                   <thead>
@@ -1243,7 +1344,7 @@ export default function ProductsScreen({
                   Reorder qty
                   <input type="text" inputMode="decimal" className="screen-input screen-qty" value={reorderQty} aria-label="Reorder quantity" onChange={(e) => setReorderQty(e.target.value)} />
                 </label>
-                <button type="button" className="screen-btn screen-btn-primary" disabled={savingPoint} onClick={() => void doSavePoint()}>
+                <button type="button" className="screen-btn screen-btn-primary" disabled={!canAdjust || savingPoint} title={canAdjust ? undefined : 'Needs InventoryAdjust'} onClick={() => void doSavePoint()}>
                   Save reorder point
                 </button>
               </div>
@@ -1257,7 +1358,8 @@ export default function ProductsScreen({
                   <button
                     type="button"
                     className="screen-btn"
-                    disabled={loadingTag}
+                    disabled={!canInventoryView || loadingTag}
+                    title={canInventoryView ? undefined : 'Needs InventoryView'}
                     onClick={() => {
                       setLoadingTag(true)
                       setError(null)

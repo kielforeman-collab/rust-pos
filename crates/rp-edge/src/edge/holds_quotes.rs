@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use super::Edge;
-use super::checkout::void_authorized_cards;
+use super::checkout::reject_gift_card_tender;
 use crate::error::EdgeError;
 use crate::fulfilment::{normalize_fulfilment_mode, validate_ship_to};
 use crate::payments::{
@@ -232,6 +232,7 @@ impl Edge {
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
+        reject_gift_card_tender(deposit.kind)?;
         self.ensure_sale_not_merged(&input).await?;
         // A layaway takes a deposit, so it completes like a
         // sale: required prompts block it (#28) and a
@@ -321,7 +322,8 @@ impl Edge {
                             .map(|id| id.to_string())
                             .unwrap_or_default()
                     ),
-                    TenderKind::GiftCard => "GIFT-CARD".to_string(),
+                    // Rejected up front: no gift-card ledger exists.
+                    TenderKind::GiftCard => unreachable!("gift-card tender rejected"),
                     TenderKind::ETransfer => deposit
                         .reference
                         .clone()
@@ -462,7 +464,8 @@ impl Edge {
         match persist_result {
             Ok(tx_id) => Ok(tx_id),
             Err(err) => {
-                void_authorized_cards(provider, &authorized_card_refs).await;
+                self.void_authorized_cards(provider, &authorized_card_refs, cashier_id, "layaway")
+                    .await;
                 Err(err)
             }
         }

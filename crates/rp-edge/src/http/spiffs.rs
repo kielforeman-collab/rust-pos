@@ -27,7 +27,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{ErrorResponse, HandlerResult, err_response, store_or_default};
+use super::{ErrorResponse, HandlerResult, err_response, json_or_csv, store_or_default};
 use crate::edge::Edge;
 use crate::spiffs::{
     CommissionReport, CreateSalespersonRequest, CreateSpiffRequest, PayCommissionRequest,
@@ -51,6 +51,7 @@ pub struct CommissionReportQuery {
     pub store_id: Option<Uuid>,
     pub start: Option<String>,
     pub end: Option<String>,
+    pub format: Option<String>,
 }
 
 fn date_or_400(
@@ -152,19 +153,66 @@ pub(super) async fn list_accruals(
         .map_err(err_response)
 }
 
+/// Commission report as CSV: one row per rep plus a `TOTAL`
+/// row; the by-customer detail stays in the JSON.
+fn render_commission_csv(report: &CommissionReport) -> String {
+    let mut out = String::from(
+        "salesperson_id,display_name,commission_rate_pct,net_sales,commission_due,spiffs_accrued,spiffs_paid,paid_total,unpaid\n",
+    );
+    let mut totals = [rust_decimal::Decimal::ZERO; 6];
+    for row in &report.rows {
+        for (index, value) in [
+            row.net_sales,
+            row.commission_due,
+            row.spiffs_accrued,
+            row.spiffs_paid,
+            row.paid_total,
+            row.unpaid,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            totals[index] += value;
+        }
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            row.salesperson_id,
+            rp_reports::csv_field(&row.display_name),
+            row.commission_rate_pct,
+            row.net_sales,
+            row.commission_due,
+            row.spiffs_accrued,
+            row.spiffs_paid,
+            row.paid_total,
+            row.unpaid,
+        ));
+    }
+    out.push_str(&format!(
+        ",TOTAL,,{},{},{},{},{},{}\n",
+        totals[0], totals[1], totals[2], totals[3], totals[4], totals[5]
+    ));
+    out
+}
+
 pub(super) async fn commission_report(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<CommissionReportQuery>,
-) -> HandlerResult<CommissionReport> {
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let today = Utc::now().date_naive();
     let default_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
     let start = date_or_400("start", &query.start, default_start)?;
     let end = date_or_400("end", &query.end, today)?;
     let store_id = store_or_default(&edge, query.store_id);
-    edge.commission_report(store_id, start, end)
+    let report = edge
+        .commission_report(store_id, start, end)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("commission-{start}-{end}.csv"),
+        render_commission_csv(&report),
+    )
 }
 
 pub(super) async fn pay_commission(

@@ -84,7 +84,7 @@ pub(super) struct ResolvedTender {
 /// Resolve tender amounts against a pre-surcharge total.
 ///
 /// `None` amounts mean "the remaining balance". Cash may exceed the
-/// remainder (the excess is change due); card / charge / gift-card
+/// remainder (the excess is change due); card / charge
 /// tenders may not exceed it. Under-tendering is an error. A tender's
 /// surcharge comes from `rules` via
 /// [`rp_payments::compute_surcharge`] (default rules: 3% on card
@@ -153,11 +153,147 @@ pub(super) fn resolve_tenders(
     Ok((resolved, change_due))
 }
 
-/// Best-effort rollback of already-authorized card tenders when a
-/// later split-tender fails or the local SQLite commit fails.
-pub(super) async fn void_authorized_cards(provider: &dyn PaymentProvider, refs: &[String]) {
-    for reference in refs.iter().rev() {
-        let _ = provider.void(reference).await;
+/// The gift-card tender has no ledger behind it yet: accepting
+/// it would auto-approve any amount against no stored balance.
+/// Every money-taking path rejects it server-side until a real
+/// gift-card ledger exists.
+pub(super) fn reject_gift_card_tender(kind: TenderKind) -> Result<(), EdgeError> {
+    if kind == TenderKind::GiftCard {
+        return Err(EdgeError::InvalidInput(
+            "gift-card tender is not supported yet (no gift-card ledger); \
+             use cash, card, e-transfer or charge account"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl Edge {
+    /// Below-cost manual discounts need a Manager/Admin at the
+    /// till. There is no override credential in `SaleInput` —
+    /// the manager-override PIN flow is a separate verify call
+    /// the till makes — so the server-side gate is the signed-in
+    /// cashier's role (`PosPriceOverride`, Manager/Admin only):
+    /// a manually discounted line priced below cost is rejected
+    /// unless that user holds it. Scoped to manual-discount
+    /// lines only: matrix / promo / discount-card pricing below
+    /// cost is a configured pricing decision, not a clerk edit,
+    /// and stays allowed. Cost is the higher of the line's
+    /// entered cost and the product's stored standard cost, so
+    /// understating the entered cost cannot slip under the gate.
+    /// An unknown cashier (no session, no till, user row not
+    /// synced, unmapped role) fails closed.
+    async fn enforce_below_cost_manual_discounts(
+        &self,
+        input: &SaleInput,
+        priced: &crate::pricing::PricedSale,
+        cashier_id: Option<Uuid>,
+    ) -> Result<(), EdgeError> {
+        let mut below_cost: Vec<String> = Vec::new();
+        for (entered, line) in input.lines.iter().zip(&priced.lines) {
+            let Some(discount_pct) = entered.manual_discount_pct else {
+                continue;
+            };
+            if discount_pct <= Decimal::ZERO {
+                continue;
+            }
+            let stored_cost = rp_db::get_product(&self.pool, line.product_id)
+                .await
+                .map(|product| product.standard_cost)
+                .unwrap_or(Decimal::ZERO);
+            let cost = line.unit_cost.amount().max(stored_cost);
+            if line.unit_price.amount() < cost {
+                below_cost.push(format!(
+                    "{} priced {} below cost {}",
+                    line.sku,
+                    line.unit_price.amount(),
+                    cost
+                ));
+            }
+        }
+        if below_cost.is_empty() {
+            return Ok(());
+        }
+        let actor = match cashier_id {
+            Some(actor) => Some(actor),
+            None => rp_db::open_till_for_store(&self.pool, self.config.store_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|till| till.cashier_id),
+        };
+        let allowed = match actor {
+            Some(actor) => rp_db::get_user_by_id(&self.pool, actor)
+                .await
+                .ok()
+                .and_then(|user| rp_auth::role_from_id(user.role_id))
+                .is_some_and(|role| role.has_permission(rp_auth::Permission::PosPriceOverride)),
+            None => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(EdgeError::Forbidden(format!(
+                "manual discount below cost requires a Manager or Admin: {}",
+                below_cost.join("; ")
+            )))
+        }
+    }
+
+    /// Roll back already-authorized card tenders when a later
+    /// split-tender fails or the local commit fails. A void that
+    /// itself fails is NOT swallowed: it is recorded as a
+    /// `void_failed` audit row (entity = payment reference) so
+    /// the possibly-live authorization is visible for manual
+    /// follow-up instead of silently orphaned. `actor` is the
+    /// signed-in cashier when known; the open till's cashier is
+    /// the fallback, and with neither the store id stands in as
+    /// actor with `actor_unknown` flagged in the row — a visible
+    /// row with a placeholder actor beats no row at all.
+    pub(crate) async fn void_authorized_cards(
+        &self,
+        provider: &dyn PaymentProvider,
+        refs: &[String],
+        actor: Option<Uuid>,
+        context: &str,
+    ) {
+        for reference in refs.iter().rev() {
+            let failure = match provider.void(reference).await {
+                Ok(result) if result.status == PaymentStatus::Voided => None,
+                Ok(result) => Some(format!(
+                    "provider returned {:?} for void of {reference}",
+                    result.status
+                )),
+                Err(err) => Some(err.to_string()),
+            };
+            let Some(error) = failure else { continue };
+            let actor = match actor {
+                Some(actor) => Some(actor),
+                None => rp_db::open_till_for_store(&self.pool, self.config.store_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|till| till.cashier_id),
+            };
+            let entry = rp_db::NewAuditLog::new(
+                self.config.org_id,
+                actor.unwrap_or(self.config.store_id),
+                rp_db::audit::action::VOID_FAILED,
+                "payment",
+                reference.clone(),
+            )
+            .store(self.config.store_id)
+            .after(serde_json::json!({
+                "context": context,
+                "provider": provider.name(),
+                "error": error,
+                "actor_unknown": actor.is_none(),
+            }));
+            // The audit write is the last resort: if the database
+            // itself is the failure, there is nowhere left to
+            // record it from here.
+            let _ = rp_db::record_audit_log(&self.pool, &entry).await;
+        }
     }
 }
 
@@ -191,6 +327,9 @@ impl Edge {
         self.ensure_sale_not_merged(&input).await?;
         if input.tenders.is_empty() {
             return Err(EdgeError::InvalidInput("sale has no tenders".to_string()));
+        }
+        for tender in &input.tenders {
+            reject_gift_card_tender(tender.kind)?;
         }
         if input
             .tenders
@@ -243,6 +382,11 @@ impl Edge {
             &input.lines,
         )
         .await?;
+        // Below-cost manual discount gate: after pricing (the
+        // final unit price is what counts), before any tender
+        // resolution or card authorization.
+        self.enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
+            .await?;
         let pre_surcharge = priced
             .subtotal
             .checked_add(priced.tax_total)?
@@ -290,12 +434,24 @@ impl Edge {
                     {
                         Ok(res) => res,
                         Err(err) => {
-                            void_authorized_cards(provider, &authorized_card_refs).await;
+                            self.void_authorized_cards(
+                                provider,
+                                &authorized_card_refs,
+                                cashier_id,
+                                "checkout",
+                            )
+                            .await;
                             return Err(EdgeError::Payment(err));
                         }
                     };
                     if result.status != PaymentStatus::Approved {
-                        void_authorized_cards(provider, &authorized_card_refs).await;
+                        self.void_authorized_cards(
+                            provider,
+                            &authorized_card_refs,
+                            cashier_id,
+                            "checkout",
+                        )
+                        .await;
                         return Err(EdgeError::PaymentDeclined(format!(
                             "card authorization declined (ref {})",
                             result.reference
@@ -338,14 +494,11 @@ impl Edge {
                     surcharge: tender.surcharge,
                     tender: TenderKind::ChargeAccount,
                 }),
-                TenderKind::GiftCard => payments.push(PaymentResult {
-                    status: PaymentStatus::Approved,
-                    authorization: None,
-                    reference: "GIFT-CARD".to_string(),
-                    amount: tender.charged,
-                    surcharge: tender.surcharge,
-                    tender: TenderKind::GiftCard,
-                }),
+                // Rejected up front by `reject_gift_card_tender`:
+                // no gift-card ledger exists to approve against.
+                TenderKind::GiftCard => {
+                    unreachable!("gift-card tender rejected before authorization")
+                }
                 // `resolve_tenders` only produces the kinds above;
                 // the guard arm covers every card brand.
                 _ => unreachable!("unresolved tender kind reached authorization"),
@@ -683,7 +836,8 @@ impl Edge {
         let (tx_id, doc_number) = match persist_result {
             Ok(ok) => ok,
             Err(err) => {
-                void_authorized_cards(provider, &authorized_card_refs).await;
+                self.void_authorized_cards(provider, &authorized_card_refs, cashier_id, "checkout")
+                    .await;
                 return Err(err);
             }
         };

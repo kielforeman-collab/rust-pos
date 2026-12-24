@@ -13,7 +13,6 @@ import { useTheme } from '../../shared-themes/themes'
 
 type Tab = 'shop' | 'lookup'
 
-const DEMO_STORE_ID = '00000000-0000-0000-0000-00000000a000'
 
 function isPositiveDecimal(s: string): boolean {
   if (!/^\d+(\.\d+)?$/.test(s.trim())) return false
@@ -23,6 +22,8 @@ function isPositiveDecimal(s: string): boolean {
 
 export default function App() {
   const [storeId, setStoreId] = useState('')
+  // Store currency from /health (store settings); CAD until it lands.
+  const [currency, setCurrency] = useState('CAD')
   const [tab, setTab] = useState<Tab>('shop')
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -55,7 +56,10 @@ export default function App() {
 
   useEffect(() => {
     getHealth()
-      .then((health) => setStoreId(health.store_id))
+      .then((health) => {
+        setStoreId(health.store_id)
+        if (health.currency) setCurrency(health.currency)
+      })
       .catch(fail)
     getCatalog().then(setProducts).catch(fail)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -249,9 +253,8 @@ export default function App() {
               </div>
               {products.length === 0 && (
                 <p className="hint">
-                  No products yet — seed the demo catalog into the edge database
-                  (<code>sqlite3 edge.db &lt; apps/pos-desktop/seed-demo.sql</code>
-                  {' '}then <code>apps/phase5-seed-demo.sql</code>).
+                  No products are available for pickup ordering yet — check back soon,
+                  or call the store.
                 </p>
               )}
               <table>
@@ -270,7 +273,7 @@ export default function App() {
                       <td>{p.sku}</td>
                       <td>{p.name}</td>
                       <td>{p.base_uom}</td>
-                      <td>{fmtAmount(p.list_price, 'USD')}</td>
+                      <td>{fmtAmount(p.list_price, currency)}</td>
                       <td>
                         <input
                           value={cart[p.id] ?? ''}
@@ -301,7 +304,7 @@ export default function App() {
                     {cartLines.map((l) => (
                       <li key={l.product.id}>
                         {fmtQty(l.qty)} × {l.product.name} ({l.product.sku}) —{' '}
-                        {fmtAmount(mulDecimals(l.qty, l.product.list_price), 'USD')}
+                        {fmtAmount(mulDecimals(l.qty, l.product.list_price), currency)}
                         <button type="button" onClick={() => setQty(l.product.id, '')}>
                           Remove
                         </button>
@@ -310,7 +313,7 @@ export default function App() {
                   </ul>
                   <p>
                     Subtotal (list prices, display only):{' '}
-                    <strong>{fmtAmount(cartSubtotal, 'USD')}</strong>
+                    <strong>{fmtAmount(cartSubtotal, currency)}</strong>
                   </p>
                   <p className="hint">
                     The server prices the order — tax and eco fees are added at checkout and
@@ -495,8 +498,8 @@ export default function App() {
       </main>
 
       <footer>
-        Demo store {DEMO_STORE_ID.slice(0, 8)}… · Edge 127.0.0.1:8080 (dev proxy) ·
-        BOPIS lines are catalog products from stock.
+        {storeId ? `Store ${storeId.slice(0, 8)}… · ` : ''}Prices in {currency} ·
+        Pickup lines are catalog products from stock; the store confirms your order.
       </footer>
     </div>
   )

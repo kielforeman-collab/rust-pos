@@ -18,7 +18,11 @@
 //! * `GET /pos/tills/closeouts` — recent close-outs, newest first
 //!   (`ReportView`).
 //! * `GET /pos/tills/{id}/deposit-report` — the bank deposit
-//!   report (`ReportView`).
+//!   report (`ReportView`; `?format=csv` downloads it).
+//! * `GET /pos/tills/{id}/x-report` — the mid-shift X read:
+//!   sales/tenders/tax/returns/voids/payouts/expected cash,
+//!   non-resetting (`ReportView`; `?format=csv` downloads it).
+//!   The close-out view likewise takes `?format=csv` (the Z).
 //!
 //! The close itself stays on `POST /pos/tills/{id}/close` (see
 //! `pos.rs`): its body now also accepts an optional denomination
@@ -35,9 +39,11 @@ use rp_domain::Money;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{HandlerResult, err_response};
+use super::{HandlerResult, err_response, json_or_csv};
 use crate::edge::Edge;
-use crate::till_closeout::{BankDepositReport, CloseoutInput, TillCloseoutView, TillPayoutView};
+use crate::till_closeout::{
+    BankDepositReport, CloseoutInput, TillCloseoutView, TillPayoutView, XReport,
+};
 
 #[derive(Debug, serde::Serialize)]
 pub struct CurrentTillResponse {
@@ -191,14 +197,145 @@ pub(super) async fn record_petty_cash(
     .map_err(err_response)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FormatQuery {
+    pub format: Option<String>,
+}
+
+/// The Z/close-out as CSV: metric rows plus payout and
+/// petty-cash lines, with a `TOTAL` payouts row.
+fn render_closeout_csv(view: &TillCloseoutView) -> String {
+    let z = &view.z;
+    let mut out = String::from("section,key,count,amount\n");
+    let metric = |out: &mut String, key: &str, count: u32, amount: Money| {
+        out.push_str(&format!("metric,{key},{count},{}\n", amount.amount()));
+    };
+    metric(&mut out, "sales", z.sale_count, z.gross_sales);
+    metric(&mut out, "tax", z.sale_count, z.tax_total);
+    metric(&mut out, "cash_sales", 0, z.cash_sales);
+    metric(&mut out, "card_sales", 0, z.card_sales);
+    metric(&mut out, "charge_sales", 0, z.charge_sales);
+    metric(&mut out, "returns", z.return_count, z.return_total);
+    metric(&mut out, "cash_returns", 0, z.cash_returns);
+    metric(
+        &mut out,
+        "payouts",
+        view.payouts.len() as u32,
+        z.total_payouts,
+    );
+    metric(&mut out, "petty_cash_in", 0, z.total_petty_cash_in);
+    metric(&mut out, "petty_cash_out", 0, z.total_petty_cash_out);
+    metric(&mut out, "expected_cash", 0, z.expected_cash);
+    metric(&mut out, "counted_cash", 0, z.counted_cash);
+    metric(&mut out, "over_short", 0, z.over_short);
+    metric(&mut out, "retained_float", 0, z.retained_float);
+    metric(&mut out, "bank_deposit", 0, z.bank_deposit);
+    for payout in &view.payouts {
+        out.push_str(&format!(
+            "payout,{},{},{}\n",
+            rp_reports::csv_field(&format!("{} {}", payout.code, payout.payout.payee)),
+            1,
+            payout.payout.amount
+        ));
+    }
+    out.push_str(&format!(
+        "payout,TOTAL,{},{}\n",
+        view.payouts.len(),
+        z.total_payouts.amount()
+    ));
+    for entry in &view.petty_cash {
+        out.push_str(&format!(
+            "petty_cash,{},{},{}\n",
+            rp_reports::csv_field(&format!("{} {}", entry.kind, entry.description)),
+            1,
+            entry.amount
+        ));
+    }
+    for line in &view.denominations {
+        out.push_str(&format!(
+            "denomination,{},{},{}\n",
+            line.denomination,
+            line.count,
+            line.denomination * rust_decimal::Decimal::from(line.count)
+        ));
+    }
+    out
+}
+
+/// The bank deposit report as CSV: metric rows, payouts by
+/// code with a `TOTAL` row, and the denomination breakdown.
+fn render_deposit_csv(report: &BankDepositReport) -> String {
+    let mut out = String::from("section,key,count,amount\n");
+    let metric = |out: &mut String, key: &str, amount: Money| {
+        out.push_str(&format!("metric,{key},0,{}\n", amount.amount()));
+    };
+    metric(&mut out, "opening_float", report.opening_float);
+    metric(&mut out, "cash_sales", report.cash_sales);
+    metric(&mut out, "cash_returns", report.cash_returns);
+    metric(&mut out, "payouts", report.total_payouts);
+    metric(&mut out, "petty_cash_in", report.total_petty_cash_in);
+    metric(&mut out, "petty_cash_out", report.total_petty_cash_out);
+    metric(&mut out, "expected_cash", report.expected_cash);
+    metric(&mut out, "counted_cash", report.counted_cash);
+    metric(&mut out, "over_short", report.over_short);
+    metric(&mut out, "retained_float", report.retained_float);
+    metric(&mut out, "bank_deposit", report.bank_deposit);
+    let mut payout_count = 0u32;
+    for row in &report.payouts_by_code {
+        out.push_str(&format!(
+            "payout_code,{},{},{}\n",
+            rp_reports::csv_field(&format!("{} {}", row.code, row.description)),
+            row.count,
+            row.total.amount()
+        ));
+        payout_count += row.count;
+    }
+    out.push_str(&format!(
+        "payout_code,TOTAL,{payout_count},{}\n",
+        report.total_payouts.amount()
+    ));
+    for line in &report.denominations {
+        out.push_str(&format!(
+            "denomination,{},{},{}\n",
+            line.denomination,
+            line.count,
+            line.denomination * rust_decimal::Decimal::from(line.count)
+        ));
+    }
+    out
+}
+
 pub(super) async fn get_closeout(
     State(edge): State<Arc<Edge>>,
     Path(till_id): Path<Uuid>,
-) -> HandlerResult<TillCloseoutView> {
-    edge.get_closeout_view(till_id)
+    Query(query): Query<FormatQuery>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, Json<super::ErrorResponse>)> {
+    let view = edge
+        .get_closeout_view(till_id)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &view,
+        format!("z-closeout-{till_id}.csv"),
+        render_closeout_csv(&view),
+    )
+}
+
+/// `GET /pos/tills/{id}/x-report` — mid-shift X read
+/// (non-resetting; `ReportView` in the router).
+pub(super) async fn get_x_report(
+    State(edge): State<Arc<Edge>>,
+    Path(till_id): Path<Uuid>,
+    Query(query): Query<FormatQuery>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, Json<super::ErrorResponse>)> {
+    let report: XReport = edge.x_report(till_id).await.map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("x-report-{till_id}.csv"),
+        crate::till_closeout::render_x_report_csv(&report),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,11 +356,18 @@ pub(super) async fn list_closeouts(
 pub(super) async fn get_deposit_report(
     State(edge): State<Arc<Edge>>,
     Path(till_id): Path<Uuid>,
-) -> HandlerResult<BankDepositReport> {
-    edge.bank_deposit_report(till_id)
+    Query(query): Query<FormatQuery>,
+) -> Result<axum::response::Response, (axum::http::StatusCode, Json<super::ErrorResponse>)> {
+    let report = edge
+        .bank_deposit_report(till_id)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("bank-deposit-{till_id}.csv"),
+        render_deposit_csv(&report),
+    )
 }
 
 /// Build the domain close-out input from the HTTP close body,

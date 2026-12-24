@@ -52,7 +52,7 @@ async function http<T>(path: string, body?: unknown): Promise<T> {
   return json as T
 }
 
-export async function getHealth(): Promise<{ store_id: string; status: string }> {
+export async function getHealth(): Promise<{ store_id: string; status: string; currency?: string }> {
   return http('/health')
 }
 

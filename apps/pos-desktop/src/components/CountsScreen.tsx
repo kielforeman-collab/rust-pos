@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { listVendors, scanBarcode, searchProducts, type Vendor } from '../api'
 import {
   getCountVariance,
+  getCountVarianceCsv,
   listCounts,
   reconcileCount,
   scanCount,
@@ -26,6 +27,15 @@ import type { CountSnapshotLine, PhysicalCount } from '../backofficeTypes'
 import { parseScannerInput } from '../scan'
 import { fmtQty, type ProductSearchResult } from '../types'
 import { ProductPicker } from './ScreenBits'
+
+function saveCsv(csv: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 function sheetResult(line: CountSnapshotLine): ProductSearchResult {
   return {
@@ -437,6 +447,24 @@ export default function CountsScreen({
                       onClick={() => void doRefreshVariance()}
                     >
                       Variance report
+                    </button>
+                    <button
+                      type="button"
+                      className="screen-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setError(null)
+                        getCountVarianceCsv(selected.id)
+                          .then((csv) => {
+                            saveCsv(csv, `count-variance-${selected.id}.csv`)
+                            onToast('Count sheet / variance CSV downloaded.')
+                          })
+                          .catch((e) =>
+                            setError(e instanceof Error ? e.message : String(e)),
+                          )
+                      }}
+                    >
+                      Download count sheet CSV
                     </button>
                     <button
                       type="button"

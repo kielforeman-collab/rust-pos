@@ -3,6 +3,7 @@ import {
   createTransfer,
   listCounts,
   listPurchaseOrders,
+  listStores,
   listTransfers,
   receivePurchaseOrder,
   receiveTransfer,
@@ -11,8 +12,8 @@ import {
   shipTransfer,
   startCount,
 } from './api'
-import { DEMO_CATALOG } from './catalog'
-import type { PhysicalCount, PurchaseOrderView, Transfer } from './types'
+import { BalanceProductPicker } from './pickers'
+import type { InventoryBalance, PhysicalCount, PurchaseOrderView, StoreInfo, Transfer } from './types'
 import { fmtQty } from './types'
 
 function useNotice() {
@@ -105,6 +106,7 @@ function PoReceive({ storeId }: { storeId: string }) {
             </select>
           </label>
           {selected && (
+            <div className="table-scroll">
             <table className="data">
               <thead>
                 <tr>
@@ -142,6 +144,7 @@ function PoReceive({ storeId }: { storeId: string }) {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
           <div className="row" style={{ marginTop: 10 }}>
             <button className="btn" onClick={() => void receive()} disabled={busy || !selected}>
@@ -160,7 +163,7 @@ function PoReceive({ storeId }: { storeId: string }) {
 function Counts({ storeId }: { storeId: string }) {
   const [counts, setCounts] = useState<PhysicalCount[]>([])
   const [selectedId, setSelectedId] = useState('')
-  const [productId, setProductId] = useState(DEMO_CATALOG[0].product_id)
+  const [product, setProduct] = useState<InventoryBalance | null>(null)
   const [qty, setQty] = useState('')
   const [busy, setBusy] = useState(false)
   const { show, node } = useNotice()
@@ -200,13 +203,13 @@ function Counts({ storeId }: { storeId: string }) {
   }
 
   async function scan() {
-    if (!selected || !qty.trim() || Number(qty) < 0) {
-      show('error', 'Pick a count and enter a counted quantity.')
+    if (!selected || !product || !qty.trim() || Number(qty) < 0) {
+      show('error', 'Pick a count, a product, and enter a counted quantity.')
       return
     }
     setBusy(true)
     try {
-      const res = await scanCount(selected.id, productId, qty.trim())
+      const res = await scanCount(selected.id, product.product_id, qty.trim())
       if (res.queued) {
         show('ok', 'Offline — scan queued in the outbox. Sync when back online.')
       } else {
@@ -265,6 +268,7 @@ function Counts({ storeId }: { storeId: string }) {
             </select>
           </label>
           {selected && selected.lines.length > 0 && (
+            <div className="table-scroll">
             <table className="data">
               <thead>
                 <tr>
@@ -285,20 +289,15 @@ function Counts({ storeId }: { storeId: string }) {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
+          <BalanceProductPicker
+            label="Product to scan"
+            storeId={storeId}
+            value={product}
+            onChange={setProduct}
+          />
           <div className="row">
-            <select
-              value={productId}
-              onChange={(e) => setProductId(e.target.value)}
-              aria-label="Product to scan"
-              style={{ flex: 1, minHeight: 44 }}
-            >
-              {DEMO_CATALOG.map((p) => (
-                <option key={p.product_id} value={p.product_id}>
-                  {p.sku} — {p.description}
-                </option>
-              ))}
-            </select>
             <input
               type="number"
               min="0"
@@ -332,8 +331,10 @@ function Counts({ storeId }: { storeId: string }) {
 
 function Transfers({ storeId }: { storeId: string }) {
   const [transfers, setTransfers] = useState<Transfer[]>([])
+  const [stores, setStores] = useState<StoreInfo[]>([])
+  const [storesError, setStoresError] = useState<string | null>(null)
   const [toStoreId, setToStoreId] = useState('')
-  const [productId, setProductId] = useState(DEMO_CATALOG[0].product_id)
+  const [product, setProduct] = useState<InventoryBalance | null>(null)
   const [qty, setQty] = useState('')
   const [busy, setBusy] = useState(false)
   const { show, node } = useNotice()
@@ -350,26 +351,49 @@ function Transfers({ storeId }: { storeId: string }) {
     void refresh()
   }, [refresh])
 
+  useEffect(() => {
+    let cancelled = false
+    listStores()
+      .then((rows) => {
+        if (!cancelled) {
+          setStores(rows)
+          setStoresError(null)
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setStores([])
+          setStoresError(e instanceof Error ? e.message : String(e))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   async function create() {
-    if (!toStoreId.trim()) {
-      show('error', 'Enter the destination store id.')
+    if (!toStoreId) {
+      show('error', 'Pick the destination store.')
       return
     }
-    if (toStoreId.trim() === storeId) {
+    if (toStoreId === storeId) {
       show('error', 'A transfer needs two different stores.')
+      return
+    }
+    if (!product) {
+      show('error', 'Pick a product to transfer.')
       return
     }
     if (!qty.trim() || Number(qty) <= 0) {
       show('error', 'Enter a positive quantity.')
       return
     }
-    const product = DEMO_CATALOG.find((p) => p.product_id === productId)!
     setBusy(true)
     try {
       const res = await createTransfer({
         from_store_id: storeId,
-        to_store_id: toStoreId.trim(),
-        lines: [{ product_id: productId, qty: qty.trim(), unit_cost: product.unit_cost }],
+        to_store_id: toStoreId,
+        lines: [{ product_id: product.product_id, qty: qty.trim(), unit_cost: product.standard_cost }],
       })
       if (res.queued) {
         show('ok', 'Offline — transfer queued in the outbox. Sync when back online.')
@@ -416,28 +440,35 @@ function Transfers({ storeId }: { storeId: string }) {
       <h2>Transfers</h2>
       {node}
       <label className="field">
-        Destination store id
-        <input
-          type="text"
-          inputMode="text"
-          placeholder="00000000-0000-0000-0000-000000000000"
+        Destination store
+        <select
           value={toStoreId}
           onChange={(e) => setToStoreId(e.target.value)}
-        />
-      </label>
-      <div className="row">
-        <select
-          value={productId}
-          onChange={(e) => setProductId(e.target.value)}
-          aria-label="Product to transfer"
-          style={{ flex: 1, minHeight: 44 }}
+          aria-label="Destination store"
         >
-          {DEMO_CATALOG.map((p) => (
-            <option key={p.product_id} value={p.product_id}>
-              {p.sku} — {p.description}
-            </option>
-          ))}
+          <option value="">Pick a store…</option>
+          {stores
+            .filter((st) => st.id !== storeId)
+            .map((st) => (
+              <option key={st.id} value={st.id}>
+                {st.name} ({st.code})
+              </option>
+            ))}
         </select>
+      </label>
+      {storesError && (
+        <div className="error">Store list unavailable ({storesError}) — needs InventoryView.</div>
+      )}
+      {!storesError && stores.filter((st) => st.id !== storeId).length === 0 && (
+        <p className="muted">No other stores to transfer to.</p>
+      )}
+      <BalanceProductPicker
+        label="Product to transfer"
+        storeId={storeId}
+        value={product}
+        onChange={setProduct}
+      />
+      <div className="row">
         <input
           type="number"
           min="0"

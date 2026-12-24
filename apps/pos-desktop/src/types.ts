@@ -1209,6 +1209,8 @@ export interface KpiDashboard {
   store_id: string
   start: string
   end: string
+  /** IANA timezone days were bucketed by (store-local). */
+  timezone: string
   as_of: string
   currency: 'Usd' | 'Cad'
   sales: KpiSales
@@ -1224,6 +1226,8 @@ export interface DashboardAggregate {
   store_id: string
   start: string
   end: string
+  /** IANA timezone daily rows were bucketed by (store-local). */
+  timezone: string
   sales: {
     sale_count: number
     return_count: number

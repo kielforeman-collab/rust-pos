@@ -9,6 +9,7 @@ import {
 } from '../types'
 
 interface HistoryModalProps {
+  storeName?: string
   customer: CustomerSearchResult
   onReprint: (invoice: InvoiceData) => void
   onClose: () => void
@@ -23,12 +24,12 @@ function displayName(c: CustomerSearchResult): string {
 /** Reprint fallback when the invoice endpoint is not implemented yet:
  * totals come from the transaction record; GST/PST split is unknown
  * so it is shown as $0.00 with the grand total authoritative. */
-function fallbackInvoice(tx: CustomerTransaction, customer: CustomerSearchResult): InvoiceData {
+function fallbackInvoice(tx: CustomerTransaction, customer: CustomerSearchResult, storeName?: string): InvoiceData {
   const zero = cad('0.0000')
   return {
     id: tx.id,
     notes: [],
-    store_name: 'NORTH SHORE DECORATING CENTRE',
+    store_name: storeName?.trim() || 'Rust POS',
     doc_number: tx.doc_number,
     created_at: tx.created_at,
     customer: {
@@ -68,7 +69,7 @@ function fallbackInvoice(tx: CustomerTransaction, customer: CustomerSearchResult
   }
 }
 
-export default function HistoryModal({ customer, onReprint, onClose, onToast }: HistoryModalProps) {
+export default function HistoryModal({ storeName, customer, onReprint, onClose, onToast }: HistoryModalProps) {
   const [filter, setFilter] = useState('')
   const [sales, setSales] = useState<CustomerTransaction[]>([])
   const [loading, setLoading] = useState(true)
@@ -108,7 +109,7 @@ export default function HistoryModal({ customer, onReprint, onClose, onToast }: 
     setReprinting(tx.id)
     try {
       const inv = await getInvoice(tx.id)
-      onReprint(inv ?? fallbackInvoice(tx, customer))
+      onReprint(inv ?? fallbackInvoice(tx, customer, storeName))
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e))
     } finally {

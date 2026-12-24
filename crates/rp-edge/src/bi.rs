@@ -53,9 +53,10 @@ use rp_accounting::{AccountingJournal, ExportFormat};
 use rp_mail::SendQueuedSummary;
 use rp_reports::{
     AdHocInquiry, CreditHoldReport, DashboardAggregate, EcoRemittanceReport, EmailDelivery,
-    InquiryRow, InventoryHistoryFilter, InventoryHistoryReport, InventoryValuationReport,
-    KpiDashboard, PriceExceptionReport, SalesReports, SameStoreReport, SlowStockReport,
-    TaxRemittanceReport,
+    GrossMarginReport, InquiryRow, InventoryHistoryFilter, InventoryHistoryReport,
+    InventoryValuationReport, KpiDashboard, OpenDocumentsAgingReport, PriceExceptionReport,
+    ReturnsByReasonReport, SalesBreakdownReport, SalesDimension, SalesReports, SameStoreReport,
+    ShrinkageReport, SlowStockReport, TaxRemittanceReport,
 };
 use uuid::Uuid;
 
@@ -278,6 +279,103 @@ impl Edge {
             rp_reports::ReportError::InvalidInput(message) => EdgeError::InvalidInput(message),
             other => EdgeError::Report(other),
         })
+    }
+
+    /// Sales by department / vendor / clerk / price-list
+    /// category for one store over `[from, to]` (store-local
+    /// days), net of returns.
+    pub async fn sales_breakdown_report(
+        &self,
+        store_id: Uuid,
+        from: NaiveDate,
+        to: NaiveDate,
+        dimension: SalesDimension,
+    ) -> Result<SalesBreakdownReport, EdgeError> {
+        Ok(rp_reports::sales_breakdown_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            dimension,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Gross margin by category or vendor (revenue / COGS /
+    /// margin / percent), net of returns.
+    pub async fn gross_margin_report(
+        &self,
+        store_id: Uuid,
+        from: NaiveDate,
+        to: NaiveDate,
+        dimension: SalesDimension,
+    ) -> Result<GrossMarginReport, EdgeError> {
+        Ok(rp_reports::gross_margin_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            dimension,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Completed returns grouped by reason code and clerk.
+    pub async fn returns_by_reason_report(
+        &self,
+        store_id: Uuid,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<ReturnsByReasonReport, EdgeError> {
+        Ok(rp_reports::returns_by_reason_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Open layaways / quotes / parked holds with age buckets
+    /// and balance owing, as of `as_of` (store-local).
+    pub async fn open_documents_aging_report(
+        &self,
+        store_id: Uuid,
+        as_of: NaiveDate,
+    ) -> Result<OpenDocumentsAgingReport, EdgeError> {
+        Ok(rp_reports::open_documents_aging_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            as_of,
+            self.currency(),
+        )
+        .await?)
+    }
+
+    /// Shrinkage / adjustments summary for `[from, to]`;
+    /// `store_id: None` is every store.
+    pub async fn shrinkage_report(
+        &self,
+        store_id: Option<Uuid>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<ShrinkageReport, EdgeError> {
+        Ok(rp_reports::shrinkage_report(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            from,
+            to,
+            self.currency(),
+        )
+        .await?)
     }
 
     /// Queued scheduled-email deliveries from the configured

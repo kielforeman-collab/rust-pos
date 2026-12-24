@@ -3026,3 +3026,83 @@ async fn invoice_search_and_notes_over_http() {
     assert_eq!(after["totals"], before["totals"]);
     assert_eq!(after["lines"], before["lines"]);
 }
+
+#[tokio::test]
+async fn standard_reports_and_csv_exports_over_http() {
+    let edge = test_edge().await;
+    seed_product(&edge).await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let manager = Some(users.manager.token.as_str());
+
+    // Every standard report answers JSON for a ReportView role
+    // (empty store: rows empty, totals zero, timezone labelled).
+    for uri in [
+        "/bi/sales-breakdown?dimension=department",
+        "/bi/sales-breakdown?dimension=vendor",
+        "/bi/sales-breakdown?dimension=clerk",
+        "/bi/sales-breakdown?dimension=category",
+        "/bi/gross-margin?dimension=category",
+        "/bi/gross-margin?dimension=vendor",
+        "/bi/returns-by-reason",
+        "/bi/open-documents",
+        "/bi/shrinkage",
+    ] {
+        let (status, body) = get_json(router.clone(), uri, manager).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(body["timezone"].is_string(), "{uri}: {body}");
+    }
+    // Bad dimension / bad format are 400s, not silent fallbacks.
+    for uri in [
+        "/bi/sales-breakdown?dimension=banana",
+        "/bi/gross-margin?dimension=clerk",
+        "/bi/sales-breakdown?format=xml",
+        "/bi/returns-by-reason?from=2026-12-31&to=2026-12-01",
+    ] {
+        let (status, _) = get_json(router.clone(), uri, manager).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    // CSV downloads carry a TOTAL row.
+    for (uri, needle) in [
+        ("/bi/sales-breakdown?format=csv", "TOTAL"),
+        ("/bi/gross-margin?format=csv", "TOTAL"),
+        ("/bi/returns-by-reason?format=csv", "TOTAL"),
+        ("/bi/open-documents?format=csv", "TOTAL"),
+        ("/bi/shrinkage?format=csv", "TOTAL"),
+        ("/ar/aging?format=csv", "TOTAL"),
+        ("/pos/commission/report?format=csv", "TOTAL"),
+        ("/ar/finance-charges?period=2026-12&format=csv", "TOTAL"),
+        ("/admin/audit-logs?format=csv", "action,entity_type"),
+    ] {
+        let token = if uri.starts_with("/admin/") {
+            Some(users.admin.token.as_str())
+        } else {
+            manager
+        };
+        let (status, disposition, csv) = get_raw(router.clone(), uri, token).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {csv}");
+        assert!(
+            disposition.as_deref().unwrap_or_default().contains(".csv"),
+            "{uri}: {disposition:?}"
+        );
+        assert!(csv.contains(needle), "{uri}: {csv}");
+    }
+    // ReportView gate on the new reports; no token is 401.
+    let (status, _) = get_json(
+        router.clone(),
+        "/bi/sales-breakdown",
+        Some(users.cashier.token.as_str()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get_json(router.clone(), "/bi/shrinkage", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // X report for an unknown till is a 404 for a manager.
+    let (status, _) = get_json(
+        router.clone(),
+        &format!("/pos/tills/{}/x-report", Uuid::now_v7()),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

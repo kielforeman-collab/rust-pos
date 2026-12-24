@@ -20,7 +20,7 @@
 //! customer's formula cannot be reordered, a zero payment is
 //! refused, and a pickup short on stock is refused.
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rp_db::models::{
     ArLedgerEntry, Customer, InventoryLedgerEntry, Organization, Product, Store, TintFormula,
 };
@@ -178,7 +178,13 @@ async fn test_edge() -> Edge {
     edge
 }
 
-fn ar_charge(org_id: Uuid, customer_id: Uuid, amount: &str, due: NaiveDate) -> ArLedgerEntry {
+fn ar_charge(
+    org_id: Uuid,
+    customer_id: Uuid,
+    amount: &str,
+    created: NaiveDate,
+    due: NaiveDate,
+) -> ArLedgerEntry {
     ArLedgerEntry {
         id: Uuid::now_v7(),
         org_id,
@@ -191,7 +197,7 @@ fn ar_charge(org_id: Uuid, customer_id: Uuid, amount: &str, due: NaiveDate) -> A
         amount: dec(amount),
         due_date: Some(due),
         statement_id: None,
-        created_at: Utc.with_ymd_and_hms(2026, 11, 10, 0, 0, 0).unwrap(),
+        created_at: created.and_hms_opt(0, 0, 0).unwrap().and_utc(),
     }
 }
 
@@ -209,15 +215,37 @@ async fn portal_reorder_pay_and_bopis_exit() {
     rp_db::insert_customer(pool, &customer(other_id, org_id, "C-NOPORTAL", false))
         .await
         .unwrap();
+    // Charges are dated relative to the run: both created inside
+    // the current statement period (this month to today, when
+    // the bill payment below posts) and due in the future, so
+    // the statement batch assesses no finance charge whatever
+    // month the test runs in. (Fixed Nov 2026 charges + a
+    // payment posted in Dec made the period span the month
+    // boundary and the overdue charge earned a finance charge,
+    // breaking the exact 550.00 closing balance.)
+    let today = Utc::now().date_naive();
+    let period_start = date(today.year(), today.month(), 1);
     rp_db::insert_ar_entry(
         pool,
-        &ar_charge(org_id, customer_id, "400.0000", date(2026, 11, 20)),
+        &ar_charge(
+            org_id,
+            customer_id,
+            "400.0000",
+            period_start,
+            today + Duration::days(20),
+        ),
     )
     .await
     .unwrap();
     rp_db::insert_ar_entry(
         pool,
-        &ar_charge(org_id, customer_id, "300.0000", date(2026, 12, 5)),
+        &ar_charge(
+            org_id,
+            customer_id,
+            "300.0000",
+            period_start,
+            today + Duration::days(35),
+        ),
     )
     .await
     .unwrap();
@@ -243,7 +271,7 @@ async fn portal_reorder_pay_and_bopis_exit() {
             tint_surcharge: dec("0"),
             dispenser_name: None,
             external_formula_ref: None,
-            dispensed_at: Utc.with_ymd_and_hms(2026, 11, 9, 0, 0, 0).unwrap(),
+            dispensed_at: Utc::now() - Duration::days(1),
         },
     )
     .await
@@ -371,12 +399,11 @@ async fn portal_reorder_pay_and_bopis_exit() {
         .is_err()
     );
     // Statement shows the payment: charges 700 − payments 150 = 550.
-    // Period end must cover `Utc::now()` (when `portal_pay_bill` posted).
-    let period_end = Utc::now().date_naive().max(date(2026, 11, 30));
-    let statements = edge
-        .generate_statements(date(2026, 11, 1), period_end)
-        .await
-        .unwrap();
+    // The period is the current month to today — it covers the
+    // charges (seeded at period start) and the payment (posted
+    // just now), and neither charge is overdue yet, so no
+    // finance charge lands in the closing balance.
+    let statements = edge.generate_statements(period_start, today).await.unwrap();
     let stmt = statements
         .iter()
         .find(|s| s.customer_id == customer_id)

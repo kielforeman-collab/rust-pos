@@ -5,9 +5,10 @@
 // `doc_type = 'order'` transaction (BOPIS / portal orders); the
 // screen lists open ones with their deposit position. A deposit is
 // money taken now: cash, card (Visa/Mastercard/Amex/Debit —
-// authorized through the edge provider), e-Transfer, or gift card.
-// Charge-to-account is not offered — the server rejects it, since
-// a deposit is not a charge on the customer's tab.
+// authorized through the edge provider), or e-Transfer.
+// Charge-to-account and gift card are not offered — the server
+// rejects both (a deposit is not a charge on the customer's tab,
+// and no gift-card ledger exists yet).
 
 import { useCallback, useEffect, useState } from 'react'
 import {
@@ -22,6 +23,7 @@ import {
   type OrderDepositSummary,
 } from '../api'
 import { cad, fmtMoney } from '../types'
+import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
 
 type DepositTab = 'orders' | 'reconciliation'
 
@@ -33,7 +35,6 @@ const DEPOSIT_TENDERS: [string, string][] = [
   ['American Express', 'amex'],
   ['Debit', 'debit'],
   ['Interac e-Transfer', 'etransfer'],
-  ['Gift card', 'gift_card'],
 ]
 
 const DEPOSIT_STATUS_LABELS: Record<string, string> = {
@@ -48,11 +49,17 @@ function depositStatus(status: string): string {
 
 export default function OrderDepositsScreen({
   storeId,
+  userRole,
   onToast,
 }: {
   storeId: string | null
+  userRole?: string
   onToast: (msg: string) => void
 }) {
+  // Orders/deposits are PosCheckout; the reconciliation report
+  // is ReportView (Manager/Admin). A Cashier takes deposits
+  // without the report poisoning the screen.
+  const canReports = hasAnyPermission(userRole, 'ReportView')
   const [tab, setTab] = useState<DepositTab>('orders')
   const [orders, setOrders] = useState<OrderDepositSummary[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -61,6 +68,7 @@ export default function OrderDepositsScreen({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [reconNote, setReconNote] = useState<string | null>(null)
 
   const [amount, setAmount] = useState('')
   const [tender, setTender] = useState('cash')
@@ -71,19 +79,31 @@ export default function OrderDepositsScreen({
     if (!storeId) return
     setLoading(true)
     setError(null)
-    try {
-      const [list, rec] = await Promise.all([
-        listOpenOrdersWithDeposits(storeId),
-        getOrderDepositReconciliation(storeId),
-      ])
-      setOrders(list)
-      setRecon(rec)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load orders')
-    } finally {
-      setLoading(false)
+    const [listRes, recRes] = await Promise.allSettled([
+      listOpenOrdersWithDeposits(storeId),
+      canReports ? getOrderDepositReconciliation(storeId) : Promise.resolve(null),
+    ])
+    if (listRes.status === 'fulfilled') {
+      setOrders(listRes.value)
+    } else {
+      setError(listRes.reason instanceof Error ? listRes.reason.message : 'Failed to load orders')
     }
-  }, [storeId])
+    if (!canReports) {
+      setRecon(null)
+      setReconNote(permissionNote('Deposit reconciliation', 'ReportView'))
+    } else if (recRes.status === 'fulfilled') {
+      setRecon(recRes.value)
+      setReconNote(null)
+    } else {
+      setRecon(null)
+      setReconNote(
+        isForbidden(recRes.reason)
+          ? permissionNote('Deposit reconciliation', 'ReportView')
+          : `Reconciliation unavailable: ${recRes.reason instanceof Error ? recRes.reason.message : String(recRes.reason)}`,
+      )
+    }
+    setLoading(false)
+  }, [storeId, canReports])
 
   const loadLedger = useCallback(async (orderId: string) => {
     setError(null)
@@ -349,6 +369,7 @@ export default function OrderDepositsScreen({
         </>
       ) : (
         <>
+          {reconNote && !recon ? <p className="screen-note">{reconNote}</p> : null}
           {recon ? (
             <>
               <p className="screen-note">

@@ -3,12 +3,12 @@
 //! A [`JobRunner`] holds a registry of named jobs with schedules and
 //! executes them, recording every run as a [`JobRun`] (job name,
 //! `ran_at`, success/failure, summary, and the job's JSON output).
-//! Runs are **returned and kept in the runner's in-memory history**
-//! — never fire-and-forget with no observable output. Durable
-//! persistence of run records needs a `job_runs` table, which does
-//! not exist yet (Phase 3); until then the history lives as long as
-//! the process does, and callers that need a durable copy should
-//! persist the returned [`JobRun`] themselves.
+//! Runs are **returned, kept in the runner's in-memory history,
+//! and persisted to the `job_runs` table** (migration `0042`,
+//! retention: newest 500 per org, pruned past 90 days on write) —
+//! never fire-and-forget with no observable output. History reads
+//! and the daily/monthly due check read the table, so a restart
+//! neither loses history nor re-fires a job that already ran.
 //!
 //! The runner is testable without wall-clock waiting:
 //! [`JobRunner::run_now`] and [`JobRunner::run_all`] run jobs on
