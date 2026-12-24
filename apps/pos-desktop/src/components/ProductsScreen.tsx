@@ -47,6 +47,9 @@ import {
 } from '../importBatches'
 import MinMaxLevelsPanel from './MinMaxLevelsPanel'
 import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
+import PricingRulesPanel from './PricingRulesPanel'
+import PromotionsPanel from './PromotionsPanel'
+import ReturnReasonCodesPanel from './ReturnReasonCodesPanel'
 import {
   cad,
   discountedPrice,
@@ -265,6 +268,7 @@ export default function ProductsScreen({
   const [sectionNotes, setSectionNotes] = useState<string[]>([])
 
   const [q, setQ] = useState('')
+  const [vendor, setVendor] = useState('')
   const [results, setResults] = useState<ProductSearchResult[]>([])
   const [selected, setSelected] = useState<DetailProduct | null>(null)
 
@@ -652,9 +656,25 @@ export default function ProductsScreen({
 
   if (!storeId) return <section className="screen"><p className="screen-empty">Loading store…</p></section>
 
+  // Vendor filter: seeded/imported rows carry the vendor name in
+  // source_metadata.Vendor (Benjamin Moore / Bennett / Pintar /
+  // Sansin). Counts come from the loaded balances, so the dropdown
+  // always matches what filtering will show.
+  const vendorOf = (b: InventoryBalance) =>
+    b.source_metadata?.Vendor?.trim() || 'No vendor'
+  const vendorCounts = new Map<string, number>()
+  for (const b of balances) vendorCounts.set(vendorOf(b), (vendorCounts.get(vendorOf(b)) ?? 0) + 1)
+  const VENDOR_ORDER = ['Benjamin Moore', 'Bennett', 'Pintar', 'Sansin']
+  const vendorOptions = [...vendorCounts.keys()].sort((a, b) => {
+    const ia = VENDOR_ORDER.indexOf(a)
+    const ib = VENDOR_ORDER.indexOf(b)
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
+    return a.localeCompare(b)
+  })
   const needle = q.trim().toLowerCase()
+  const vendorFiltered = vendor ? balances.filter((b) => vendorOf(b) === vendor) : balances
   const filtered = needle
-    ? balances.filter(
+    ? vendorFiltered.filter(
         (b) =>
           b.sku.toLowerCase().includes(needle) ||
           b.name.toLowerCase().includes(needle) ||
@@ -667,7 +687,7 @@ export default function ProductsScreen({
               (v) => typeof v === 'string' && v.toLowerCase().includes(needle),
             )),
       )
-    : balances
+    : vendorFiltered
   const readyRows = importPreview ? importPreview.rows.filter((r) => !r.problem) : []
   const skippedRows = importPreview ? importPreview.rows.filter((r) => r.problem) : []
   const sourceFields = selected ? metadataEntries(selected.source_metadata) : []
@@ -675,7 +695,7 @@ export default function ProductsScreen({
   return (
     <section className="screen" aria-label="Products">
       <div className="screen-head">
-        <h2>Inventory Maintenance</h2>
+        <h2>Products</h2>
         <div className="screen-tabs" role="tablist">
           <button
             type="button"
@@ -686,6 +706,28 @@ export default function ProductsScreen({
           >
             Catalog &amp; stock
           </button>
+          {canPricing && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'pricing'}
+            className={subView === 'pricing' ? 'active' : ''}
+            onClick={() => setSubView('pricing')}
+          >
+            Pricing rules
+          </button>
+          )}
+          {canPricing && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'promotions'}
+            className={subView === 'promotions' ? 'active' : ''}
+            onClick={() => setSubView('promotions')}
+          >
+            Promotions
+          </button>
+          )}
           {canInventoryView && (
           <button
             type="button"
@@ -728,7 +770,14 @@ export default function ProductsScreen({
         )}
       </div>
 
-      {subView === 'min-max' && canInventoryView ? (
+      {subView === 'pricing' && canPricing ? (
+        <PricingRulesPanel onToast={onToast} />
+      ) : subView === 'promotions' && canPricing ? (
+        <>
+          <PromotionsPanel onToast={onToast} />
+          <ReturnReasonCodesPanel onToast={onToast} />
+        </>
+      ) : subView === 'min-max' && canInventoryView ? (
         <MinMaxLevelsPanel storeId={storeId} userRole={userRole} onToast={onToast} />
       ) : (
         <>
@@ -754,6 +803,22 @@ export default function ProductsScreen({
             aria-label="Search products"
             onChange={(e) => setQ(e.target.value)}
           />
+        </label>
+        <label>
+          Vendor
+          <select
+            className="screen-input"
+            value={vendor}
+            aria-label="Filter by vendor"
+            onChange={(e) => setVendor(e.target.value)}
+          >
+            <option value="">All vendors ({balances.length})</option>
+            {vendorOptions.map((v) => (
+              <option key={v} value={v}>
+                {v} ({vendorCounts.get(v)})
+              </option>
+            ))}
+          </select>
         </label>
         {q.trim() && results.length > 0 && (
           <span className="screen-note-inline">
