@@ -1087,27 +1087,9 @@ mod commands {
     #[tauri::command]
     pub async fn create_tint_formula(
         app: State<'_, PosApp>,
-        customer_id: Option<Uuid>,
-        job_id: Option<Uuid>,
-        color_code: String,
-        color_name: String,
-        base_product_id: Uuid,
-        container_volume_ml: i32,
-        sheen: Option<String>,
-        colorants: Vec<rp_edge::CreateFormulaColorant>,
+        request: CreateTintFormulaRequest,
     ) -> Result<rp_db::models::TintFormula, String> {
-        app.create_tint_formula(CreateTintFormulaRequest {
-            customer_id,
-            job_id,
-            color_code,
-            color_name,
-            base_product_id,
-            container_volume_ml,
-            sheen,
-            colorants,
-        })
-        .await
-        .map_err(cmd_err)
+        app.create_tint_formula(request).await.map_err(cmd_err)
     }
 
     // --- Orders / Transfers / Accounts screens (same JSON shapes
