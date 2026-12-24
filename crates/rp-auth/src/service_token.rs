@@ -29,6 +29,10 @@ pub const SERVICE_TOKEN_PREFIX: &str = "rss_";
 /// (`POST /api/v1/sync/ingest`) for its bound `store_id`.
 pub const SCOPE_SYNC_INGEST: &str = "sync:ingest";
 
+/// Scope allowing read-only MCP access (`rp-mcp`, stdio) for the
+/// token's bound store. No write tools exist in v1.
+pub const SCOPE_MCP_READ: &str = "mcp:read";
+
 /// Generate a raw service token: `rss_` + base64url (no padding) of 32
 /// random bytes (256 bits of entropy).
 pub fn generate_service_token() -> String {

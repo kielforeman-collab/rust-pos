@@ -1,0 +1,21 @@
+[package]
+name = "rp-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Read-only MCP server for Rust POS (stdio JSON-RPC, service-token auth, no listener)"
+
+[dependencies]
+chrono = { workspace = true }
+rp-auth = { workspace = true }
+rp-db = { workspace = true }
+rust_decimal = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[[bin]]
+name = "rp-mcp"
+path = "src/main.rs"

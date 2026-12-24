@@ -1,7 +1,7 @@
 //! Tint formula costing (spec §5.3 `tint_formulas`, `colorants`).
 //!
-//! A colorant is dispensed in fluid ounces plus shots (48ths of a fluid
-//! ounce by default, per `colorants.shots_per_fl_oz`). Cost is exact
+//! A colorant is dispensed in fluid ounces plus shots (32nds of a fluid
+//! ounce for Gennex, Kiel Dec 2026, per `colorants.shots_per_fl_oz`). Cost is exact
 //! decimal arithmetic on `cost_per_fl_oz`.
 //!
 //! Note: this is the *formula cost* math only. No tinter hardware, no
@@ -21,7 +21,7 @@ pub struct TintColorant {
     pub ounces: Decimal,
     /// Shots (subdivisions of a fluid ounce).
     pub shots: u32,
-    /// Shots per fluid ounce for this colorant system (usually 48).
+    /// Shots per fluid ounce for this colorant system (32 for Gennex).
     pub shots_per_fl_oz: u32,
     /// Cost per fluid ounce.
     pub cost_per_fl_oz: Money,
@@ -74,14 +74,14 @@ mod tests {
             code: code.to_string(),
             ounces: Decimal::from_str_exact(oz).unwrap(),
             shots,
-            shots_per_fl_oz: 48,
+            shots_per_fl_oz: 32,
             cost_per_fl_oz: Money::from_str_amount(cost, Currency::Usd).unwrap(),
         }
     }
 
     #[test]
     fn tint_cost_sums_ounces_and_shots() {
-        // Y3: 0 oz + 14 shots @ $0.42/fl oz = 14/48 * 0.42 = 0.1225
+        // Y3: 0 oz + 14 shots @ $0.42/fl oz = 14/32 * 0.42 = 0.18375
         // R1: 1 oz + 0 shots @ $0.50/fl oz = 0.5000
         let lines = vec![
             colorant("Y3", "0", 14, "0.4200"),
@@ -89,7 +89,7 @@ mod tests {
         ];
         assert_eq!(
             tint_cost(&lines).unwrap(),
-            Money::from_str_amount("0.6225", Currency::Usd).unwrap()
+            Money::from_str_amount("0.68375", Currency::Usd).unwrap()
         );
     }
 

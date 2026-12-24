@@ -37,7 +37,7 @@ pub use password::{hash_password, verify_password};
 pub use pin::{generate_badge_token, hash_badge_token, hash_pin, verify_badge_token, verify_pin};
 pub use rbac::{Permission, Role, role_from_id, role_id};
 pub use service_token::{
-    SCOPE_SYNC_INGEST, SERVICE_TOKEN_PREFIX, ServiceToken, generate_service_token,
+    SCOPE_MCP_READ, SCOPE_SYNC_INGEST, SERVICE_TOKEN_PREFIX, ServiceToken, generate_service_token,
     new_service_token, validate_service_token_row,
 };
 pub use session::{

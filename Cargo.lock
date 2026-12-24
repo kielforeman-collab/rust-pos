@@ -4078,6 +4078,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-mcp"
+version = "1.6.1"
+dependencies = [
+ "chrono",
+ "rp-auth",
+ "rp-db",
+ "rust_decimal",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rp-migrator"
 version = "1.6.1"
 dependencies = [
