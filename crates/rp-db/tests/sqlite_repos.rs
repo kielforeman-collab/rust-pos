@@ -200,6 +200,8 @@ async fn color_and_tint_formula_round_trip() {
         tint_surcharge: dec("0.0000"),
         dispenser_name: Some("virtual-simulator".to_string()),
         external_formula_ref: None,
+        tint_system: "Gennex".to_string(),
+        shots_per_fl_oz: 32,
         dispensed_at: Utc::now(),
     };
     rp_db::insert_tint_formula(&pool, &formula).await.unwrap();

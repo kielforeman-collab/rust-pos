@@ -75,6 +75,8 @@ pub(crate) fn tint_formula_from_row(row: &AnyRow) -> Result<TintFormula, DbError
         tint_surcharge: dec_col(row, "tint_surcharge")?,
         dispenser_name: opt_text_col(row, "dispenser_name")?,
         external_formula_ref: opt_text_col(row, "external_formula_ref")?,
+        tint_system: opt_text_col(row, "tint_system")?.unwrap_or_else(|| "Gennex".to_string()),
+        shots_per_fl_oz: i32_col(row, "shots_per_fl_oz").unwrap_or(32),
         dispensed_at: dt_col(row, "dispensed_at")?,
     })
 }

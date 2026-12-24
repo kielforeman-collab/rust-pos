@@ -1012,7 +1012,7 @@ pub async fn list_colorants_for_org(
 
 pub async fn insert_tint_formula(pool: &AnyPool, formula: &TintFormula) -> Result<(), DbError> {
     sqlx::query(
-        "INSERT INTO tint_formulas (id, org_id, store_id, customer_id, job_id, color_id, color_code_snapshot, color_name_snapshot, base_product_id, container_volume_ml, sheen, room_or_usage, is_custom_match, colorants_json, total_tint_cost, tint_surcharge, dispenser_name, external_formula_ref, dispensed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        "INSERT INTO tint_formulas (id, org_id, store_id, customer_id, job_id, color_id, color_code_snapshot, color_name_snapshot, base_product_id, container_volume_ml, sheen, room_or_usage, is_custom_match, colorants_json, total_tint_cost, tint_surcharge, dispenser_name, external_formula_ref, tint_system, shots_per_fl_oz, dispensed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(uuid_str(formula.id))
     .bind(uuid_str(formula.org_id))
@@ -1032,6 +1032,8 @@ pub async fn insert_tint_formula(pool: &AnyPool, formula: &TintFormula) -> Resul
     .bind(dec_str(formula.tint_surcharge))
     .bind(&formula.dispenser_name)
     .bind(&formula.external_formula_ref)
+    .bind(&formula.tint_system)
+    .bind(formula.shots_per_fl_oz)
     .bind(dt_str(formula.dispensed_at))
     .execute(pool)
     .await?;

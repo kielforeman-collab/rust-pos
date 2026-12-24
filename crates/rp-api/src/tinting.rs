@@ -93,6 +93,17 @@ pub async fn create_formula(
             "colorants_json must be an array of {code, oz, shots} lines",
         ));
     }
+    if let Some(expected) = rp_domain::tint::shots_per_fl_oz_for_system(&formula.tint_system) {
+        if expected as i32 != formula.shots_per_fl_oz {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{} uses {expected} shots/fl oz, formula says {} — refusing to convert",
+                    formula.tint_system, formula.shots_per_fl_oz
+                ),
+            ));
+        }
+    }
     rp_db::insert_tint_formula(&pool, &formula)
         .await
         .map(|()| (StatusCode::CREATED, Json(formula)))

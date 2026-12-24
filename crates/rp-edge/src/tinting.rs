@@ -128,7 +128,37 @@ impl Edge {
                 "code": colorant.code,
                 "oz": oz_number,
                 "shots": input.shots,
+                "system": colorant.system_name,
+                "shots_per_fl_oz": colorant.shots_per_fl_oz,
             }));
+        }
+        // One formula, one tint system (Gennex 32 shots/fl oz, Sansin 48):
+        // mixed systems are refused, never converted.
+        let tint_system = lines
+            .first()
+            .map(|_| {
+                colorants
+                    .iter()
+                    .find(|c| {
+                        request
+                            .colorants
+                            .first()
+                            .is_some_and(|i| c.code.eq_ignore_ascii_case(i.code.trim()))
+                    })
+                    .map(|c| c.system_name.clone())
+                    .unwrap_or_else(|| "Gennex".to_string())
+            })
+            .unwrap_or_else(|| "Gennex".to_string());
+        let shots_per_fl_oz = lines
+            .first()
+            .map(|l| l.shots_per_fl_oz as i32)
+            .unwrap_or(32);
+        if let Some(expected) = rp_domain::tint::shots_per_fl_oz_for_system(&tint_system) {
+            if expected as i32 != shots_per_fl_oz {
+                return Err(EdgeError::InvalidInput(format!(
+                    "{tint_system} uses {expected} shots/fl oz, colorant catalog says {shots_per_fl_oz}"
+                )));
+            }
         }
         let total_tint_cost = tint_cost(&lines)?.amount();
         let formula = TintFormula {
@@ -150,6 +180,8 @@ impl Edge {
             tint_surcharge: Decimal::ZERO,
             dispenser_name: None,
             external_formula_ref: None,
+            tint_system,
+            shots_per_fl_oz,
             dispensed_at: chrono::Utc::now(),
         };
         rp_db::insert_tint_formula(self.pool(), &formula).await?;
