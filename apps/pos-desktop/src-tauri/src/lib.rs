@@ -1551,6 +1551,8 @@ mod commands {
             pool,
             &user.email,
             &rp_auth::OverrideCredential::Pin(pin),
+            &reason_code,
+            None,
         )
         .await
         .map_err(auth_err)?;
