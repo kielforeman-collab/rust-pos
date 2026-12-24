@@ -116,7 +116,7 @@ async fn health_and_price_preview_over_http() {
     let (status, body) = get_json(router.clone(), "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
-    assert_eq!(body["version"], "1.6.0");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 
     let (status, body) = post_json(
         router,

@@ -96,7 +96,7 @@ pub struct ApiState {
 impl Default for ApiState {
     fn default() -> Self {
         Self {
-            version: "1.6.0",
+            version: env!("CARGO_PKG_VERSION"),
             pool: None,
             org_id: None,
             store_id: None,
