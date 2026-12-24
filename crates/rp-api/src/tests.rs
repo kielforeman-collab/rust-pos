@@ -121,7 +121,7 @@ async fn seeded_state() -> (ApiState, rp_auth_http::test_support::SeededUsers) {
     let users = rp_auth_http::test_support::seed_test_users(&pool, org_id).await;
     (
         ApiState {
-            version: "1.6.0",
+            version: env!("CARGO_PKG_VERSION"),
             pool: Some(pool),
             org_id: Some(org_id),
             store_id: Some(store_id),
@@ -192,7 +192,7 @@ async fn health_returns_ok() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["status"], "ok");
-    assert_eq!(value["version"], "1.6.0");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[tokio::test]
