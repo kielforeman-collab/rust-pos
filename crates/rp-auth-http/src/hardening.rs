@@ -319,9 +319,12 @@ async fn cors_middleware(
                 ACCESS_CONTROL_ALLOW_METHODS,
                 HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
             );
+            // X-CSRF-Token must be listed: the desktop frontend sends
+            // it on every request after sign-in, and WebKit fails the
+            // whole fetch ("Load failed") when preflight omits it.
             headers.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Authorization, Content-Type"),
+                HeaderValue::from_static("Authorization, Content-Type, X-CSRF-Token"),
             );
             headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
             headers.insert(VARY, HeaderValue::from_static("Origin"));
@@ -429,6 +432,17 @@ mod tests {
                 .get(ACCESS_CONTROL_ALLOW_ORIGIN)
                 .and_then(|v| v.to_str().ok()),
             Some("https://pos.example.com")
+        );
+        // The frontend sends X-CSRF-Token on every signed-in request;
+        // preflight must allow it or WebKit fails the fetch outright.
+        let allow_headers = res
+            .headers()
+            .get(axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            allow_headers.contains("X-CSRF-Token"),
+            "allow-headers missing X-CSRF-Token: {allow_headers}"
         );
 
         // Unlisted origin gets no Allow-Origin header

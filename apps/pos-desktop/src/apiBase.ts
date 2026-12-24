@@ -47,3 +47,14 @@ export async function apiUrl(path: string): Promise<string> {
   const base = await getApiBase()
   return `${base}${path}`
 }
+
+/** Plain-language message for a fetch that never reached the local
+ * server (WebKit reports this as the opaque "Load failed"). */
+export function friendlyNetworkError(err: unknown): Error {
+  if (err instanceof TypeError) {
+    return new Error(
+      'Could not reach the store system on this computer. Wait a few seconds and try again — if it keeps happening, restart Rust POS.',
+    )
+  }
+  return err instanceof Error ? err : new Error(String(err))
+}
