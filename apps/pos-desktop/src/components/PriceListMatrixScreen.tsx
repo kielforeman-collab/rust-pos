@@ -188,7 +188,7 @@ export default function PriceListMatrixScreen({
   }
 
   return (
-    <div className="screen-panel">
+    <section className="screen" aria-label="Price List">
       <div className="screen-head">
         <h3>Price List Matrix</h3>
         <div className="screen-actions">
@@ -464,6 +464,6 @@ export default function PriceListMatrixScreen({
           )}
         </div>
       )}
-    </div>
+    </section>
   )
 }
