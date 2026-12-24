@@ -1063,3 +1063,137 @@ textarea.screen-input { height: auto; min-height: var(--field-h); }
 .modal > form { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
 .customer-form { overflow: hidden; }
 .app-login { height: 100dvh; overflow-y: auto; }
+
+/* =====================================================================
+   UI overhaul Phase 3 — fit 1366x768, no page/main scroll.
+   Kiel Dec 24, 2026: main UI must not scroll even at 1920x1080;
+   must work on 1366x768 laptops. Only the cart/item list (and long
+   table/list regions) scroll internally; headers, totals and
+   actions stay fixed and visible. Sidebar fits without scrolling.
+   ===================================================================== */
+.app { grid-template-columns: 184px minmax(0, 1fr); }
+.sidebar { padding: 6px 8px; gap: 2px; overflow: hidden; }
+.nav-group { gap: 1px; margin-bottom: 5px; }
+.nav-group-title { font-size: 10.5px; line-height: 1.25; padding: 0 8px; }
+.nav-item { min-height: 29px; padding: 3px 10px; font-size: 13.5px; }
+:root[data-theme="lcars"] .nav-item { min-height: 29px; padding: 3px 18px; font-size: 13px; }
+.side-foot { flex-direction: row; gap: 4px; }
+.side-foot-btn { flex: 1; min-height: 28px; padding: 3px 6px; font-size: 12.5px; text-align: center; white-space: nowrap; }
+.main { grid-template-columns: minmax(0, 1fr) 332px; gap: 8px; padding: 8px; }
+.register, .till-aside > * { padding: 8px; }
+.till-aside { overflow: hidden; gap: 8px; }
+.till-panel { gap: 8px; min-height: 0; }
+.till-section { padding: 8px 10px; }
+.till-section h2, .register h2 { font-size: 15px; margin: 0 0 4px; }
+.till-aside .more-section { flex: none; overflow: hidden; }
+.till-aside .more-section[open] { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.cust-search input, .till-section select, .till-section input { min-height: 32px; padding: 4px 8px; font-size: 14px; }
+.walkin-btn, .history-btn { min-height: 30px; padding: 3px 10px; font-size: 13px; }
+.account-block { gap: 3px; margin-top: 5px; }
+.cust-name { font-size: 16px; }
+.price-level { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 13px; }
+.price-level select { width: 58%; flex: none; }
+.total-row { padding: 2px 0; font-size: 13.5px; min-height: 26px; }
+.total-row.grand { font-size: 20px; padding-top: 5px; margin-top: 3px; }
+.total-row.grand strong { font-size: 20px; }
+.total-row input:not(.delivery-input) { width: 132px; }
+.delivery-input { min-height: 28px; padding: 2px 8px; }
+.fulfilment-select { min-height: 28px; height: 28px; }
+.actions-grid { gap: 5px; }
+.actions-grid button { min-height: 37px; padding: 3px 6px; font-size: 13.5px; }
+.actions-grid .complete-btn { min-height: 44px; font-size: 15px; }
+.till-foot { margin-top: 4px; font-size: 12.5px; }
+.till-sync summary, .more-section summary { font-size: 13.5px; padding: 1px 0; }
+.hint { font-size: 12.5px; }
+
+/* Register: one-line tabs/entry/notes; cart is the only scroller. */
+.txn-tabs { flex-wrap: nowrap; gap: 5px; margin-bottom: 6px; }
+.txn-tab { min-height: 30px; padding: 3px 10px; white-space: nowrap; }
+:root[data-theme="lcars"] .txn-tab, :root[data-theme="tos"] .txn-tab { min-height: 34px; padding: 3px 16px; }
+.txn-fields { gap: 6px; }
+.txn-field .job-input { width: 118px; }
+.txn-field .po-input { width: 72px; }
+.txn-field input { min-height: 28px; padding: 2px 7px; }
+.txn-fields .account-chip { max-width: 300px; padding: 3px 8px; font-size: 12.5px; }
+.entry-row { gap: 6px; align-items: center; }
+.entry-row .product-search input { min-height: 36px; padding: 5px 10px; }
+.qty-label { flex-direction: row; align-items: center; gap: 5px; width: auto; }
+.qty-label input { width: 58px; min-height: 36px; padding: 4px 6px; text-align: center; }
+.add-btn { min-height: 36px; padding: 4px 18px; }
+.elbow-frame { margin-bottom: 4px; }
+table.ticket { margin-top: 4px; font-size: 13.5px; }
+.ticket thead th { padding: 4px 6px; position: sticky; top: 0; background: var(--panel); z-index: 1; }
+.ticket td { padding: 2px 6px; }
+.ticket .lrow { min-height: 27px; }
+.manual-entry { margin-top: 4px; flex: none; }
+.manual-entry summary { font-size: 13px; }
+.notes { margin-top: 5px; gap: 8px; flex-wrap: nowrap; flex: none; }
+.notes label { font-size: 12.5px; white-space: nowrap; }
+.notes label input { min-width: 0; }
+.preview-strip { flex: none; margin-top: 4px; padding-top: 4px; }
+.tab-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.tab-row { padding: 5px 0; }
+
+/* Screens: fixed head/actions; panels share height, lists scroll. */
+.screen { padding: 9px 11px; gap: 7px; }
+.screen-head h2 { font-size: 18px; }
+.screen > .screen-panel, .screen > .screen-split { flex: 1 1 0; }
+.screen > table, .screen > .screen-table { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: block; }
+.screen > form.invoice-history-filters, .screen > .screen-tabs,
+.screen > .error, .screen > .notice, .screen > .screen-empty,
+.screen > .screen-error, .screen > .hint { flex: none; }
+.screen-panel { padding: 9px 11px; gap: 6px; overflow-y: auto; }
+.screen-panel h3 { font-size: 15px; }
+.screen-table { font-size: 13px; }
+.screen-table th, .screen-table td { padding: 2px 6px; }
+.screen-tabs button { min-height: 28px; padding: 2px 11px; font-size: 13px; }
+.screen-btn { min-height: 30px; padding: 3px 11px; font-size: 13px; }
+.settings-layout { grid-template-columns: 196px minmax(0, 1fr); gap: 9px; }
+.settings-nav button { min-height: 29px; padding: 3px 10px; font-size: 13.5px; }
+.settings-body { overflow-y: auto; }
+.modal { padding: 12px; }
+.modal-head { margin-bottom: 8px; }
+.modal-foot { margin-top: 9px; }
+.customer-modal { padding: 10px 12px; }
+
+/* Short laptop screens (1366x768 and below): tighter chrome. */
+@media (max-height: 850px) {
+  .topbar { min-height: 38px; }
+  .fnbar { min-height: 36px; padding: 2px 10px; }
+  .fn-keys button { min-height: 27px; padding: 2px 9px; font-size: 13px; }
+  :root[data-theme="lcars"] .fn-keys button { min-height: 30px; padding: 2px 16px; font-size: 13px; }
+  .nav-item { min-height: 25px; font-size: 13px; }
+  :root[data-theme="lcars"] .nav-item { min-height: 25px; }
+  .nav-group { margin-bottom: 3px; }
+  .nav-group-title { font-size: 10px; }
+  .side-foot-btn { min-height: 25px; }
+  .main { padding: 6px; gap: 6px; }
+  .till-section { padding: 6px 9px; }
+  .till-panel, .till-aside { gap: 6px; }
+  .actions-grid button { min-height: 34px; }
+  .actions-grid .complete-btn { min-height: 41px; }
+  .total-row { min-height: 23px; }
+  .screen { padding: 7px 9px; gap: 5px; }
+  .screen-panel { padding: 7px 9px; }
+}
+@media print {
+  .sidebar { overflow: visible; }
+  .screen > .screen-panel, .screen-panel { overflow: visible !important; }
+}
+/* Phase 3b: cart never scrolls sideways; register chrome fixed. */
+.register > * { flex: none; min-width: 0; }
+.register > .ticket-wrap, .register > .tab-list { flex: 1 1 auto; min-height: 0; }
+.ticket-wrap { overflow-x: hidden; }
+table.ticket { table-layout: fixed; }
+.ticket .c-num { width: 30px; }
+.ticket .c-sku { width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ticket .c-desc { overflow-wrap: anywhere; }
+.ticket .c-price, .ticket .c-amt { width: 84px; white-space: nowrap; }
+.ticket .c-disc { width: 62px; }
+.ticket .c-qty { width: 104px; }
+.ticket .c-uom { width: 38px; }
+.ticket .c-x { width: 30px; }
+.ticket .c-disc input, .ticket .c-qty input { width: 44px; }
+.qty-stepper button { min-width: 24px; min-height: 26px; padding: 0 4px; }
+.manual-entry .entry { gap: 5px; margin: 5px 0 0; }
+.manual-entry .entry input, .manual-entry .entry button { min-height: 32px; padding: 4px 7px; font-size: 13.5px; min-width: 0; }

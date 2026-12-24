@@ -1520,18 +1520,11 @@ export default function App() {
                 </label>
               </div>
 
-              {preview && (
-                <div className="totals preview-strip">
-                  <div><span>Subtotal</span><strong>{fmtMoney(preview.subtotal)}</strong></div>
-                  <div><span>Eco fees</span><strong>{fmtMoney(preview.eco_fee_total)}</strong></div>
-                  <div><span>Tax{preview.tax_exempt ? ' (exempt)' : ''}</span><strong>{fmtMoney(preview.tax_total)}</strong></div>
-                  {preview.tax_exempt_warning && (
-                    <p className="hint" role="alert">{preview.tax_exempt_warning}</p>
-                  )}
-                  <div><span>POS fee</span><strong>{fmtMoney(preview.pos_fee_total)}</strong></div>
-                  <div className="grand"><span>Total</span><strong>{fmtMoney(preview.grand_total)}</strong></div>
-                  <p className="hint">Card tenders add a 3% surcharge at charge time; the charged total is authoritative.</p>
-                </div>
+              {/* Totals live once, in the Till panel (fixed, always
+                  visible) — duplicating them under the cart forced
+                  the register to scroll at laptop heights. */}
+              {preview?.tax_exempt_warning && (
+                <p className="hint preview-strip" role="alert">{preview.tax_exempt_warning}</p>
               )}
               {!tillId && lines.length > 0 && <p className="hint">Open a till (in the Till panel) before charging a sale.</p>}
             </>
