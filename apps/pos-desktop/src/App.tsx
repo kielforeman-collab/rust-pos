@@ -1339,9 +1339,9 @@ export default function App() {
           <FulfilmentQueueScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Deliveries' ? (
           <DeliveriesScreen onToast={say} />
-        ) : activeNav === 'Deposits' ? (
+        ) : activeNav === 'Order deposits' ? (
           <OrderDepositsScreen storeId={storeId} userRole={session.user.role} onToast={say} />
-        ) : activeNav === 'Orders' ? (
+        ) : activeNav === 'Purchase orders' ? (
           <OrdersScreen storeId={storeId} onToast={say} />
         ) : activeNav === 'Transfers' ? (
           <TransfersScreen storeId={storeId} onToast={say} />
@@ -1353,9 +1353,7 @@ export default function App() {
           <TillCloseoutScreen userRole={session.user.role} onToast={say} />
         ) : activeNav === 'Customers' ? (
           <AccountsScreen storeId={storeId} userRole={session.user.role} storeName={storeName} onToast={say} />
-        ) : activeNav === 'CRM' ? (
-          <CrmScreen storeId={storeId} onToast={say} />
-        ) : activeNav === 'Products' ? (
+        ) : activeNav === 'Inventory' ? (
           <ProductsScreen storeId={storeId} userRole={session.user.role} onToast={say} />
         ) : activeNav === 'Price List' ? (
           <PriceListMatrixScreen onToast={say} />

@@ -264,33 +264,6 @@ export default function DashboardsScreen({
               </table>
             )}
           </div>
-          <div className="screen-panel">
-            <h3>Low stock</h3>
-            {!agg || agg.low_stock.length === 0 ? (
-              <p className="screen-empty">Nothing below its reorder point.</p>
-            ) : (
-              <table className="screen-table">
-                <thead>
-                  <tr>
-                    <th>SKU</th>
-                    <th>Product</th>
-                    <th className="num">On hand</th>
-                    <th className="num">Min</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {agg.low_stock.map((p) => (
-                    <tr key={p.product_id}>
-                      <td className="mono">{p.sku}</td>
-                      <td>{p.name}</td>
-                      <td className="num">{fmtQty(p.on_hand)}</td>
-                      <td className="num">{p.min_qty !== null ? fmtQty(p.min_qty) : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
         </>
       )}
 

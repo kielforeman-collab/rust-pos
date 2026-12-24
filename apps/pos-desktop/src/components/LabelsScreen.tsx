@@ -221,7 +221,7 @@ export default function LabelsScreen({
       <p className="screen-note">
         Shelf and bin labels — SKU, name, list price, barcode (UPC when stored, else the
         SKU). The sheet is Avery 5160 (3 × 10, 30 per sheet); the ZPL print goes to the
-        label printer set in Admin → Store hardware.
+        label printer set in Settings → Hardware.
       </p>
       {error && (
         <div className="error" role="alert">

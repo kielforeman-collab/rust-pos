@@ -477,7 +477,7 @@ export default function TillPanel(props: TillPanelProps) {
 
       <section className="till-section till-actions">
         <div className="actions-grid">
-          <button type="button" onClick={onVoid} disabled={saleEmpty}>Void</button>
+          <button type="button" onClick={onVoid} disabled={saleEmpty}>Void last sale</button>
           <button type="button" onClick={onHold} disabled={saleEmpty}>Hold sale (F7)</button>
           <button type="button" onClick={onQuote} disabled={saleEmpty}>Save as quote</button>
           <button type="button" onClick={onOpenDrawer} title="No drawer-kick endpoint is wired in this build">Open drawer (unavailable)</button>
