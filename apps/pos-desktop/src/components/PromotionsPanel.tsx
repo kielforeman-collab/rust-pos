@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { searchProducts } from '../api'
-import { createPromotion, endPromotion, listPromotions } from '../backofficeApi'
+import { createPromotion, endPromotion, listPromotions, updatePromotion } from '../backofficeApi'
 import type { Promotion } from '../backofficeTypes'
 import type { ProductSearchResult } from '../types'
 
@@ -48,6 +48,7 @@ export default function PromotionsPanel({
   const [category, setCategory] = useState('')
   const [valueKind, setValueKind] = useState<'price' | 'pct'>('pct')
   const [value, setValue] = useState('')
+  const [editingId, setEditingId] = useState<string | null>(null)
   const [startDate, setStartDate] = useState(todayStr())
   const [endDate, setEndDate] = useState(plusDaysStr(13))
 
@@ -108,6 +109,56 @@ export default function PromotionsPanel({
     }
   }
 
+  function startEdit(p: Promotion) {
+    setEditingId(p.id)
+    setName(p.name)
+    setScope(p.product_id ? 'product' : 'category')
+    setCategory(p.category ?? '')
+    setPicked(null)
+    setProductQuery(p.product_id ? `product ${p.product_id.slice(0, 8)}… (search to change)` : '')
+    setProductResults([])
+    setValueKind(p.promo_price !== null ? 'price' : 'pct')
+    setValue(p.promo_price ?? p.pct_off ?? '')
+    setStartDate(p.start_date)
+    setEndDate(p.end_date)
+    setError(null)
+  }
+
+  function cancelEdit() {
+    setEditingId(null)
+    setName('')
+    setValue('')
+    setPicked(null)
+    setProductQuery('')
+    setCategory('')
+  }
+
+  async function doSaveEdit() {
+    if (!editingId) return
+    const original = promos.find((p) => p.id === editingId)
+    setSaving(true)
+    setError(null)
+    try {
+      const updated = await updatePromotion(editingId, {
+        name: name.trim(),
+        // Keep the original product scope unless a new product was picked.
+        product_id: scope === 'product' ? (picked?.product_id ?? original?.product_id ?? null) : null,
+        category: scope === 'category' ? category.trim() : null,
+        promo_price: valueKind === 'price' ? value.trim() : null,
+        pct_off: valueKind === 'pct' ? value.trim() : null,
+        start_date: startDate,
+        end_date: endDate,
+      })
+      onToast(`Promotion “${updated.name}” updated.`)
+      cancelEdit()
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function doEnd(p: Promotion) {
     setError(null)
     try {
@@ -125,7 +176,9 @@ export default function PromotionsPanel({
     value.trim() !== '' &&
     startDate !== '' &&
     endDate !== '' &&
-    (scope === 'product' ? picked !== null : category.trim() !== '')
+    (scope === 'product'
+      ? picked !== null || (editingId !== null && promos.some((p) => p.id === editingId && p.product_id))
+      : category.trim() !== '')
 
   return (
     <div className="screen-panel">
@@ -260,10 +313,15 @@ export default function PromotionsPanel({
           type="button"
           className="screen-btn screen-btn-primary"
           disabled={saving || !canCreate}
-          onClick={() => void doCreate()}
+          onClick={() => void (editingId ? doSaveEdit() : doCreate())}
         >
-          {saving ? 'Creating…' : 'Create promotion'}
+          {saving ? 'Saving…' : editingId ? 'Save promotion' : 'Create promotion'}
         </button>
+        {editingId && (
+          <button type="button" className="screen-btn" disabled={saving} onClick={cancelEdit}>
+            Cancel edit
+          </button>
+        )}
       </div>
 
       {promos.length === 0 ? (
@@ -298,9 +356,14 @@ export default function PromotionsPanel({
                   <td>{status}</td>
                   <td className="num">
                     {(status === 'Active' || status === 'Upcoming') && (
-                      <button type="button" className="screen-btn" onClick={() => void doEnd(p)}>
-                        End
-                      </button>
+                      <>
+                        <button type="button" className="screen-btn" onClick={() => startEdit(p)}>
+                          Edit
+                        </button>{' '}
+                        <button type="button" className="screen-btn screen-btn-danger" onClick={() => void doEnd(p)}>
+                          End
+                        </button>
+                      </>
                     )}
                   </td>
                 </tr>

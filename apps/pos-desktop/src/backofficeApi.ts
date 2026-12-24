@@ -202,6 +202,22 @@ export async function createPromotion(body: CreatePromotionRequest): Promise<Pro
   return http('/pricing/promotions', body)
 }
 
+export async function updatePromotion(
+  id: string,
+  body: {
+    name?: string
+    product_id?: string | null
+    category?: string | null
+    promo_price?: string | null
+    pct_off?: string | null
+    start_date?: string
+    end_date?: string
+    active?: boolean
+  },
+): Promise<Promotion> {
+  return http(`/pricing/promotions/${encodeURIComponent(id)}`, body)
+}
+
 export async function endPromotion(id: string): Promise<Promotion> {
   return http(`/pricing/promotions/${encodeURIComponent(id)}/end`, {})
 }

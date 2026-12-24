@@ -421,13 +421,13 @@ export default function TillCloseoutScreen({
                       <td>Sales</td>
                       <td>{xReport.sale_count} · {fmtMoney(xReport.gross_sales)}</td>
                       <td>Subtotal / tax</td>
-                      <td>{fmtMoney(xReport.subtotal)} / {fmtMoney(xReport.tax_total)}</td>
+                      <td className="num">{fmtMoney(xReport.subtotal)} / {fmtMoney(xReport.tax_total)}</td>
                     </tr>
                     <tr>
                       <td>Eco / POS fees</td>
-                      <td>{fmtMoney(xReport.eco_fee_total)} / {fmtMoney(xReport.pos_fee_total)}</td>
+                      <td className="num">{fmtMoney(xReport.eco_fee_total)} / {fmtMoney(xReport.pos_fee_total)}</td>
                       <td>Opening float</td>
-                      <td>{fmtMoney(xReport.opening_float)}</td>
+                      <td className="num">{fmtMoney(xReport.opening_float)}</td>
                     </tr>
                     <tr>
                       <td>Returns</td>
@@ -439,13 +439,13 @@ export default function TillCloseoutScreen({
                       <td>Payouts</td>
                       <td>{xReport.payout_count} · {fmtMoney(xReport.total_payouts)}</td>
                       <td>Petty cash in / out</td>
-                      <td>{fmtMoney(xReport.total_petty_cash_in)} / {fmtMoney(xReport.total_petty_cash_out)}</td>
+                      <td className="num">{fmtMoney(xReport.total_petty_cash_in)} / {fmtMoney(xReport.total_petty_cash_out)}</td>
                     </tr>
                     <tr>
                       <td><strong>Expected cash</strong></td>
-                      <td><strong>{fmtMoney(xReport.expected_cash)}</strong></td>
+                      <td className="num"><strong>{fmtMoney(xReport.expected_cash)}</strong></td>
                       <td>Cash returns</td>
-                      <td>{fmtMoney(xReport.cash_returns)}</td>
+                      <td className="num">{fmtMoney(xReport.cash_returns)}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -548,7 +548,7 @@ export default function TillCloseoutScreen({
                           {p.note ? <div>{p.note}</div> : null}
                         </td>
                         <td>{p.payee}</td>
-                        <td>{moneyStr(p.amount)}</td>
+                        <td className="num">{moneyStr(p.amount)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -624,7 +624,7 @@ export default function TillCloseoutScreen({
                       <tr key={e.id}>
                         <td>{e.kind === 'in' ? 'In (top-up)' : 'Out (spend)'}</td>
                         <td>{e.description}</td>
-                        <td>{moneyStr(e.amount)}</td>
+                        <td className="num">{moneyStr(e.amount)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -685,21 +685,21 @@ export default function TillCloseoutScreen({
             <tbody>
               <tr>
                 <td>Gross sales</td>
-                <td>{fmtMoney(selected.gross_sales)}</td>
+                <td className="num">{fmtMoney(selected.gross_sales)}</td>
                 <td>Cash sales</td>
-                <td>{fmtMoney(selected.cash_sales)}</td>
+                <td className="num">{fmtMoney(selected.cash_sales)}</td>
               </tr>
               <tr>
                 <td>Card sales</td>
-                <td>{fmtMoney(selected.card_sales)}</td>
+                <td className="num">{fmtMoney(selected.card_sales)}</td>
                 <td>Charge sales</td>
-                <td>{fmtMoney(selected.charge_sales)}</td>
+                <td className="num">{fmtMoney(selected.charge_sales)}</td>
               </tr>
               <tr>
                 <td>Cash returns</td>
-                <td>{fmtMoney(selected.cash_returns)}</td>
+                <td className="num">{fmtMoney(selected.cash_returns)}</td>
                 <td>Payouts</td>
-                <td>{fmtMoney(selected.total_payouts)}</td>
+                <td className="num">{fmtMoney(selected.total_payouts)}</td>
               </tr>
               <tr>
                 <td>Petty cash in / out</td>
@@ -708,17 +708,17 @@ export default function TillCloseoutScreen({
                   {fmtMoney(selected.total_petty_cash_out)}
                 </td>
                 <td>Expected cash</td>
-                <td>{fmtMoney(selected.expected_cash)}</td>
+                <td className="num">{fmtMoney(selected.expected_cash)}</td>
               </tr>
               <tr>
                 <td>Counted cash</td>
-                <td>{fmtMoney(selected.counted_cash)}</td>
+                <td className="num">{fmtMoney(selected.counted_cash)}</td>
                 <td>Over / short</td>
-                <td>{fmtMoney(selected.over_short)}</td>
+                <td className="num">{fmtMoney(selected.over_short)}</td>
               </tr>
               <tr>
                 <td>Retained float</td>
-                <td>{fmtMoney(selected.retained_float)}</td>
+                <td className="num">{fmtMoney(selected.retained_float)}</td>
                 <td>
                   <strong>Bank deposit</strong>
                 </td>
@@ -804,10 +804,10 @@ export default function TillCloseoutScreen({
               {history.map((c) => (
                 <tr key={c.id}>
                   <td>{fmtDate(c.closed_at)}</td>
-                  <td>{fmtMoney(c.expected_cash)}</td>
-                  <td>{fmtMoney(c.counted_cash)}</td>
-                  <td>{fmtMoney(c.over_short)}</td>
-                  <td>{fmtMoney(c.bank_deposit)}</td>
+                  <td className="num">{fmtMoney(c.expected_cash)}</td>
+                  <td className="num">{fmtMoney(c.counted_cash)}</td>
+                  <td className="num">{fmtMoney(c.over_short)}</td>
+                  <td className="num">{fmtMoney(c.bank_deposit)}</td>
                   <td>
                     <button
                       type="button"

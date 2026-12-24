@@ -10,6 +10,8 @@ interface ThemeBarProps {
   onToggleLiveMonitors: (on: boolean) => void
   onAddCustomTheme: (t: { name: string; bg: string; ink: string; accent: string }) => void
   onToast: (msg: string) => void
+  /** Distinguishes the Settings copy from the top-bar copy. */
+  idSuffix?: string
 }
 
 /**
@@ -28,6 +30,7 @@ export default function ThemeBar({
   onToggleLiveMonitors,
   onAddCustomTheme,
   onToast,
+  idSuffix = '',
 }: ThemeBarProps) {
   const [labOpen, setLabOpen] = useState(false)
   const [name, setName] = useState('Night Counter')
@@ -37,9 +40,9 @@ export default function ThemeBar({
 
   return (
     <div className="theme-switch-compact">
-      <label className="theme-select-label" htmlFor="theme-select">Theme</label>
+      <label className="theme-select-label" htmlFor={`theme-select${idSuffix}`}>Theme</label>
       <select
-        id="theme-select"
+        id={`theme-select${idSuffix}`}
         className="theme-select"
         value={themeId}
         title={themeNote}

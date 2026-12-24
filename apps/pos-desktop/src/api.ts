@@ -1801,6 +1801,14 @@ export async function markOrderFulfilled(transactionId: string): Promise<unknown
   return http(`/pos/orders/${transactionId}/mark-fulfilled`, {})
 }
 
+/** BOPIS pickup completion: the only path that moves committed
+ * stock to sold and completes the pickup order (mark-fulfilled
+ * is a queue state flip only). Same transaction id as the
+ * fulfilment-queue row; server rejects non-pickup orders. */
+export async function completeBopisPickup(transactionId: string): Promise<unknown> {
+  return http(`/bopis/orders/${encodeURIComponent(transactionId)}/complete-pickup`, {})
+}
+
 export async function updateOrderFulfilment(
   transactionId: string,
   body: {
