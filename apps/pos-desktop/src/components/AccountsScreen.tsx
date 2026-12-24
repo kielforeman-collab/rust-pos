@@ -50,6 +50,7 @@ import ApplyPaymentModal from './ApplyPaymentModal'
 import CustomerFormModal from './CustomerFormModal'
 import HistoryModal from './HistoryModal'
 import InvoiceView from './InvoiceView'
+import CrmScreen from './CrmScreen'
 import EmailComposeModal, { type EmailComposeInitial } from './EmailComposeModal'
 import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
 
@@ -105,6 +106,7 @@ export default function AccountsScreen({
   const [aging, setAging] = useState<AgingView | null>(null)
   const [collections, setCollections] = useState<CollectionsView | null>(null)
   const [arTab, setArTab] = useState<'aging' | 'collections'>('aging')
+  const [custTab, setCustTab] = useState<'maintenance' | 'crm'>('maintenance')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [arNote, setArNote] = useState<string | null>(null)
@@ -622,7 +624,11 @@ export default function AccountsScreen({
   return (
     <section className="screen" aria-label="Customers">
       <div className="screen-head">
-        <h2>Customers</h2>
+        <h2>Customer Maintenance</h2>
+        <div className="screen-tabs" role="tablist" aria-label="Customers">
+          <button type="button" role="tab" aria-selected={custTab === 'maintenance'} className={custTab === 'maintenance' ? 'active' : ''} onClick={() => setCustTab('maintenance')}>Maintenance &amp; receivables</button>
+          <button type="button" role="tab" aria-selected={custTab === 'crm'} className={custTab === 'crm' ? 'active' : ''} onClick={() => setCustTab('crm')}>CRM activities</button>
+        </div>
         <div className="screen-actions">
           <button
             type="button"
@@ -645,6 +651,10 @@ export default function AccountsScreen({
         </div>
       </div>
 
+{custTab === 'crm' ? (
+        <CrmScreen storeId={storeId} onToast={onToast} />
+      ) : (
+        <>
       {error && (
         <div className="error" role="alert">
           <span>{error}</span>
@@ -1388,6 +1398,8 @@ export default function AccountsScreen({
         </div>
       </div>
 
+        </>
+      )}
       {applyPaymentOpen && selected && (
         <ApplyPaymentModal
           customer={selected}

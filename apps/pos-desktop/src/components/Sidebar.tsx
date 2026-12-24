@@ -23,6 +23,8 @@ export const NAV_GROUPS: {
   items: { name: string; permissions: Permission[] }[]
 }[] = [
   {
+    // Original Decor Fusion organizes by counter job: sell first,
+    // daily cash work beside it, maintenance behind.
     title: 'Point of sale',
     items: [
       { name: 'Transactions', permissions: ['PosCheckout'] },
@@ -30,39 +32,37 @@ export const NAV_GROUPS: {
       { name: 'Till close-out', permissions: ['PosTillManage'] },
       { name: 'Fulfilment queue', permissions: ['PosCheckout', 'InventoryView'] },
       { name: 'Deliveries', permissions: ['PosCheckout', 'InventoryView'] },
-      { name: 'Deposits', permissions: ['PosCheckout'] },
+      { name: 'Order deposits', permissions: ['PosCheckout'] },
     ],
   },
   {
     title: 'Inventory',
     items: [
-      // PO list is InventoryView; create/receive/EDI parts gate
-      // themselves inside the screen.
-      { name: 'Orders', permissions: ['InventoryView'] },
+      { name: 'Inventory', permissions: ['PosCheckout', 'InventoryView'] },
       { name: 'Transfers', permissions: ['InventoryView'] },
-      // Count/label writes are InventoryAdjust — a view-only
-      // role (SalesAssociate, Driver) gets no working screen.
       { name: 'Counts', permissions: ['InventoryAdjust'] },
       { name: 'Labels', permissions: ['InventoryAdjust'] },
-      // Matrix edits are PricingManage; keep the price list
-      // (with costs) to Manager/Admin as before.
       { name: 'Price List', permissions: ['PricingManage'] },
     ],
   },
   {
-    title: 'Store',
+    title: 'Purchasing',
     items: [
-      // Catalog search is PosCheckout, balances InventoryView —
-      // either opens a working Products screen.
-      { name: 'Products', permissions: ['PosCheckout', 'InventoryView'] },
-      { name: 'Customers', permissions: ['CustomerManage'] },
-      { name: 'CRM', permissions: ['CustomerManage'] },
+      { name: 'Purchase orders', permissions: ['InventoryView'] },
       { name: 'Vendors', permissions: ['InventoryView'] },
+    ],
+  },
+  {
+    title: 'Customers',
+    items: [
+      // CRM lives as tabs inside Customer Maintenance, as in the
+      // original tabbed maintenance form — one customer home.
+      { name: 'Customers', permissions: ['CustomerManage'] },
       { name: 'Scheduling', permissions: ['SchedulingView'] },
     ],
   },
   {
-    title: 'Analytics',
+    title: 'Reports',
     items: [
       { name: 'Dashboards', permissions: ['ReportView'] },
       { name: 'Reports', permissions: ['ReportView'] },
@@ -72,8 +72,6 @@ export const NAV_GROUPS: {
   {
     title: 'System',
     items: [
-      // Sync state/run is PosCheckout; dead-letter triage inside
-      // is SyncIngest (Manager/Admin).
       { name: 'Sync', permissions: ['PosCheckout', 'SyncIngest'] },
       { name: 'Settings', permissions: ['SyncIngest'] },
     ],

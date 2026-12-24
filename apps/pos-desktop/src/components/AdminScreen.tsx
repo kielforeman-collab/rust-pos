@@ -11,9 +11,8 @@ import DiscountCardsPanel from './DiscountCardsPanel'
 import ItemPromptsPanel from './ItemPromptsPanel'
 import MergePanel from './MergePanel'
 import PricingRulesPanel from './PricingRulesPanel'
+import ReturnReasonCodesPanel from './ReturnReasonCodesPanel'
 import PromotionsPanel from './PromotionsPanel'
-import SyncScreen from './SyncScreen'
-import ThemeBar from './ThemeBar'
 import type { ThemeDef, ThemeId } from '../../../shared-themes/themes'
 import type { SyncState } from '../types'
 import { version as appVersion } from '../../package.json'
@@ -150,7 +149,6 @@ export default function AdminScreen({
       ? [
           { id: 'store' as const, label: 'Store', keywords: 'name code country region currency timezone warehouse tax jurisdiction' },
           { id: 'tax' as const, label: 'Tax', keywords: 'tax-exempt groups certificate gst pst eco fee' },
-          { id: 'payments' as const, label: 'Payments', keywords: 'payment provider terminal mock standalone tender' },
           { id: 'hardware' as const, label: 'Hardware', keywords: 'printer drawer terminal diagnostics receipt label scale' },
         ]
       : []),
@@ -159,10 +157,9 @@ export default function AdminScreen({
       : []),
     ...(canReadStore
       ? [
-          { id: 'pricing' as const, label: 'Pricing rules', keywords: 'pricing rules promotions discount cards loyalty item prompts' },
-          { id: 'sync' as const, label: 'Sync & HQ', keywords: 'sync hq outbox dead letter service tokens' },
+          { id: 'pricing' as const, label: 'Pricing & promotions', keywords: 'pricing rules promotions discount cards loyalty item prompts' },
+          { id: 'sync' as const, label: 'Sync, HQ & tokens', keywords: 'sync hq outbox dead letter service tokens' },
           { id: 'email' as const, label: 'Email', keywords: 'email smtp invoice sending' },
-          { id: 'appearance' as const, label: 'Appearance', keywords: 'theme appearance custom monitors' },
         ]
       : []),
     ...(isAdmin
@@ -1870,39 +1867,12 @@ export default function AdminScreen({
         <>
           <PricingRulesPanel onToast={onToast} />
           <PromotionsPanel onToast={onToast} />
+          <ReturnReasonCodesPanel onToast={onToast} />
         </>
       )}
 
-      {tab === 'sync' && canReadStore && (
-        <SyncScreen userRole={userRole} onSyncUpdated={onSyncUpdated} onToast={onToast} />
-      )}
-
-      {tab === 'payments' && canReadStore && (
-        <div className="screen-panel">
-          <h3>Payments</h3>
-          <div className="form-grid">
-            <label className="f span-6">
-              Payment provider
-              <select
-                className="screen-input"
-                value={providerSwitchable ? provider : 'mock'}
-                disabled={!providerSwitchable || !isAdmin}
-                onChange={(e) => onProvider(e.target.value)}
-              >
-                <option value="mock">Mock terminal</option>
-                <option value="standalone">Standalone terminal</option>
-              </select>
-            </label>
-          </div>
-          {!providerSwitchable && (
-            <p className="hint">Provider switching needs the native Tauri app; the dev server uses its mock terminal.</p>
-          )}
-          {!isAdmin && <p className="hint">Read-only view — switching provider requires Admin.</p>}
-          <p className="hint">
-            The till panel shows the active provider as status only; switching lives here so it
-            cannot change mid-sale from the counter.
-          </p>
-        </div>
+      {tab === 'sync' && canReadStore && !isAdmin && (
+        <div className="screen-panel"><h3>Sync</h3><p className="screen-note">Sync status and Sync now live in the Sync screen in the sidebar — one canonical home. Service tokens are Admin-only.</p></div>
       )}
 
       {tab === 'email' && canReadStore && (
@@ -1913,27 +1883,6 @@ export default function AdminScreen({
             statement email is composed from Customers / Invoice history and sent through the
             server&apos;s configured transport. This section is the home for that configuration
             when the backend exposes it; nothing here is a placeholder control.
-          </p>
-        </div>
-      )}
-
-      {tab === 'appearance' && canReadStore && (
-        <div className="screen-panel">
-          <h3>Appearance</h3>
-          <ThemeBar
-            themes={themes}
-            themeId={themeId}
-            themeNote={themeNote}
-            liveMonitors={liveMonitors}
-            onSetTheme={onSetTheme}
-            onToggleLiveMonitors={onToggleLiveMonitors}
-            onAddCustomTheme={onAddCustomTheme}
-            onToast={onToast}
-            idSuffix="-settings"
-          />
-          <p className="hint">
-            The top-bar theme picker stays for roles that cannot open Settings (cashiers);
-            both switch the same theme.
           </p>
         </div>
       )}

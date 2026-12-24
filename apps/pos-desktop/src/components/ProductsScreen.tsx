@@ -47,9 +47,6 @@ import {
 } from '../importBatches'
 import MinMaxLevelsPanel from './MinMaxLevelsPanel'
 import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
-import PricingRulesPanel from './PricingRulesPanel'
-import PromotionsPanel from './PromotionsPanel'
-import ReturnReasonCodesPanel from './ReturnReasonCodesPanel'
 import {
   cad,
   discountedPrice,
@@ -678,7 +675,7 @@ export default function ProductsScreen({
   return (
     <section className="screen" aria-label="Products">
       <div className="screen-head">
-        <h2>Products</h2>
+        <h2>Inventory Maintenance</h2>
         <div className="screen-tabs" role="tablist">
           <button
             type="button"
@@ -689,28 +686,6 @@ export default function ProductsScreen({
           >
             Catalog &amp; stock
           </button>
-          {canPricing && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'pricing'}
-            className={subView === 'pricing' ? 'active' : ''}
-            onClick={() => setSubView('pricing')}
-          >
-            Pricing rules
-          </button>
-          )}
-          {canPricing && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'promotions'}
-            className={subView === 'promotions' ? 'active' : ''}
-            onClick={() => setSubView('promotions')}
-          >
-            Promotions
-          </button>
-          )}
           {canInventoryView && (
           <button
             type="button"
@@ -753,14 +728,7 @@ export default function ProductsScreen({
         )}
       </div>
 
-      {subView === 'pricing' && canPricing ? (
-        <PricingRulesPanel onToast={onToast} />
-      ) : subView === 'promotions' && canPricing ? (
-        <>
-          <PromotionsPanel onToast={onToast} />
-          <ReturnReasonCodesPanel onToast={onToast} />
-        </>
-      ) : subView === 'min-max' && canInventoryView ? (
+      {subView === 'min-max' && canInventoryView ? (
         <MinMaxLevelsPanel storeId={storeId} userRole={userRole} onToast={onToast} />
       ) : (
         <>

@@ -100,7 +100,7 @@ export default function StoreSetupPrompt({
 
         <p className="screen-note">
           This store has no name or tax jurisdiction yet, so sales would price at 0% tax. Set it up
-          once here — you can change any of it later in Admin → Store &amp; tax.
+          once here — you can change any of it later in Settings → Store.
         </p>
 
         {error && (

@@ -204,8 +204,8 @@ export default function TopBar({
               setOpen(false)
             }
           }}
-          placeholder="Search products, customers, invoices…"
-          aria-label="Search products, customers, invoices"
+          placeholder="Search products to add…"
+          aria-label="Search products to add"
         />
         {open && (
           <div className="omni-results" role="listbox">
