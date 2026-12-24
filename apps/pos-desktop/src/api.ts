@@ -18,7 +18,7 @@
 // list / null so the UI keeps working with manual entry, instead of
 // failing the whole screen.
 
-import { apiUrl, isTauri, tauriInvoke as invoke } from './apiBase'
+import { apiUrl, friendlyNetworkError, isTauri, tauriInvoke as invoke } from './apiBase'
 import {
   UnauthorizedError,
   authHeaders,
@@ -101,6 +101,8 @@ async function http<T>(path: string, body?: unknown, method?: 'GET' | 'POST' | '
     headers: { 'content-type': 'application/json', ...authHeaders() },
     credentials: 'include',
     body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch((e: unknown) => {
+    throw friendlyNetworkError(e)
   })
   const json = await res.json().catch(() => null)
   if (!res.ok) {

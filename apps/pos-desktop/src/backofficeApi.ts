@@ -2,7 +2,7 @@
 // matrix pricing rules, CRM, deliveries/POD, EDI intake/832, reports/BI,
 // and Scheduling+). Uses the same Bearer session & 401 handling as api.ts.
 
-import { apiUrl } from './apiBase'
+import { apiUrl, friendlyNetworkError } from './apiBase'
 import {
   UnauthorizedError,
   authHeaders,
@@ -90,6 +90,8 @@ async function http<T>(path: string, body?: unknown): Promise<T> {
     // Post-v1.2.9 the session is an httpOnly cookie — send it.
     credentials: 'include',
     body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch((e: unknown) => {
+    throw friendlyNetworkError(e)
   })
   const json = await res.json().catch(() => null)
   if (!res.ok) {
