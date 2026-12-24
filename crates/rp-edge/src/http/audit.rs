@@ -36,7 +36,7 @@ use rp_db::{AuditLogEntry, AuditLogFilter, NewAuditLog};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{ErrorResponse, HandlerResult, err_response};
+use super::{ErrorResponse, err_response, json_or_csv};
 use crate::edge::Edge;
 use crate::error::EdgeError;
 
@@ -79,6 +79,7 @@ pub struct AuditLogsQuery {
     pub from: Option<String>,
     pub to: Option<String>,
     pub limit: Option<i64>,
+    pub format: Option<String>,
 }
 
 fn bad_request(error: String) -> (StatusCode, Json<ErrorResponse>) {
@@ -111,10 +112,48 @@ fn parse_bound(
         })
 }
 
+/// Audit log as CSV. Before/after JSON ride along as compact
+/// JSON text fields (quoted), so the export is lossless.
+fn render_audit_log_csv(entries: &[AuditLogEntry]) -> String {
+    let mut out = String::from(
+        "id,created_at,org_id,store_id,actor_user_id,actor_name,actor_email,approver_user_id,approver_name,action,entity_type,entity_id,reason_code,before_json,after_json\n",
+    );
+    for entry in entries {
+        let json_text = |value: &Option<serde_json::Value>| {
+            value
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default()
+        };
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            entry.id,
+            entry.created_at.to_rfc3339(),
+            entry.org_id,
+            entry.store_id.map(|id| id.to_string()).unwrap_or_default(),
+            entry.actor_user_id,
+            rp_reports::csv_field(entry.actor_name.as_deref().unwrap_or_default()),
+            rp_reports::csv_field(entry.actor_email.as_deref().unwrap_or_default()),
+            entry
+                .approver_user_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            rp_reports::csv_field(entry.approver_name.as_deref().unwrap_or_default()),
+            rp_reports::csv_field(&entry.action),
+            rp_reports::csv_field(&entry.entity_type),
+            rp_reports::csv_field(&entry.entity_id),
+            rp_reports::csv_field(entry.reason_code.as_deref().unwrap_or_default()),
+            rp_reports::csv_field(&json_text(&entry.before_json)),
+            rp_reports::csv_field(&json_text(&entry.after_json)),
+        ));
+    }
+    out
+}
+
 pub(super) async fn list_audit_logs(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<AuditLogsQuery>,
-) -> HandlerResult<Vec<AuditLogEntry>> {
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let filter = AuditLogFilter {
         actor_user_id: query.actor_user_id,
         action: query.action.filter(|a| !a.trim().is_empty()),
@@ -132,9 +171,14 @@ pub(super) async fn list_audit_logs(
             .transpose()?,
         limit: query.limit,
     };
-    rp_db::list_audit_logs(edge.pool(), edge.config().org_id, &filter)
+    let entries = rp_db::list_audit_logs(edge.pool(), edge.config().org_id, &filter)
         .await
-        .map(Json)
         .map_err(EdgeError::from)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &entries,
+        "audit-log.csv".to_string(),
+        render_audit_log_csv(&entries),
+    )
 }

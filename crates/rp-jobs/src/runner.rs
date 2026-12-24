@@ -2,8 +2,11 @@
 //!
 //! A job is a named async function over a [`JobContext`] that
 //! returns `(summary, output_json)` on success. The runner records
-//! every execution as a [`JobRun`] and keeps the history in memory
-//! (see the crate docs for why it is not yet persisted).
+//! every execution as a [`JobRun`], persists it to the `job_runs`
+//! table (migration `0042`, retention enforced on write), and
+//! keeps the current process's runs in memory as well. History
+//! reads ([`JobRunner::history`]) and the due check read the
+//! table, so both survive a restart.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -203,6 +206,72 @@ impl JobRunner {
         self.runs.lock().expect("runs lock").push(run);
     }
 
+    /// Durable run history for the context's org, oldest first
+    /// (newest `limit` runs). Reads the `job_runs` table, so it
+    /// includes runs from before a restart — unlike [`Self::runs`],
+    /// which is this process only.
+    pub async fn history(&self, ctx: &JobContext, limit: i64) -> Result<Vec<JobRun>, JobError> {
+        let records = rp_db::list_job_runs(&ctx.pool, ctx.org_id, limit).await?;
+        Ok(records.into_iter().map(job_run_from_record).collect())
+    }
+
+    /// The most recent durable run of one job, if any.
+    pub async fn last_run_durable(
+        &self,
+        ctx: &JobContext,
+        job_name: &str,
+    ) -> Result<Option<JobRun>, JobError> {
+        let record = rp_db::last_job_run(&ctx.pool, ctx.org_id, job_name).await?;
+        Ok(record.map(job_run_from_record))
+    }
+
+    /// Seed the in-memory history + due-check map from the
+    /// `job_runs` table (call once after a restart, before
+    /// `run_due`). Merges: a job's last-run instant only moves
+    /// forward, and durable runs not already in memory are
+    /// prepended oldest-first.
+    pub async fn load_history(&self, ctx: &JobContext) -> Result<(), JobError> {
+        let records =
+            rp_db::list_job_runs(&ctx.pool, ctx.org_id, rp_db::JOB_RUN_RETENTION_MAX_PER_ORG)
+                .await?;
+        {
+            let mut last = self.last_run_at.lock().expect("last-run lock");
+            for record in &records {
+                let entry = last.entry(record.job_name.clone()).or_insert(record.ran_at);
+                if record.ran_at > *entry {
+                    *entry = record.ran_at;
+                }
+            }
+        }
+        let mut runs = self.runs.lock().expect("runs lock");
+        let known: std::collections::HashSet<Uuid> = runs.iter().map(|r| r.id).collect();
+        let mut merged: Vec<JobRun> = records
+            .into_iter()
+            .map(job_run_from_record)
+            .filter(|r| !known.contains(&r.id))
+            .collect();
+        merged.append(&mut runs);
+        *runs = merged;
+        Ok(())
+    }
+
+    /// Merge durable last-run instants into the due-check map.
+    /// Best-effort: an unmigrated database (no `job_runs` table)
+    /// falls back to memory only — the write path surfaces the
+    /// failure on the run itself, so scheduling never breaks
+    /// silently *and* never breaks outright.
+    async fn seed_last_run_at(&self, ctx: &JobContext) {
+        if let Ok(times) = rp_db::last_job_run_times(&ctx.pool, ctx.org_id).await {
+            let mut last = self.last_run_at.lock().expect("last-run lock");
+            for (job_name, ran_at) in times {
+                let entry = last.entry(job_name).or_insert(ran_at);
+                if ran_at > *entry {
+                    *entry = ran_at;
+                }
+            }
+        }
+    }
+
     /// Run one job by name, now, and record the run. Returns the
     /// recorded [`JobRun`] (success or failure — a failing job
     /// records a failed run rather than erroring the caller, so one
@@ -232,7 +301,7 @@ impl JobRunner {
             }
         };
         let ran_at = now;
-        let run = match run_fn(ctx).await {
+        let mut run = match run_fn(ctx).await {
             Ok((summary, output)) => JobRun {
                 id: Uuid::now_v7(),
                 job_name: job_name.to_string(),
@@ -252,6 +321,28 @@ impl JobRunner {
                 output: None,
             },
         };
+        // Persist before recording in memory. A history-write
+        // failure does not flip a job that already ran (its side
+        // effects happened) to failed — it is appended to the
+        // summary so the operator sees it in CLI output and in
+        // the in-memory history, instead of the run vanishing.
+        let record = rp_db::JobRunRecord {
+            id: run.id,
+            org_id: ctx.org_id,
+            store_id: Some(ctx.store_id),
+            job_name: run.job_name.clone(),
+            ran_at: run.ran_at,
+            success: run.success,
+            summary: run.summary.clone(),
+            error: run.error.clone(),
+            output: run.output.clone(),
+        };
+        if let Err(err) = rp_db::insert_job_run(&ctx.pool, &record).await {
+            run.summary = format!(
+                "{} [job_runs history write failed: {err} — run kept in memory only]",
+                run.summary
+            );
+        }
         self.record(run.clone());
         Ok(run)
     }
@@ -277,6 +368,9 @@ impl JobRunner {
     /// function of `now` + run history — no wall-clock waiting, so
     /// tests drive it with fixed instants.
     pub async fn run_due(&self, ctx: &JobContext, now: DateTime<Utc>) -> Vec<JobRun> {
+        // Restart-proof due check: a job that already ran today /
+        // this month in a previous process must not re-fire.
+        self.seed_last_run_at(ctx).await;
         let mut runs = Vec::new();
         for definition in self.definitions() {
             let scheduled = match definition.schedule {
@@ -316,6 +410,18 @@ impl JobRunner {
             }
         }
         runs
+    }
+}
+
+fn job_run_from_record(record: rp_db::JobRunRecord) -> JobRun {
+    JobRun {
+        id: record.id,
+        job_name: record.job_name,
+        ran_at: record.ran_at,
+        success: record.success,
+        summary: record.summary,
+        error: record.error,
+        output: record.output,
     }
 }
 
@@ -365,7 +471,8 @@ mod tests {
 
     async fn ctx() -> JobContext {
         let pool = rp_db::connect("sqlite::memory:").await.unwrap();
-        JobContext::new(pool, Uuid::now_v7(), Uuid::now_v7(), Currency::Usd)
+        rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
+        JobContext::new(pool, Uuid::now_v7(), Uuid::now_v7(), Currency::Cad)
     }
 
     fn ok_job(summary: &'static str) -> JobFn {
@@ -568,5 +675,148 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].job_name, "a-job");
         assert_eq!(runs[1].job_name, "b-job");
+    }
+
+    fn daily_job(name: &'static str) -> JobDefinition {
+        JobDefinition {
+            name,
+            description: "",
+            schedule: Schedule::Daily { hour: 6, minute: 0 },
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_persist_and_a_fresh_runner_reads_history() {
+        let ctx = ctx().await;
+        let runner = JobRunner::new();
+        runner.register(daily_job("ok-job"), ok_job("did the thing"));
+        runner.register(
+            JobDefinition {
+                name: "bad-job",
+                description: "",
+                schedule: Schedule::Manual,
+            },
+            failing_job(),
+        );
+        let ok = runner.run_now(&ctx, "ok-job").await.unwrap();
+        assert!(
+            !ok.summary.contains("history write failed"),
+            "{}",
+            ok.summary
+        );
+        runner.run_now(&ctx, "bad-job").await.unwrap();
+
+        // A fresh runner (simulated restart) sees both runs from
+        // the table, oldest first, with output/error intact.
+        let restarted = JobRunner::new();
+        let history = restarted.history(&ctx, 10).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].job_name, "ok-job");
+        assert!(history[0].success);
+        assert_eq!(
+            history[0].output,
+            Some(serde_json::json!({"job": "did the thing"}))
+        );
+        assert_eq!(history[1].job_name, "bad-job");
+        assert!(!history[1].success);
+        assert_eq!(history[1].error.as_deref(), Some("job failed: boom"));
+
+        let last = restarted
+            .last_run_durable(&ctx, "ok-job")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.id, ok.id);
+
+        restarted.load_history(&ctx).await.unwrap();
+        assert_eq!(restarted.runs().len(), 2);
+        // Loading twice does not duplicate.
+        restarted.load_history(&ctx).await.unwrap();
+        assert_eq!(restarted.runs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_due_after_restart_does_not_refire() {
+        let ctx = ctx().await;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let morning = day.and_hms_opt(7, 0, 0).unwrap().and_utc();
+        let runner = JobRunner::new();
+        runner.register(daily_job("daily-job"), ok_job("ran"));
+        assert_eq!(runner.run_due(&ctx, morning).await.len(), 1);
+
+        // New process, same database, later the same day: the
+        // durable last-run instant suppresses a second firing.
+        let restarted = JobRunner::new();
+        restarted.register(daily_job("daily-job"), ok_job("ran"));
+        let later = day.and_hms_opt(18, 0, 0).unwrap().and_utc();
+        assert!(restarted.run_due(&ctx, later).await.is_empty());
+        // Next day it is due again.
+        let next = NaiveDate::from_ymd_opt(2026, 12, 25)
+            .unwrap()
+            .and_hms_opt(7, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(restarted.run_due(&ctx, next).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retention_caps_per_org_and_prunes_old_rows() {
+        let ctx = ctx().await;
+        let base = NaiveDate::from_ymd_opt(2026, 12, 24)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let other_org = Uuid::now_v7();
+        let record = |org_id: Uuid, ran_at: DateTime<Utc>, summary: &str| rp_db::JobRunRecord {
+            id: Uuid::now_v7(),
+            org_id,
+            store_id: Some(ctx.store_id),
+            job_name: "bulk-job".to_string(),
+            ran_at,
+            success: true,
+            summary: summary.to_string(),
+            error: None,
+            output: None,
+        };
+        // One ancient row (pruned by the next write) and one
+        // other-org row (never touched by this org's retention).
+        rp_db::insert_job_run(
+            &ctx.pool,
+            &record(ctx.org_id, base - chrono::Duration::days(120), "ancient"),
+        )
+        .await
+        .unwrap();
+        rp_db::insert_job_run(
+            &ctx.pool,
+            &record(other_org, base - chrono::Duration::days(120), "other org"),
+        )
+        .await
+        .unwrap();
+        // 505 recent runs: the cap keeps the newest 500.
+        for i in 0..505 {
+            rp_db::insert_job_run(
+                &ctx.pool,
+                &record(
+                    ctx.org_id,
+                    base + chrono::Duration::minutes(i),
+                    &format!("run {i}"),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let history = rp_db::list_job_runs(&ctx.pool, ctx.org_id, 500)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 500);
+        assert_eq!(history.first().unwrap().summary, "run 5");
+        assert_eq!(history.last().unwrap().summary, "run 504");
+        assert!(!history.iter().any(|r| r.summary == "ancient"));
+        let other = rp_db::list_job_runs(&ctx.pool, other_org, 10)
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].summary, "other org");
     }
 }

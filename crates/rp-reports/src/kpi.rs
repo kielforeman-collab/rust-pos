@@ -4,11 +4,11 @@
 //! real edge/HQ ledgers — no second set of books:
 //!
 //! * **Sales** — completed `sale` / `return` transactions whose
-//!   `created_at` falls in `[start, end]` (UTC dates, same
-//!   in-Rust date rule as the daily usage report: timestamps are
-//!   RFC 3339 text in SQLite and `TIMESTAMPTZ` in PostgreSQL, so a
-//!   portable SQL date comparison would need dialect-specific
-//!   casts).
+//!   `created_at` falls in `[start, end]` as store-local days
+//!   (the store row's IANA `timezone`; same in-Rust date rule as
+//!   the daily usage report: timestamps are RFC 3339 text in
+//!   SQLite and `TIMESTAMPTZ` in PostgreSQL, so a portable SQL
+//!   date comparison would need dialect-specific casts).
 //! * **Margin** — per transaction line, revenue is
 //!   `line_total - discount_amount` (tax and eco fee are excluded:
 //!   `line_total` is `unit_price * qty` at checkout) and COGS is
@@ -36,9 +36,13 @@
 //!   record as stored; it never touches dispense or machine
 //!   control (tinting is formula tracking only — spec §9).
 //!
-//! [`run_inquiry`] is the ad-hoc side: the same completed
-//! transactions filtered by date range and, optionally, customer,
-//! product (any line carrying it) or document type.
+//! [`run_inquiry`] is the ad-hoc side: transactions filtered by
+//! date range and, optionally, customer, product (any line
+//! carrying it) or document type. With no document type it is
+//! completed documents only; naming an open document type
+//! (`quote`, `layaway`, `order`) returns those open documents —
+//! they are never `completed`, so a completed-only filter would
+//! make those picks always empty. Voided documents never match.
 //!
 //! All money is `rust_decimal::Decimal` — never floats.
 
@@ -122,6 +126,9 @@ pub struct KpiDashboard {
     pub end: NaiveDate,
     pub as_of: NaiveDate,
     pub currency: Currency,
+    /// IANA timezone the period days were bucketed by.
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     pub sales: KpiSales,
     pub margin: KpiMargin,
     pub inventory: KpiInventory,
@@ -130,12 +137,16 @@ pub struct KpiDashboard {
     pub formulas: FormulaUsage,
 }
 
+fn default_timezone() -> String {
+    "UTC".to_string()
+}
+
 impl KpiDashboard {
     /// Plain-text rendering (one section per KPI group).
     pub fn render_text(&self) -> String {
         let mut out = format!(
-            "KPI dashboard — store {} — {} to {} (AR as of {})\n",
-            self.store_id, self.start, self.end, self.as_of
+            "KPI dashboard — store {} — {} to {} ({}, AR as of {})\n",
+            self.store_id, self.start, self.end, self.timezone, self.as_of
         );
         let sales = &self.sales;
         out.push_str(&format!(
@@ -217,6 +228,7 @@ pub async fn kpi_dashboard(
         )));
     }
     let zero = Money::zero(currency);
+    let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
 
     // --- sales + margin -------------------------------------------------
     let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
@@ -230,7 +242,7 @@ pub async fn kpi_dashboard(
     let mut revenue = zero;
     let mut cogs = zero;
     for tx in &transactions {
-        let date = tx.created_at.date_naive();
+        let date = crate::standard::local_date(tx.created_at, tz);
         if date < start || date > end || tx.status != "completed" {
             continue;
         }
@@ -284,7 +296,7 @@ pub async fn kpi_dashboard(
     let value_at = |date: NaiveDate| {
         entries
             .iter()
-            .filter(|e| e.created_at.date_naive() <= date)
+            .filter(|e| crate::standard::local_date(e.created_at, tz) <= date)
             .map(|e| e.delta_on_hand * e.unit_cost)
             .fold(Decimal::ZERO, |acc, value| acc + value)
     };
@@ -325,7 +337,7 @@ pub async fn kpi_dashboard(
     let mut formulas_created = 0u32;
     let mut total_tint_cost = zero;
     for formula in &formulas {
-        let date = formula.dispensed_at.date_naive();
+        let date = crate::standard::local_date(formula.dispensed_at, tz);
         if date < start || date > end {
             continue;
         }
@@ -360,6 +372,7 @@ pub async fn kpi_dashboard(
         end,
         as_of,
         currency,
+        timezone,
         sales: KpiSales {
             sale_count,
             return_count,
@@ -392,7 +405,9 @@ pub async fn kpi_dashboard(
     })
 }
 
-/// Ad-hoc inquiry filters over one store's completed transactions.
+/// Ad-hoc inquiry filters over one store's transactions. No
+/// `doc_type` means completed documents; an open document type
+/// (`quote` / `layaway` / `order`) matches its open documents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdHocInquiry {
     pub start: NaiveDate,
@@ -420,8 +435,13 @@ pub struct InquiryRow {
     pub product_ids: Vec<Uuid>,
 }
 
-/// Run an ad-hoc inquiry: completed transactions in `[start, end]`
-/// matching every supplied filter. Rows are oldest first.
+/// Run an ad-hoc inquiry: transactions in `[start, end]`
+/// (store-local days) matching every supplied filter. Without a
+/// document type only completed documents match; with one, that
+/// type matches in its natural state — completed for
+/// `sale`/`return`, open for `quote`/`layaway`/`order` (any
+/// non-voided status for other types). Voided never matches.
+/// Rows are oldest first.
 pub async fn run_inquiry(
     pool: &rp_db::AnyPool,
     store_id: Uuid,
@@ -434,11 +454,23 @@ pub async fn run_inquiry(
             inquiry.end, inquiry.start
         )));
     }
+    let (_timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
     let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
     let mut rows = Vec::new();
     for tx in &transactions {
-        let date = tx.created_at.date_naive();
-        if date < inquiry.start || date > inquiry.end || tx.status != "completed" {
+        let date = crate::standard::local_date(tx.created_at, tz);
+        if date < inquiry.start || date > inquiry.end || tx.status == "voided" {
+            continue;
+        }
+        // Open document types are never `completed`: requiring
+        // completed here made Quote/Layaway picks always empty.
+        let status_matches = match inquiry.doc_type.as_deref() {
+            None => tx.status == "completed",
+            Some("quote" | "layaway" | "order") => tx.status == "open",
+            Some("sale" | "return") => tx.status == "completed",
+            Some(_) => true,
+        };
+        if !status_matches {
             continue;
         }
         if let Some(customer_id) = inquiry.customer_id
@@ -1218,7 +1250,58 @@ mod tests {
         .await
         .unwrap();
         assert!(rows.is_empty());
-        let _ = org_id;
+        // Open document types: a quote and a layaway are `open`,
+        // never `completed` — naming the type must find them
+        // (the always-empty Quote/Layaway inquiry bug), while the
+        // untyped inquiry stays completed-only.
+        for doc_type in ["quote", "layaway"] {
+            let mut open_doc = transaction(
+                org_id,
+                store_id,
+                TxSeed {
+                    doc_type,
+                    subtotal: "100.0000",
+                    tax: "0",
+                    eco: "0",
+                    grand: "100.0000",
+                    created_at: at(2026, 1, 7),
+                },
+            );
+            open_doc.status = "open".to_string();
+            open_doc.completed_at = None;
+            rp_db::insert_transaction(&pool, &open_doc).await.unwrap();
+            let rows = run_inquiry(
+                &pool,
+                store_id,
+                &AdHocInquiry {
+                    start,
+                    end,
+                    customer_id: None,
+                    product_id: None,
+                    doc_type: Some(doc_type.to_string()),
+                },
+                Currency::Usd,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 1, "{doc_type} inquiry finds the open doc");
+            assert_eq!(rows[0].status, "open");
+        }
+        let rows = run_inquiry(
+            &pool,
+            store_id,
+            &AdHocInquiry {
+                start,
+                end,
+                customer_id: None,
+                product_id: None,
+                doc_type: None,
+            },
+            Currency::Usd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2, "untyped inquiry stays completed-only");
     }
 
     #[tokio::test]

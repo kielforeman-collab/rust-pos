@@ -1,50 +1,49 @@
-// Demo catalog: the same products as the counter's quick-pick list
-// (`apps/pos-desktop/src/catalog.ts`) and the back office. The app
-// reads real stock from the edge; this list only supplies product
-// names, SKUs and prices for pickers. Seed the same products into
-// the edge database first:
-// `sqlite3 edge.db < apps/pos-desktop/seed-demo.sql`.
+// Exact decimal helpers for quote lines (no floats for money).
+// The demo catalog that used to live here is gone: products and
+// customers come from the real edge search endpoints (see
+// pickers.tsx), the store + currency from /health.
 
-export interface CatalogProduct {
-  product_id: string
-  sku: string
-  barcode: string
-  description: string
-  uom: string
-  unit_price: string // decimal string, USD
-  unit_cost: string
+/** Parse a decimal string to a BigInt scaled by 10^4 (money
+ * precision). Extra fraction digits round half-up. */
+function parseScaled4(text: string): bigint {
+  const t = text.trim()
+  const neg = t.startsWith('-')
+  const [whole, frac = ''] = t.replace(/^[+-]/, '').split('.')
+  const fracPadded = (frac + '00000').slice(0, 5)
+  let scaled = BigInt(whole || '0') * 10000n + BigInt(fracPadded.slice(0, 4) || '0')
+  if (Number(fracPadded[4] ?? '0') >= 5) scaled += 1n
+  return neg ? -scaled : scaled
 }
 
-export const DEMO_CATALOG: CatalogProduct[] = [
-  {
-    product_id: '00000000-0000-7000-8000-000000000001',
-    sku: 'BM-REGAL-1G',
-    barcode: '012345678905',
-    description: 'Regal Select Interior Gallon',
-    uom: 'gal',
-    unit_price: '100.0000',
-    unit_cost: '50.0000',
-  },
-  {
-    product_id: '00000000-0000-7000-8000-000000000002',
-    sku: 'BRUSH-2IN',
-    barcode: '012345678912',
-    description: '2 in Angle Brush',
-    uom: 'ea',
-    unit_price: '12.5000',
-    unit_cost: '6.0000',
-  },
-  {
-    product_id: '00000000-0000-7000-8000-000000000003',
-    sku: 'ROLLER-9IN',
-    barcode: '012345678929',
-    description: '9 in Roller Cover',
-    uom: 'ea',
-    unit_price: '8.9900',
-    unit_cost: '4.0000',
-  },
-]
+function formatScaled4(scaled: bigint): string {
+  const neg = scaled < 0n
+  const abs = neg ? -scaled : scaled
+  const whole = abs / 10000n
+  const frac = String(abs % 10000n).padStart(4, '0')
+  return `${neg ? '-' : ''}${whole}.${frac}`
+}
 
-export function findBySku(sku: string): CatalogProduct | undefined {
-  return DEMO_CATALOG.find((p) => p.sku.toLowerCase() === sku.trim().toLowerCase())
+/** list price with `pct` percent off, exact to 4dp:
+ * discounted = list * (100 - pct) / 100. `pct` is a decimal
+ * string ("10", "12.5"). Returns the list price unchanged for
+ * a zero/invalid pct. */
+export function discountedUnitPrice(listPrice: string, pct: string): string {
+  const pctScaled = parseScaled4(pct || '0') // pct * 10^4
+  if (pctScaled <= 0n) return formatScaled4(parseScaled4(listPrice))
+  const list = parseScaled4(listPrice)
+  const numerator = list * (1000000n - pctScaled)
+  const denominator = 1000000n
+  const rounded =
+    numerator >= 0n
+      ? (numerator + denominator / 2n) / denominator
+      : (numerator - denominator / 2n) / denominator
+  return formatScaled4(rounded)
+}
+
+/** True for a usable manual-discount percent: > 0 and < 100. */
+export function isValidDiscountPct(pct: string): boolean {
+  const t = pct.trim()
+  if (!t) return false
+  const scaled = parseScaled4(t)
+  return scaled > 0n && scaled < 1000000n
 }

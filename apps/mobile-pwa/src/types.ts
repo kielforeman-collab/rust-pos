@@ -1,5 +1,5 @@
-// Shared JSON shapes for the mobile edge API (Phase 5, v0.6).
-// Money serializes as {amount: "12.3400", currency: "Usd"};
+// Shared JSON shapes for the mobile edge API.
+// Money serializes as {amount: "12.3400", currency: "Cad"};
 // decimals serialize as strings; never floats. Shapes mirror the
 // back-office types where the same endpoint is used.
 
@@ -134,6 +134,11 @@ export interface DeliveryView {
   updated_at: string
 }
 
+export interface PromptAnswerInput {
+  prompt_id: string
+  answer: string
+}
+
 export interface SaleLineInput {
   product_id: string
   sku: string
@@ -142,6 +147,74 @@ export interface SaleLineInput {
   uom: string
   unit_price: Money
   unit_cost: Money
+  /** Pre-discount list price when manually discounted (audit
+   * only; price-exception recording). Null when no discount. */
+  list_unit_price: Money | null
+  /** Manual discount percent as a decimal string (10 = 10%),
+   * or null when none. */
+  manual_discount_pct: string | null
+  /** Item-prompt answers; empty when none (server Vec). */
+  prompt_answers: PromptAnswerInput[]
+}
+
+/** GET /pos/products/search row (PosCheckout). */
+export interface ProductSearchResult {
+  product_id: string
+  sku: string
+  name: string
+  base_uom: string
+  list_price: string
+  standard_cost: string
+  on_hand: string | null
+  upc: string | null
+}
+
+/** GET /pos/customers/search row (CustomerManage), trimmed. */
+export interface CustomerSearchResult {
+  id: string
+  account_number: string
+  company_name: string | null
+  first_name: string | null
+  last_name: string | null
+  email: string | null
+  phone: string | null
+}
+
+export function customerLabel(c: CustomerSearchResult): string {
+  const person = [c.first_name, c.last_name].filter(Boolean).join(' ')
+  return `${c.company_name || person || c.account_number} (${c.account_number})`
+}
+
+/** GET /inventory/balances row (InventoryView) — the warehouse
+ * product source, since product search needs PosCheckout. */
+export interface InventoryBalance {
+  product_id: string
+  sku: string
+  name: string
+  base_uom: string
+  list_price: string
+  standard_cost: string
+  on_hand: string
+  upc: string | null
+}
+
+/** GET /stores row (InventoryView), trimmed. */
+export interface StoreInfo {
+  id: string
+  code: string
+  name: string
+  currency: string
+}
+
+/** ISO code from /health or store settings -> Money currency.
+ * Unknown codes fall back to Cad (the store default), never a
+ * hardcoded USD. */
+export function moneyCurrency(code: string | null | undefined): Money['currency'] {
+  return (code ?? '').trim().toUpperCase() === 'USD' ? 'Usd' : 'Cad'
+}
+
+export function money(amount: string, currencyCode: string): Money {
+  return { amount, currency: moneyCurrency(currencyCode) }
 }
 
 export interface SaleInput {

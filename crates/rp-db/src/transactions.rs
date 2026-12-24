@@ -138,6 +138,61 @@ where
     }
 }
 
+/// Stamp the original sale a return reverses
+/// (`transactions.original_transaction_id`, migration `0041`).
+/// Executor-generic so the return path stamps it in the same
+/// transaction as the return rows, and sync ingest can backfill
+/// it idempotently from the payload. Like the return reason
+/// code (migration `0033`) this is a side column rather than a
+/// `Transaction` field: only return rows carry it.
+pub async fn set_transaction_original_transaction<'e, E>(
+    executor: E,
+    transaction_id: Uuid,
+    original_transaction_id: Uuid,
+) -> Result<(), DbError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query("UPDATE transactions SET original_transaction_id = $1 WHERE id = $2")
+        .bind(uuid_str(original_transaction_id))
+        .bind(uuid_str(transaction_id))
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+/// The original sale a transaction reverses, if any (`None` for
+/// sales and for returns recorded before migration `0041`).
+pub async fn get_transaction_original_transaction_id(
+    pool: &AnyPool,
+    transaction_id: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    let row = sqlx::query("SELECT original_transaction_id FROM transactions WHERE id = $1")
+        .bind(uuid_str(transaction_id))
+        .fetch_one(pool)
+        .await
+        .map_err(not_found(&format!("transaction {transaction_id}")))?;
+    opt_uuid_col(&row, "original_transaction_id")
+}
+
+/// Every completed return recorded against one original sale,
+/// oldest first. The return path nets these prior returns
+/// (quantities and card refunds) before accepting a new one, so
+/// a sale can never be returned — or refunded — twice over.
+pub async fn list_returns_for_original(
+    pool: &AnyPool,
+    original_transaction_id: Uuid,
+) -> Result<Vec<Transaction>, DbError> {
+    let rows = sqlx::query(
+        "SELECT * FROM transactions WHERE original_transaction_id = $1 \
+         AND doc_type = 'return' AND status = 'completed' ORDER BY created_at ASC",
+    )
+    .bind(uuid_str(original_transaction_id))
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(transaction_from_row).collect()
+}
+
 pub async fn list_transactions_for_till(
     pool: &AnyPool,
     till_session_id: Uuid,

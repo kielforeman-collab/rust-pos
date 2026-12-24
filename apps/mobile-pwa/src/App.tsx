@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { DEMO_STORE_ID, getAccountTheme, getHealth, saveAccountTheme } from './api'
+import { getAccountTheme, getHealth, saveAccountTheme } from './api'
 import Driver from './Driver'
 import Sales from './Sales'
 import Warehouse from './Warehouse'
@@ -18,6 +18,7 @@ const TABS: { id: Tab; label: string }[] = [
 ]
 
 const STORE_KEY = 'rust-pos-mobile-store-id'
+const CURRENCY_KEY = 'rust-pos-mobile-currency'
 
 export default function App() {
   // Phase 7: no session → login screen. Restored from localStorage on
@@ -26,9 +27,14 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(() => getSession())
   const [tab, setTab] = useState<Tab>('warehouse')
   const [online, setOnline] = useState(navigator.onLine)
-  const [storeId, setStoreId] = useState(
-    () => localStorage.getItem(STORE_KEY) ?? DEMO_STORE_ID,
+  // Store + currency come from the edge (/health, store
+  // settings) once signed in; the cached pair only bridges the
+  // moment before health lands / an offline start. No demo id.
+  const [storeId, setStoreId] = useState(() => localStorage.getItem(STORE_KEY) ?? '')
+  const [currency, setCurrency] = useState(
+    () => localStorage.getItem(CURRENCY_KEY) ?? 'CAD',
   )
+  const [storeNote, setStoreNote] = useState<string | null>(null)
   const [pending, setPending] = useState(loadOutbox().length)
 
   // The account's saved theme pick (if any) wins over the local
@@ -73,23 +79,37 @@ export default function App() {
   }, [refreshPending])
 
   useEffect(() => {
-    localStorage.setItem(STORE_KEY, storeId)
+    if (storeId) localStorage.setItem(STORE_KEY, storeId)
   }, [storeId])
+
+  useEffect(() => {
+    localStorage.setItem(CURRENCY_KEY, currency)
+  }, [currency])
 
   useEffect(() => {
     let cancelled = false
     if (!session) return
     getHealth()
       .then((h) => {
-        if (!cancelled) setHealth(`edge ${h.status} · store ${h.store_id.slice(0, 8)}`)
+        if (cancelled) return
+        setHealth(`edge ${h.status} · store ${h.store_id.slice(0, 8)}`)
+        setStoreId(h.store_id)
+        if (h.currency) setCurrency(h.currency)
+        setStoreNote(null)
       })
       .catch(() => {
-        if (!cancelled) setHealth('edge unreachable')
+        if (cancelled) return
+        setHealth('edge unreachable')
+        setStoreNote(
+          storeId
+            ? 'Edge unreachable — showing the last known store; reads may fail until it is back.'
+            : 'Edge unreachable and no store known yet — sign-in data loads once the edge answers.',
+        )
       })
     return () => {
       cancelled = true
     }
-  }, [session])
+  }, [session]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -250,18 +270,22 @@ export default function App() {
 
       <main>
         <section className="card">
-          <label className="field" style={{ margin: 0 }}>
-            Store id
-            <input
-              type="text"
-              value={storeId}
-              onChange={(e) => setStoreId(e.target.value)}
-              className="mono"
-            />
-          </label>
+          <p className="muted" style={{ margin: 0 }}>
+            Store{' '}
+            <span className="mono">{storeId ? `${storeId.slice(0, 8)}…` : 'loading…'}</span>{' '}
+            · prices in {currency} (from store settings)
+          </p>
+          {storeNote && <p className="muted">{storeNote}</p>}
         </section>
-        {tab === 'warehouse' && <Warehouse storeId={storeId} />}
-        {tab === 'sales' && <Sales storeId={storeId} />}
+        {!storeId && tab !== 'driver' ? (
+          <section className="card">
+            <p className="muted">Waiting for the edge to identify its store…</p>
+          </section>
+        ) : tab === 'warehouse' && storeId ? (
+          <Warehouse storeId={storeId} />
+        ) : tab === 'sales' && storeId ? (
+          <Sales storeId={storeId} currency={currency} />
+        ) : null}
         {tab === 'driver' && <Driver />}
       </main>
     </div>

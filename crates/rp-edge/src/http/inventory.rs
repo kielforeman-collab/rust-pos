@@ -14,7 +14,7 @@ use rp_domain::Money;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{ErrorResponse, HandlerResult, audit, err_response, store_or_default};
+use super::{ErrorResponse, HandlerResult, audit, err_response, json_or_csv, store_or_default};
 use crate::ar::PostedArPayment;
 use crate::edge::Edge;
 use crate::error::EdgeError;
@@ -49,6 +49,7 @@ pub struct ShelfTagQuery {
 pub struct ArAgingQuery {
     pub store_id: Option<Uuid>,
     pub as_of: Option<String>,
+    pub format: Option<String>,
 }
 
 /// Counter AR payment (`POST /ar/payments`): record a payment
@@ -444,14 +445,60 @@ pub(super) async fn scan_count(
 /// been recorded, and the variance against the snapshot — plus the
 /// over/under totals priced at cost. Uncounted lines are
 /// outstanding, not zero counts.
+#[derive(Debug, Deserialize)]
+pub struct CountVarianceQuery {
+    pub format: Option<String>,
+}
+
+/// Count sheet / variance as CSV: one row per snapshot line
+/// (uncounted lines blank, never zero) plus a `TOTAL` row with
+/// the over/under/net variance value at cost.
+fn render_count_variance_csv(report: &CountVarianceReport) -> String {
+    let mut out = String::from(
+        "product_id,sku,name,snapshot_qty,counted_qty,variance_qty,unit_cost,variance_value,reason\n",
+    );
+    for line in &report.lines {
+        let variance_value = line
+            .variance_qty
+            .map(|qty| (qty * line.unit_cost).to_string())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            line.product_id,
+            rp_reports::csv_field(&line.sku),
+            rp_reports::csv_field(&line.name),
+            line.snapshot_qty,
+            line.counted_qty.map(|q| q.to_string()).unwrap_or_default(),
+            line.variance_qty.map(|q| q.to_string()).unwrap_or_default(),
+            line.unit_cost,
+            variance_value,
+            rp_reports::csv_field(line.reason.as_deref().unwrap_or_default()),
+        ));
+    }
+    out.push_str(&format!(
+        ",TOTAL,\"counted {} uncounted {} with_variance {} over_qty {} under_qty {}\",,,,,{},\n",
+        report.summary.counted_lines,
+        report.summary.uncounted_lines,
+        report.summary.lines_with_variance,
+        report.summary.over_qty,
+        report.summary.under_qty,
+        report.summary.net_value,
+    ));
+    out
+}
+
 pub(super) async fn count_variance(
     State(edge): State<Arc<Edge>>,
     Path(id): Path<Uuid>,
-) -> HandlerResult<CountVarianceReport> {
-    edge.count_variance(id)
-        .await
-        .map(Json)
-        .map_err(err_response)
+    Query(query): Query<CountVarianceQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    let report = edge.count_variance(id).await.map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &report,
+        format!("count-variance-{id}.csv"),
+        render_count_variance_csv(&report),
+    )
 }
 
 pub(super) async fn reconcile_count(
@@ -660,15 +707,54 @@ pub(super) async fn ar_customer_summary(
         .map_err(err_response)
 }
 
+/// AR aging as CSV: one row per customer with the five buckets
+/// plus a `TOTAL` row reconciling to the view totals.
+fn render_ar_aging_csv(view: &AgingView) -> String {
+    let mut out = String::from(
+        "customer_id,account_number,balance,current,days_31_60,days_61_90,days_91_120,over_120\n",
+    );
+    let mut total_balance = rust_decimal::Decimal::ZERO;
+    for row in &view.customers {
+        total_balance += row.balance.amount();
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            row.customer_id,
+            rp_reports::csv_field(&row.account_number),
+            row.balance.amount(),
+            row.buckets[0].amount(),
+            row.buckets[1].amount(),
+            row.buckets[2].amount(),
+            row.buckets[3].amount(),
+            row.buckets[4].amount(),
+        ));
+    }
+    out.push_str(&format!(
+        ",TOTAL,{},{},{},{},{},{}\n",
+        total_balance,
+        view.totals[0].amount(),
+        view.totals[1].amount(),
+        view.totals[2].amount(),
+        view.totals[3].amount(),
+        view.totals[4].amount(),
+    ));
+    out
+}
+
 pub(super) async fn ar_aging(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<ArAgingQuery>,
-) -> Result<Json<AgingView>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let as_of = aging_date(&query.as_of)?;
-    edge.ar_aging(store_or_default(&edge, query.store_id), as_of)
+    let view = edge
+        .ar_aging(store_or_default(&edge, query.store_id), as_of)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &view,
+        format!("ar-aging-{as_of}.csv"),
+        render_ar_aging_csv(&view),
+    )
 }
 
 pub(super) async fn ar_collections(

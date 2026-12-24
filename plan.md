@@ -1,6 +1,6 @@
 # Rust POS — Project Plan
 
-**Last updated:** Dec 19, 2026  
+**Last updated:** Dec 24, 2026  
 **Full changelog & phase archive (v0.1 → v1.6.0):** [`docs/plan-history.md`](docs/plan-history.md)  
 **Security review:** [`docs/security-review-v1.0.md`](docs/security-review-v1.0.md)
 
@@ -14,9 +14,9 @@
 | **Current release** | `v1.6.0` (Dec 17, 2026, PR #17) |
 | **Workspace** | 22 `rp-*` crates, Rust `1.85+` (2024 edition), Apache-2.0 OR MIT |
 | **Frontends** | `pos-desktop` (absorbed `web-backoffice`), `mobile-pwa`, `web-portal`, `web-storefront`, plus `shared-themes` |
-| **Database migrations** | `0001`–`0040` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0041`** (Wave 9 `0040` merged PR #22; merge-sync propagation needed no migration) |
-| **Feature parity** | **29 done / 0 partial / 0 not started** (all 29; Wave 8 merged PR #21, Wave 9 `#12` merged PR #22 Dec 19, 2026, main `3f7938e`; post-roadmap merge-sync propagation done locally Dec 19, 2026) |
-| **Remote branches** | `origin/main` (`3f7938e`; Wave 9 merged as PR #22 Dec 19, 2026); merge-sync propagation local, pending branch/PR |
+| **Database migrations** | `0001`–`0042` (`0008` unused) in `crates/rp-db/migrations/{sqlite,postgres}/` — **next free: `0043`** (parity-tighten `0041` return link, `0042` job_runs) |
+| **Feature parity** | **29 tracker items done, parity audit Dec 24 found real gaps beyond tracker** — see Parity + Rough-Edges Audit section at end; fixes in `muse/parity-tighten` PR |
+| **Remote branches** | `origin/main` (`2a110cd`; merge-sync merged PR #23 Dec 20, 2026) + `muse/parity-tighten` |
 
 ### Standing Scope Decisions
 - **Benjamin Moore COLORx** is deferred post-v1.0 — no COLORx code in any wave.
@@ -308,3 +308,24 @@ Detailed scope, test counts, verification notes, and commit hashes are preserved
 - **`v1.2.2`–`v1.4.4`:** CI installers, `pos-desktop` consolidation (absorbed `web-backoffice`), machine-tinting cleanup, dead-letter & CORS/rate-limiting hardening (F8/F10), embedded loopback Tauri server, customer setup, Bennett catalog import, oldest/specific invoice AR payment, HQ easy setup, shared themes across all apps.
 - **`v1.5.0` (Waves 1–3, Dec 3):** Price-list matrix, physical count snapshots, barcode labels, spiffs & commission, finance charges, signature capture, real till close-out, order deposits, slow-moving stock & turns (`0024`–`0029`).
 - **`v1.6.0` (Rename + Waves 4–5, Dec 17):** Full rename Decor POS → Rust POS (`df-*` → `rp-*`, `rp-server`), promotional pricing (`0030`), invoice search + technical notes (`0031`), credit-hold report, min/max bulk grid, daily price exception report (`0032`), sales reports set.
+
+---
+
+## Parity + Rough-Edges Audit (Dec 24, 2026) — Kiel: "still doesn't have feature parity… tighten up everything"
+
+Three evidence-based audits (29 tracker items end-to-end; legacy forms beyond the 29, filenames only; standard POS reports + rough edges). **Verdict: tracker 29/29 is real in backend, but parity was overstated** — role-broken screens, demo-seeded mobile, missing classic reports, and money-path holes the tracker never covered. Fixed in this PR (`muse/parity-tighten`); remainder ranked below.
+
+### Fixed in this PR
+- **P0 money:** repeat returns netted (migration `0041` return→original link, cumulative qty + per-payment refund caps, sync carries link; pre-0041 returns can't net); bill-pay authorize/post atomic + void on failure + cross-customer key replay rejected; BOPIS same void fix; **gift-card tender rejected server-side** (was auto-approve any amount, no ledger) in checkout/layaway/order-deposit + removed from deposits UI; failed auto-voids write `void_failed` audit rows; below-cost manual discount requires Manager/Admin server-side.
+- **P0 screens:** Cashier Till close-out / Deposits / Products no longer blanked by secondary 403s (`allSettled` + permission notes); sidebar + Products tabs role-gated to backend permissions; 403 no longer masquerades as empty.
+- **P0 mobile:** demo catalog/customer/USD gone — real product/customer/store search, currency from `/health`, `list_unit_price`/`manual_discount_pct`/`prompt_answers` sent, 320–448px table guards.
+- **P0 packaging:** RPM `Obsoletes:`/`Conflicts: decor-pos` in `tauri.conf.json` (bundler support verified; bundle itself not built here).
+- **Standard reports built:** X report (non-resetting, all tenders), sales by department/vendor/clerk/category, gross margin by category/vendor, returns-by-reason, layaway/holds/quotes aging with balances, shrinkage summary — all JSON+CSV+UI. CSV added: AR aging, commission, finance journal, audit log, Z/deposit, count sheet. Daily/low-stock formatted tables (was raw JSON). Inquiry quote/layaway always-empty fixed. **Store-timezone bucketing** (sales-by-hour/daily/dashboard/KPI/mobile today; UTC fallback labelled). Report print CSS fixed (packing slip no longer blank).
+- **Rough edges:** Return button on Invoice History (no UUID typing); ship-to form race fixed; desktop POD real SignaturePad; import cancel between batches; `job_runs` persistence (migration `0042`, retention 90d/500); stale labels (Moneris, tint, drawer/location honest-unavailable, storefront demo text, hardcoded store name); `phase5_portal_exit` date time-bomb fixed.
+- Migrations `0041`–`0042` both dialects — **next free `0043`**. Live PG/UI/hardware still unverified (standing caveats).
+
+### Still missing — ranked, decision/hardware/creds gated
+- **P0:** F9 TLS + Secure cookies before non-LAN exposure (infra/Kiel); live PG check `0030`–`0042`; tax/eco preset rates unverified for filing; gift-card ledger if gift cards wanted (tender disabled until then).
+- **P1:** accounts payable/vouchers (biggest missing legacy subsystem, L — scope vs accounting package is Kiel's call); order-deposit completion (collect balance/convert order→sale; till special-order creation); invoice PDF renderer + attach; signature + audit-log HQ sync; cashier void-with-manager-PIN needs scoped override authorization design; same-name sync collisions + HQ-seeded unversioned rows (merge-rule decision); period close/lock (month/year, back-dating prevention); cross-store availability (multi-store only); Helm chart refresh or mark unsupported; SFTP/AS2 real transport (vendor/creds); portal/BOPIS cards/prompts/ship-to parity; spiff/promotion/prompt edit UI + pickers (backend exists).
+- **P2:** legacy reports (daily sales summary formatted, customer detailed sales, name-and-address/mailing, vendor receiving, units sold, rep×customer); classification maintenance + hazard/SDS field; receipt/invoice message customization; tax-code/tender/terms maintenance; record locking; bin locations; credit-hold since/reason; department names (ID-labelled in breakdown until a name table exists); portal invoice detail/PDF.
+- Already-fixed since older notes (plan was stale): portal login, POD photo upload, session token httpOnly cookie (localStorage line above superseded), provider refunds, auto-void on failed commit.

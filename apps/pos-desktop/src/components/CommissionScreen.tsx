@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   commissionReport,
+  commissionReportCsv,
   createSalesperson,
   createSpiffRule,
   listSalespeople,
@@ -17,6 +18,15 @@ import type {
   SpiffAccrual,
   SpiffRuleView,
 } from '../types'
+
+function saveCsv(csv: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 function todayStr(): string {
   return new Date().toISOString().slice(0, 10)
@@ -246,6 +256,22 @@ export default function CommissionScreen({
             </label>
             <button type="button" className="screen-btn screen-btn-primary" onClick={() => void loadReport()} disabled={busy}>
               Run report
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={busy || !report}
+              onClick={() => {
+                setError(null)
+                commissionReportCsv(start, end)
+                  .then((csv) => {
+                    saveCsv(csv, `commission-${start}-${end}.csv`)
+                    onToast('Commission CSV downloaded.')
+                  })
+                  .catch((e) => fail(e))
+              }}
+            >
+              Download CSV
             </button>
           </div>
           {!report ? (

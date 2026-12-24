@@ -3,6 +3,10 @@ import { TENDER_LABELS, fmtMoney, shipToLines, type InvoiceData } from '../types
 import EmailComposeModal from './EmailComposeModal'
 
 interface InvoiceViewProps {
+  /** Store name from store settings — fallback when the invoice
+   * payload carries none. Email + sheet use this, never a
+   * hardcoded store name. */
+  storeName?: string
   invoice: InvoiceData
   reprint: boolean
   autoEmail: boolean
@@ -16,7 +20,8 @@ function money(m: { amount: string; currency: 'Usd' | 'Cad' } | null | undefined
 }
 
 /** Letter invoice — the sheet stays WHITE PAPER in every theme. */
-export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNewSale, onToast }: InvoiceViewProps) {
+export default function InvoiceView({ storeName, invoice, reprint, autoEmail, onClose, onNewSale, onToast }: InvoiceViewProps) {
+  const displayStoreName = invoice.store_name?.trim() || storeName?.trim() || 'Rust POS'
   const printBtnRef = useRef<HTMLButtonElement>(null)
   const emailedRef = useRef(false)
 
@@ -25,13 +30,13 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
   }, [])
 
   const email = invoice.customer?.email ?? null
-  const subject = `Invoice ${invoice.doc_number} — North Shore Decorating Centre — ${money(invoice.totals.grand_total)}`
+  const subject = `Invoice ${invoice.doc_number} — ${displayStoreName} — ${money(invoice.totals.grand_total)}`
   const bodyLines = [
     `Invoice ${invoice.doc_number}`,
     `Date: ${new Date(invoice.created_at).toLocaleString('en-CA')}`,
     `Total due: ${money(invoice.totals.grand_total)}`,
     '',
-    'Thank you for shopping at North Shore Decorating Centre.',
+    `Thank you for shopping at ${displayStoreName}.`,
   ]
   const [composing, setComposing] = useState(false)
 
@@ -73,7 +78,7 @@ export default function InvoiceView({ invoice, reprint, autoEmail, onClose, onNe
 
         <div className="sheet mono" id="invoice-sheet">
           <div className="sheet-head">
-            <div className="sheet-store">NORTH SHORE DECORATING CENTRE</div>
+            <div className="sheet-store">{displayStoreName.toUpperCase()}</div>
             <div className="sheet-sub">Benjamin Moore dealer · Main counter · Register 1</div>
             <div className="sheet-sub">Prices from price book 10005510 · Effective July 17, 2026</div>
             {reprint && <div className="sheet-reprint">COPY — REPRINT</div>}

@@ -149,7 +149,10 @@ label.field textarea { min-height: 72px; }
 .status.in_transit { background: #fef08a; }
 .status.counted { background: #bbf7d0; }
 
-table.data { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+/* Data tables scroll sideways inside their card instead of
+   pushing the page wide at 320-448px. */
+.table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
+table.data { width: 100%; min-width: 320px; border-collapse: collapse; font-size: 0.9rem; }
 table.data th, table.data td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
 table.data th { color: var(--ink-2); font-size: 0.8rem; text-transform: uppercase; }
 
@@ -176,3 +179,16 @@ table.data th { color: var(--ink-2); font-size: 0.8rem; text-transform: uppercas
 .login .actions button { font-family: 'Courier New', Courier, monospace; }
 .login .hint { color: #55555f; font-size: 0.85rem; }
 .login .error { margin: 8px 0; }
+
+/* Narrow phones (320-448px): keep every control inside the
+   viewport; long SKUs/names wrap instead of overflowing. */
+@media (max-width: 448px) {
+  main { padding-left: 8px; padding-right: 8px; }
+  .card { padding: 10px; }
+  .kpi-grid { grid-template-columns: 1fr 1fr; }
+  .kpi .value { font-size: 1.15rem; overflow-wrap: anywhere; }
+  .row > * { min-width: 0; }
+  .btn { max-width: 100%; overflow-wrap: anywhere; }
+  .list-item .btn { text-align: left; white-space: normal; }
+  input, select, textarea { max-width: 100%; }
+}

@@ -234,7 +234,7 @@ export default function FulfilmentQueueScreen({
         </article>
       ))}
       {slip && (
-        <div className="screen-panel">
+        <div className="screen-panel print-area">
           <h3>Packing slip — {slip.doc_number}</h3>
           {slip.directions_url && (
             <p>
@@ -244,7 +244,7 @@ export default function FulfilmentQueueScreen({
             </p>
           )}
           <pre className="screen-pre">{slip.text}</pre>
-          <div className="screen-form-row">
+          <div className="screen-form-row print-hidden">
             <button type="button" className="screen-btn" onClick={() => window.print()}>
               Print
             </button>

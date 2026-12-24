@@ -13,8 +13,9 @@
 //!   computes margin / inventory turns / AR aging, which this
 //!   aggregate does not surface — that is the cost of reusing the
 //!   one sales derivation instead of maintaining a second.
-//! * **Daily** — one row per day in `[start, end]`, including zero
-//!   days. `net_sales` is the day's completed-sale subtotals minus
+//! * **Daily** — one row per store-local day in `[start, end]`
+//!   (the store row's IANA `timezone`, carried on the report),
+//!   including zero days. `net_sales` is the day's completed-sale subtotals minus
 //!   the day's return subtotals (stored negative); `sale_count`
 //!   counts completed `sale` documents only.
 //! * **By category** — completed-sale lines grouped by the
@@ -142,6 +143,9 @@ pub struct DashboardAggregate {
     pub store_id: Uuid,
     pub start: NaiveDate,
     pub end: NaiveDate,
+    /// IANA timezone the daily rows were bucketed by.
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     pub sales: DashboardSales,
     pub daily: Vec<DailySalesRow>,
     pub by_category: Vec<CategoryRow>,
@@ -150,6 +154,10 @@ pub struct DashboardAggregate {
     pub top_customers: Vec<TopCustomerRow>,
     pub tint: DashboardTint,
     pub low_stock: Vec<LowStockRow>,
+}
+
+fn default_timezone() -> String {
+    "UTC".to_string()
 }
 
 /// The display label for a stored tender string
@@ -260,9 +268,10 @@ pub async fn dashboard_aggregate(
     let mut product_map: BTreeMap<Uuid, (Decimal, Money)> = BTreeMap::new();
     let mut customer_map: BTreeMap<Uuid, (Money, u32)> = BTreeMap::new();
 
+    let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
     let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
     for tx in &transactions {
-        let date = tx.created_at.date_naive();
+        let date = crate::standard::local_date(tx.created_at, tz);
         if date < start || date > end || tx.status != "completed" {
             continue;
         }
@@ -418,6 +427,7 @@ pub async fn dashboard_aggregate(
         store_id,
         start,
         end,
+        timezone,
         sales,
         daily,
         by_category,

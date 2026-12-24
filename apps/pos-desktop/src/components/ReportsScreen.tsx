@@ -65,6 +65,7 @@ import InventoryHistoryTable, {
 import VoidedDuplicatesPanel from './VoidedDuplicatesPanel'
 import TaxExemptExpiryPanel from './TaxExemptExpiryPanel'
 import SameStorePanel from './SameStorePanel'
+import StandardReportsPanel from './StandardReportsPanel'
 
 type ReportTab =
   | 'daily'
@@ -79,6 +80,7 @@ type ReportTab =
   | 'credit-hold'
   | 'price-exceptions'
   | 'sales-reports'
+  | 'standard'
   | 'inventory-history'
   | 'inventory-valuation'
   | 'voided-duplicates'
@@ -622,6 +624,7 @@ export default function ReportsScreen({
               ['credit-hold', 'Credit hold'],
               ['price-exceptions', 'Price exceptions'],
               ['sales-reports', 'Sales reports'],
+              ['standard', 'Standard reports'],
               ['inventory-history', 'Inventory history'],
               ['inventory-valuation', 'Inventory valuation'],
               ['voided-duplicates', 'Voided & duplicates'],
@@ -659,6 +662,10 @@ export default function ReportsScreen({
         <SameStorePanel storeId={storeId} onToast={onToast} />
       )}
 
+      {tab === 'standard' && (
+        <StandardReportsPanel storeId={storeId} onToast={onToast} />
+      )}
+
       {tab === 'voided-duplicates' && (
         <VoidedDuplicatesPanel storeId={storeId} onToast={onToast} />
       )}
@@ -676,19 +683,128 @@ export default function ReportsScreen({
           </div>
           <div className="screen-split">
             <div className="screen-panel">
-              <h3>Daily usage</h3>
-              {daily ? (
-                <pre className="screen-pre">{JSON.stringify(daily, null, 2)}</pre>
-              ) : (
+              <h3>Daily sales &amp; tint usage</h3>
+              {!daily ? (
                 <p className="screen-empty">No daily usage loaded.</p>
+              ) : (
+                <>
+                  <p className="screen-meta">
+                    {daily.date} ({daily.timezone}) — store-local day.
+                  </p>
+                  <table className="screen-table">
+                    <tbody>
+                      <tr><td>Sales</td><td className="num">{daily.sales.sale_count}</td><td>Returns</td><td className="num">{daily.sales.return_count}</td></tr>
+                      <tr><td>Subtotal</td><td className="num">{fmtMoney(daily.sales.subtotal)}</td><td>Tax</td><td className="num">{fmtMoney(daily.sales.tax_total)}</td></tr>
+                      <tr><td>Eco fees</td><td className="num">{fmtMoney(daily.sales.eco_fee_total)}</td><td>POS fees</td><td className="num">{fmtMoney(daily.sales.pos_fee_total)}</td></tr>
+                      <tr><td><strong>Grand total (net)</strong></td><td className="num"><strong>{fmtMoney(daily.sales.grand_total)}</strong></td><td>Formulas recorded</td><td className="num">{daily.formulas_recorded}</td></tr>
+                      <tr><td>Total tint cost</td><td className="num">{fmtMoney(daily.total_tint_cost)}</td><td /><td /></tr>
+                    </tbody>
+                  </table>
+                  <h4>Formulas by colour</h4>
+                  {daily.per_color.length === 0 ? (
+                    <p className="screen-empty">No tint formulas recorded this day.</p>
+                  ) : (
+                    <table className="screen-table">
+                      <thead><tr><th>Colour</th><th className="num">Tints</th></tr></thead>
+                      <tbody>
+                        {daily.per_color.map((c) => (
+                          <tr key={`${c.color_code}-${c.color_name}`}>
+                            <td>{c.color_code} — {c.color_name}</td>
+                            <td className="num">{c.tints}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                  <h4>Colourant used</h4>
+                  {daily.colorant_used.length === 0 ? (
+                    <p className="screen-empty">No colourant usage recorded this day.</p>
+                  ) : (
+                    <table className="screen-table">
+                      <thead><tr><th>Colourant</th><th className="num">Fl oz</th><th className="num">Cost</th></tr></thead>
+                      <tbody>
+                        {daily.colorant_used.map((c) => (
+                          <tr key={c.code}>
+                            <td>{c.code} — {c.name}</td>
+                            <td className="num">{fmtQty(c.fl_oz)}</td>
+                            <td className="num">{fmtMoney(c.cost)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </>
               )}
             </div>
             <div className="screen-panel">
               <h3>Low stock</h3>
-              {lowStock ? (
-                <pre className="screen-pre">{JSON.stringify(lowStock, null, 2)}</pre>
-              ) : (
+              {!lowStock ? (
                 <p className="screen-empty">No low-stock report loaded.</p>
+              ) : lowStock.products.length === 0 ? (
+                <p className="screen-empty">Nothing below minimum on {lowStock.date}.</p>
+              ) : (
+                <>
+                  <p className="screen-meta">
+                    {lowStock.products.length} product(s) below minimum on {lowStock.date}.
+                    Suggested purchase orders are drafts — nothing is ordered.
+                  </p>
+                  <table className="screen-table">
+                    <thead>
+                      <tr>
+                        <th>Product</th>
+                        <th className="num">On hand</th>
+                        <th className="num">Minimum</th>
+                        <th className="num">Shortfall</th>
+                        <th className="num">Suggested order</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {lowStock.products.map((prod) => (
+                        <tr key={prod.product_id}>
+                          <td>{prod.description}</td>
+                          <td className="num">{fmtQty(prod.on_hand)}</td>
+                          <td className="num">{fmtQty(prod.min_level)}</td>
+                          <td className="num">{fmtQty(prod.shortfall)}</td>
+                          <td className="num">{fmtQty(prod.suggested_order_qty)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {lowStock.suggested_purchase_orders.length > 0 && (
+                    <>
+                      <h4>Suggested purchase orders (drafts)</h4>
+                      {lowStock.suggested_purchase_orders.map((po) => (
+                        <div key={po.id}>
+                          <p className="screen-meta">
+                            {po.po_number} — vendor {po.vendor_id} ({po.status})
+                          </p>
+                          <table className="screen-table">
+                            <thead>
+                              <tr>
+                                <th>Vendor SKU</th>
+                                <th>Description</th>
+                                <th className="num">Qty</th>
+                                <th>UOM</th>
+                                <th className="num">Unit cost</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {po.lines.map((line) => (
+                                <tr key={line.line_no}>
+                                  <td className="mono">{line.vendor_sku}</td>
+                                  <td>{line.description}</td>
+                                  <td className="num">{fmtQty(line.qty)}</td>
+                                  <td>{line.uom}</td>
+                                  <td className="num">{line.unit_cost}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -1170,7 +1286,7 @@ export default function ReportsScreen({
             <>
               <p className="screen-meta">
                 Completed sales only — returns are excluded, not netted — and totals are
-                subtotals (before tax and fees). Hours are UTC. Lapsed means no completed sale
+                subtotals (before tax and fees). Hours and dates are store-local ({salesReports.timezone}). Lapsed means no completed sale
                 in the {salesReports.months} months ending {salesReports.to}.
               </p>
 
@@ -1198,14 +1314,14 @@ export default function ReportsScreen({
                 </table>
               )}
 
-              <h3>Sales by hour (UTC)</h3>
+              <h3>Sales by hour ({salesReports.timezone})</h3>
               {salesReports.by_hour.every((r) => r.sale_count === 0) ? (
                 <p className="screen-empty">No completed sales in this range.</p>
               ) : (
                 <table className="screen-table">
                   <thead>
                     <tr>
-                      <th>Hour (UTC)</th>
+                      <th>Hour ({salesReports.timezone})</th>
                       <th className="num">Sales</th>
                       <th className="num">Total sales</th>
                     </tr>

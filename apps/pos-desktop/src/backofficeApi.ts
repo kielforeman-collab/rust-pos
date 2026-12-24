@@ -45,7 +45,13 @@ import type {
   InventoryValuationReport,
   IntakeResponse,
   LapsedReport,
+  GrossMarginReport,
   LowStockReport,
+  OpenDocumentsAgingReport,
+  ReturnsByReasonReport,
+  SalesBreakdownReport,
+  SalesDimension,
+  ShrinkageReport,
   PackingSlipView,
   PhysicalCount,
   PriceCatalogApplicationRow,
@@ -92,7 +98,10 @@ async function http<T>(path: string, body?: unknown): Promise<T> {
       notifyUnauthorized()
       throw new UnauthorizedError()
     }
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return json as T
 }
@@ -123,6 +132,11 @@ export async function listCounts(storeId: string): Promise<PhysicalCount[]> {
 
 export async function getCountVariance(id: string): Promise<CountVarianceReport> {
   return http(`/inventory/counts/${encodeURIComponent(id)}/variance`)
+}
+
+/** Count sheet / variance CSV (uncounted lines stay blank). */
+export async function getCountVarianceCsv(id: string): Promise<string> {
+  return httpText(`/inventory/counts/${encodeURIComponent(id)}/variance?format=csv`)
 }
 
 export async function scanCount(
@@ -526,7 +540,10 @@ export async function getSlowStockCsv(params: {
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return res.text()
 }
@@ -553,7 +570,10 @@ export async function getCreditHoldCsv(params: { asOf?: string }): Promise<strin
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return res.text()
 }
@@ -571,7 +591,10 @@ async function httpText(path: string): Promise<string> {
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return res.text()
 }
@@ -703,7 +726,10 @@ export async function getEcoRemittanceCsv(start: string, end: string): Promise<s
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return res.text()
 }
@@ -824,7 +850,10 @@ export async function getAccountingExport(params: {
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return res.text()
 }
@@ -1112,6 +1141,27 @@ export async function getAuditLogs(params: {
   return http(`/admin/audit-logs?${q}`)
 }
 
+/** Audit log CSV with the same filters (before/after as JSON text). */
+export async function getAuditLogsCsv(params: {
+  actorUserId?: string
+  action?: string
+  entityType?: string
+  entityId?: string
+  from?: string
+  to?: string
+  limit?: number
+}): Promise<string> {
+  const q = new URLSearchParams({ format: 'csv' })
+  if (params.actorUserId) q.set('actor_user_id', params.actorUserId)
+  if (params.action) q.set('action', params.action)
+  if (params.entityType) q.set('entity_type', params.entityType)
+  if (params.entityId) q.set('entity_id', params.entityId)
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.limit !== undefined) q.set('limit', String(params.limit))
+  return httpText(`/admin/audit-logs?${q}`)
+}
+
 // Voided orders + duplicate invoices (Wave 7 #27): month-to-date by
 // default server-side; the UI sends the shared start/end range.
 export interface VoidedDuplicatesParams {
@@ -1156,4 +1206,97 @@ export async function getDuplicateInvoicesCsv(
   return httpText(
     `/bi/duplicate-invoices?${voidedDuplicatesQuery(params, true)}`,
   )
+}
+
+// --- Standard reports -------------------------------------------------------
+// Sales breakdown / gross margin / returns by reason / open
+// layaway-hold-quote aging / shrinkage. ReportView-gated
+// server-side; periods are store-local days and every report
+// names its timezone. CSV variants carry a TOTAL row.
+
+export interface StandardReportParams {
+  from?: string
+  to?: string
+  storeId?: string
+}
+
+function standardQuery(
+  params: StandardReportParams & { dimension?: SalesDimension },
+  csv: boolean,
+): URLSearchParams {
+  const q = new URLSearchParams()
+  if (csv) q.set('format', 'csv')
+  if (params.from) q.set('from', params.from)
+  if (params.to) q.set('to', params.to)
+  if (params.storeId) q.set('store_id', params.storeId)
+  if (params.dimension) q.set('dimension', params.dimension)
+  return q
+}
+
+export async function getSalesBreakdown(
+  params: StandardReportParams & { dimension: SalesDimension },
+): Promise<SalesBreakdownReport> {
+  return http(`/bi/sales-breakdown?${standardQuery(params, false)}`)
+}
+
+export async function getSalesBreakdownCsv(
+  params: StandardReportParams & { dimension: SalesDimension },
+): Promise<string> {
+  return httpText(`/bi/sales-breakdown?${standardQuery(params, true)}`)
+}
+
+export async function getGrossMargin(
+  params: StandardReportParams & { dimension: 'category' | 'vendor' },
+): Promise<GrossMarginReport> {
+  return http(`/bi/gross-margin?${standardQuery(params, false)}`)
+}
+
+export async function getGrossMarginCsv(
+  params: StandardReportParams & { dimension: 'category' | 'vendor' },
+): Promise<string> {
+  return httpText(`/bi/gross-margin?${standardQuery(params, true)}`)
+}
+
+export async function getReturnsByReason(
+  params: StandardReportParams,
+): Promise<ReturnsByReasonReport> {
+  return http(`/bi/returns-by-reason?${standardQuery(params, false)}`)
+}
+
+export async function getReturnsByReasonCsv(
+  params: StandardReportParams,
+): Promise<string> {
+  return httpText(`/bi/returns-by-reason?${standardQuery(params, true)}`)
+}
+
+export async function getOpenDocumentsAging(params: {
+  asOf?: string
+  storeId?: string
+}): Promise<OpenDocumentsAgingReport> {
+  const q = new URLSearchParams()
+  if (params.asOf) q.set('as_of', params.asOf)
+  if (params.storeId) q.set('store_id', params.storeId)
+  return http(`/bi/open-documents?${q}`)
+}
+
+export async function getOpenDocumentsAgingCsv(params: {
+  asOf?: string
+  storeId?: string
+}): Promise<string> {
+  const q = new URLSearchParams({ format: 'csv' })
+  if (params.asOf) q.set('as_of', params.asOf)
+  if (params.storeId) q.set('store_id', params.storeId)
+  return httpText(`/bi/open-documents?${q}`)
+}
+
+export async function getShrinkage(
+  params: StandardReportParams,
+): Promise<ShrinkageReport> {
+  return http(`/bi/shrinkage?${standardQuery(params, false)}`)
+}
+
+export async function getShrinkageCsv(
+  params: StandardReportParams,
+): Promise<string> {
+  return httpText(`/bi/shrinkage?${standardQuery(params, true)}`)
 }

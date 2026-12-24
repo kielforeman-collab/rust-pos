@@ -13,8 +13,12 @@ import {
   closeTill,
   createPayoutCode,
   getCashOnHand,
+  getCloseoutCsv,
   getCurrentTill,
   getDepositReport,
+  getDepositReportCsv,
+  getXReport,
+  getXReportCsv,
   listCloseouts,
   listPayoutCodes,
   listPayouts,
@@ -33,6 +37,8 @@ import type {
   TillSession,
 } from '../types'
 import { cad, fmtMoney } from '../types'
+import type { XReport } from '../backofficeTypes'
+import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
 
 /** Canadian till denominations: [value, label, cents]. */
 const DENOMINATIONS: [string, string, number][] = [
@@ -57,6 +63,15 @@ function moneyStr(amount: string): string {
   return fmtMoney(cad(amount))
 }
 
+function saveCsv(csv: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 function countedTotal(counts: Record<string, string>): { cents: number; lines: DenominationCount[] } {
   let cents = 0
   const lines: DenominationCount[] = []
@@ -70,7 +85,17 @@ function countedTotal(counts: Record<string, string>): { cents: number; lines: D
   return { cents, lines }
 }
 
-export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string) => void }) {
+export default function TillCloseoutScreen({
+  userRole,
+  onToast,
+}: {
+  userRole?: string
+  onToast: (msg: string) => void
+}) {
+  // Close-out history / X / deposit reports are ReportView
+  // (Manager/Admin); the till itself is PosTillManage, which a
+  // Cashier holds — the screen must work without the reports.
+  const canReports = hasAnyPermission(userRole, 'ReportView')
   const [till, setTill] = useState<TillSession | null>(null)
   const [cashOnHand, setCashOnHand] = useState<string | null>(null)
   const [codes, setCodes] = useState<PayoutCode[]>([])
@@ -79,6 +104,7 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
   const [history, setHistory] = useState<TillCloseoutView[]>([])
   const [selected, setSelected] = useState<TillCloseoutView | null>(null)
   const [deposit, setDeposit] = useState<BankDepositReport | null>(null)
+  const [xReport, setXReport] = useState<XReport | null>(null)
   const [counts, setCounts] = useState<Record<string, string>>({})
   const [retained, setRetained] = useState('')
   const [notes, setNotes] = useState('')
@@ -94,32 +120,67 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [historyNote, setHistoryNote] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
+    // Primary (PosTillManage): current till + payout codes.
+    // Secondary (ReportView): close-out history. Loaded
+    // separately so a Cashier's 403 on history cannot poison
+    // the till screen.
+    const [currentRes, codesRes, historyRes] = await Promise.allSettled([
+      getCurrentTill(),
+      listPayoutCodes(true),
+      canReports ? listCloseouts(20) : Promise.resolve(null),
+    ])
     try {
-      const [current, codeList, closeouts] = await Promise.all([
-        getCurrentTill(),
-        listPayoutCodes(true),
-        listCloseouts(20),
-      ])
+      if (currentRes.status === 'rejected') throw currentRes.reason
+      const current = currentRes.value
       setTill(current.till)
+      const codeList = codesRes.status === 'fulfilled' ? codesRes.value : []
+      if (codesRes.status === 'rejected') {
+        setError(
+          `Payout codes unavailable: ${codesRes.reason instanceof Error ? codesRes.reason.message : String(codesRes.reason)}`,
+        )
+      }
       setCodes(codeList)
-      setHistory(closeouts)
-      setSelected((prev) =>
-        prev ? closeouts.find((c) => c.id === prev.id) ?? null : null,
-      )
+      if (!canReports) {
+        setHistory([])
+        setHistoryNote(permissionNote('Close-out history and X/deposit reports', 'ReportView'))
+      } else if (historyRes.status === 'fulfilled' && historyRes.value) {
+        const closeouts = historyRes.value
+        setHistory(closeouts)
+        setHistoryNote(null)
+        setSelected((prev) =>
+          prev ? closeouts.find((c) => c.id === prev.id) ?? null : null,
+        )
+      } else if (historyRes.status === 'rejected') {
+        setHistory([])
+        setHistoryNote(
+          isForbidden(historyRes.reason)
+            ? permissionNote('Close-out history', 'ReportView')
+            : `Close-out history unavailable: ${historyRes.reason instanceof Error ? historyRes.reason.message : String(historyRes.reason)}`,
+        )
+      }
       const openTill = current.till
       if (openTill) {
-        const [payoutList, pettyList, onHand] = await Promise.all([
+        const [payoutRes, pettyRes, onHandRes] = await Promise.allSettled([
           listPayouts(openTill.id),
           listPettyCash(openTill.id),
           getCashOnHand(openTill.id),
         ])
-        setPayouts(payoutList)
-        setPetty(pettyList)
-        setCashOnHand(onHand.cash_on_hand.amount)
+        if (payoutRes.status === 'fulfilled') setPayouts(payoutRes.value)
+        if (pettyRes.status === 'fulfilled') setPetty(pettyRes.value)
+        if (onHandRes.status === 'fulfilled') setCashOnHand(onHandRes.value.cash_on_hand.amount)
+        const secondaryFailed = [payoutRes, pettyRes, onHandRes].find(
+          (r) => r.status === 'rejected',
+        )
+        if (secondaryFailed && secondaryFailed.status === 'rejected') {
+          setError(
+            `Some till detail unavailable: ${secondaryFailed.reason instanceof Error ? secondaryFailed.reason.message : String(secondaryFailed.reason)}`,
+          )
+        }
         setRetained((prev) => prev || openTill.opening_float)
         setPayoutCodeId((prev) => {
           const active = codeList.filter((c) => c.is_active)
@@ -130,13 +191,14 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
         setPayouts([])
         setPetty([])
         setCashOnHand(null)
+        setXReport(null)
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [canReports])
 
   useEffect(() => {
     void load()
@@ -219,6 +281,29 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
     }
   }
 
+  async function doXReport() {
+    if (!till) return
+    setError(null)
+    try {
+      setXReport(await getXReport(till.id))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  async function doDownloadCsv(
+    name: string,
+    fetchCsv: () => Promise<string>,
+  ) {
+    setError(null)
+    try {
+      saveCsv(await fetchCsv(), name)
+      onToast('CSV downloaded.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   async function doCreateCode() {
     if (!newCode.trim() || !newCodeDesc.trim()) return
     setBusy(true)
@@ -294,6 +379,97 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
                 </>
               )}
             </p>
+            <div className="screen-form-row">
+              {canReports ? (
+                <button
+                  type="button"
+                  className="screen-btn"
+                  disabled={busy}
+                  onClick={() => void doXReport()}
+                >
+                  X report (mid-shift read)
+                </button>
+              ) : (
+                <span className="screen-note-inline">
+                  X / deposit reports need ReportView (Manager/Admin).
+                </span>
+              )}
+              {xReport && (
+                <button
+                  type="button"
+                  className="screen-btn"
+                  onClick={() =>
+                    void doDownloadCsv(`x-report-${till.id}.csv`, () =>
+                      getXReportCsv(till.id),
+                    )
+                  }
+                >
+                  Download X CSV
+                </button>
+              )}
+            </div>
+            {xReport && (
+              <>
+                <p className="screen-note">
+                  X read at {fmtDate(xReport.generated_at)} — non-resetting:
+                  nothing was closed, reset, or written. Expected cash is the
+                  figure the close-out will check the count against.
+                </p>
+                <table className="screen-table">
+                  <tbody>
+                    <tr>
+                      <td>Sales</td>
+                      <td>{xReport.sale_count} · {fmtMoney(xReport.gross_sales)}</td>
+                      <td>Subtotal / tax</td>
+                      <td>{fmtMoney(xReport.subtotal)} / {fmtMoney(xReport.tax_total)}</td>
+                    </tr>
+                    <tr>
+                      <td>Eco / POS fees</td>
+                      <td>{fmtMoney(xReport.eco_fee_total)} / {fmtMoney(xReport.pos_fee_total)}</td>
+                      <td>Opening float</td>
+                      <td>{fmtMoney(xReport.opening_float)}</td>
+                    </tr>
+                    <tr>
+                      <td>Returns</td>
+                      <td>{xReport.return_count} · {fmtMoney(xReport.return_total)}</td>
+                      <td>Voids</td>
+                      <td>{xReport.void_count} · {fmtMoney(xReport.void_total)}</td>
+                    </tr>
+                    <tr>
+                      <td>Payouts</td>
+                      <td>{xReport.payout_count} · {fmtMoney(xReport.total_payouts)}</td>
+                      <td>Petty cash in / out</td>
+                      <td>{fmtMoney(xReport.total_petty_cash_in)} / {fmtMoney(xReport.total_petty_cash_out)}</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Expected cash</strong></td>
+                      <td><strong>{fmtMoney(xReport.expected_cash)}</strong></td>
+                      <td>Cash returns</td>
+                      <td>{fmtMoney(xReport.cash_returns)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <h4>Tenders (signed — returns reduce their tender)</h4>
+                {xReport.tenders.length === 0 ? (
+                  <p>No tenders recorded yet.</p>
+                ) : (
+                  <table className="screen-table">
+                    <thead>
+                      <tr><th>Tender</th><th className="num">Count</th><th className="num">Total</th></tr>
+                    </thead>
+                    <tbody>
+                      {xReport.tenders.map((t) => (
+                        <tr key={t.tender}>
+                          <td>{t.tender}</td>
+                          <td className="num">{t.count}</td>
+                          <td className="num">{fmtMoney(t.total)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </>
+            )}
           </div>
 
           <div className="screen-split">
@@ -569,22 +745,48 @@ export default function TillCloseoutScreen({ onToast }: { onToast: (msg: string)
                 .join('; ')}
             </p>
           )}
-          <button
-            type="button"
-            className="screen-btn"
-            onClick={() => {
-              setSelected(null)
-              setDeposit(null)
-            }}
-          >
-            Dismiss
-          </button>
+          <div className="screen-form-row">
+            <button
+              type="button"
+              className="screen-btn"
+              onClick={() =>
+                void doDownloadCsv(`closeout-z-${selected.till_id}.csv`, () =>
+                  getCloseoutCsv(selected.till_id),
+                )
+              }
+            >
+              Download Z / close-out CSV
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              onClick={() =>
+                void doDownloadCsv(`deposit-${selected.till_id}.csv`, () =>
+                  getDepositReportCsv(selected.till_id),
+                )
+              }
+            >
+              Download deposit CSV
+            </button>
+            <button
+              type="button"
+              className="screen-btn"
+              onClick={() => {
+                setSelected(null)
+                setDeposit(null)
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
       <div className="screen-panel">
         <h3>Close-out history</h3>
-        {history.length === 0 ? (
+        {historyNote ? (
+          <p className="screen-note">{historyNote}</p>
+        ) : history.length === 0 ? (
           <p>No tills closed yet.</p>
         ) : (
           <table className="screen-table">

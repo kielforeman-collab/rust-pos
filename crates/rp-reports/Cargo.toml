@@ -8,6 +8,7 @@ description = "Daily usage, low-stock, KPI dashboards, eco-fee remittance and fi
 
 [dependencies]
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 rp-ar = { workspace = true }
 rp-db = { workspace = true }
 rp-domain = { workspace = true }

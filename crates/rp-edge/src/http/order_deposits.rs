@@ -50,7 +50,8 @@ use rp_db::audit::action;
 /// "note"?}` for `POST /pos/orders/{id}/deposits`. The amount is
 /// a decimal string (never a float); the tender is a stored
 /// `payments.tender` value (`cash`, `visa`, `mastercard`, `amex`,
-/// `debit`, `etransfer`, `gift_card`, `card`).
+/// `debit`, `etransfer`, `card`). `gift_card` parses but is
+/// rejected by the edge until a gift-card ledger exists.
 #[derive(Debug, Deserialize)]
 pub struct TakeOrderDepositRequest {
     pub amount: String,

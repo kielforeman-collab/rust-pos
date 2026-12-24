@@ -21,6 +21,10 @@ import type { ProductImportResponse, ProductImportRow } from './types'
 export const IMPORT_BATCH_SIZE = 250
 
 export interface ImportProgress {
+  /** Batches completed so far. */
+  batchesDone: number
+  /** Total batches the upload is split into. */
+  batchesTotal: number
   /** Rows sent so far (across all completed batches). */
   done: number
   /** Total rows to send. */
@@ -47,6 +51,21 @@ export class ImportBatchError extends Error {
   }
 }
 
+/** Thrown when the operator cancels between batches. Batches
+ * already sent stay imported — `progress` says exactly how far
+ * it got ("stopped at batch N"). */
+export class ImportCancelledError extends Error {
+  readonly progress: ImportProgress
+  constructor(progress: ImportProgress) {
+    super(
+      `Import stopped at batch ${progress.batchesDone} of ${progress.batchesTotal} — ` +
+        `${progress.done} of ${progress.total} rows sent; earlier batches are imported.`,
+    )
+    this.name = 'ImportCancelledError'
+    this.progress = progress
+  }
+}
+
 /**
  * Upload `rows` in batches of IMPORT_BATCH_SIZE through `importFn`,
  * reporting progress after every batch. Resolves with the accumulated
@@ -59,11 +78,26 @@ export async function importRowsInBatches(
   refreshTypeUom: boolean,
   importFn: ImportBatchFn,
   onProgress: (progress: ImportProgress) => void,
+  signal?: AbortSignal,
 ): Promise<ProductImportResponse> {
   const total = rows.length
+  const batchesTotal = Math.ceil(total / IMPORT_BATCH_SIZE)
   const result: ProductImportResponse = { created: 0, updated: 0, failed: 0, failures: [] }
   if (total === 0) return result
   for (let start = 0; start < total; start += IMPORT_BATCH_SIZE) {
+    // Cancel lands between batches: a batch already in flight
+    // finishes (its rows are imported), the next never starts.
+    if (signal?.aborted) {
+      throw new ImportCancelledError({
+        batchesDone: start / IMPORT_BATCH_SIZE,
+        batchesTotal,
+        done: start,
+        total,
+        created: result.created,
+        updated: result.updated,
+        failed: result.failed,
+      })
+    }
     const batch = rows.slice(start, start + IMPORT_BATCH_SIZE)
     let res: ProductImportResponse
     try {
@@ -71,6 +105,8 @@ export async function importRowsInBatches(
     } catch (e) {
       throw new ImportBatchError(
         {
+          batchesDone: start / IMPORT_BATCH_SIZE,
+          batchesTotal,
           done: start,
           total,
           created: result.created,
@@ -85,6 +121,8 @@ export async function importRowsInBatches(
     result.failed += res.failed
     result.failures.push(...res.failures)
     onProgress({
+      batchesDone: start / IMPORT_BATCH_SIZE + 1,
+      batchesTotal,
       done: Math.min(start + batch.length, total),
       total,
       created: result.created,

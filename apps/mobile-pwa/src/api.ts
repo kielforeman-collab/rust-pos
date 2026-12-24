@@ -23,11 +23,15 @@ import {
 import { addToOutbox, newIdempotencyKey } from './offline'
 import type {
   CrmActivity,
+  CustomerSearchResult,
   DeliveryView,
+  InventoryBalance,
   MobileKpis,
   PhysicalCount,
+  ProductSearchResult,
   PurchaseOrderView,
   SaleInput,
+  StoreInfo,
   Transfer,
 } from './types'
 
@@ -114,11 +118,38 @@ async function mutate<T>(label: string, path: string, body: unknown): Promise<Mu
   }
 }
 
-export const DEMO_STORE_ID = '00000000-0000-0000-0000-00000000a000'
-export const DEMO_ORG_ID = '00000000-0000-0000-0000-00000000b000'
-
-export async function getHealth(): Promise<{ store_id: string; status: string }> {
+/** Edge health: the real store this PWA is talking to, plus the
+ * store currency from store settings. This — not a hardcoded
+ * demo id — is where the app gets its store. */
+export async function getHealth(): Promise<{
+  store_id: string
+  status: string
+  currency?: string
+}> {
   return http('/health')
+}
+
+// --- Real search (no demo catalog) -------------------------------------------
+
+/** Product search for quote lines (PosCheckout). */
+export async function searchProducts(q: string, limit = 10): Promise<ProductSearchResult[]> {
+  const params = new URLSearchParams({ q, limit: String(limit) })
+  return http(`/pos/products/search?${params.toString()}`)
+}
+
+/** Customer search (CustomerManage). */
+export async function searchCustomers(q: string): Promise<CustomerSearchResult[]> {
+  return http(`/pos/customers/search?q=${encodeURIComponent(q)}`)
+}
+
+/** On-hand balances (InventoryView) — warehouse product picker. */
+export async function inventoryBalances(storeId: string): Promise<InventoryBalance[]> {
+  return http(`/inventory/balances?store_id=${encodeURIComponent(storeId)}`)
+}
+
+/** Stores for the transfer destination picker (InventoryView). */
+export async function listStores(): Promise<StoreInfo[]> {
+  return http('/stores')
 }
 
 // --- Outside Sales: KPIs ----------------------------------------------------

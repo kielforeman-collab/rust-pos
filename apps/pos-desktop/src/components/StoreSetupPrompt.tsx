@@ -118,7 +118,7 @@ export default function StoreSetupPrompt({
                 className="screen-input"
                 value={name}
                 disabled={saving}
-                placeholder="North Shore Decorating Centre"
+                placeholder="e.g. Main Street Paint & Decor"
                 onChange={(e) => setName(e.target.value)}
                 required
               />

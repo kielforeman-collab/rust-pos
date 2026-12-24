@@ -73,7 +73,16 @@ function toParams(filters: Filters, page: number): InvoiceSearchParams {
   }
 }
 
-export default function InvoiceHistoryScreen({ onToast }: { onToast: (msg: string) => void }) {
+export default function InvoiceHistoryScreen({
+  storeName,
+  onReturn,
+  onToast,
+}: {
+  storeName?: string
+  /** Load this sale into the till return flow (lines prefilled). */
+  onReturn?: (row: InvoiceSearchRow) => void
+  onToast: (msg: string) => void
+}) {
   const [draft, setDraft] = useState<Filters>(EMPTY_FILTERS)
   const [applied, setApplied] = useState<Filters>(EMPTY_FILTERS)
   const [rows, setRows] = useState<InvoiceSearchRow[]>([])
@@ -326,6 +335,15 @@ export default function InvoiceHistoryScreen({ onToast }: { onToast: (msg: strin
                     >
                       Reprint
                     </button>
+                    {onReturn && row.doc_type === 'sale' && row.status === 'completed' && (
+                      <button
+                        type="button"
+                        className="screen-btn"
+                        onClick={() => onReturn(row)}
+                      >
+                        Return
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="screen-btn"
@@ -432,6 +450,7 @@ export default function InvoiceHistoryScreen({ onToast }: { onToast: (msg: strin
 
       {reprint ? (
         <InvoiceView
+          storeName={storeName}
           invoice={reprint}
           reprint
           autoEmail={false}

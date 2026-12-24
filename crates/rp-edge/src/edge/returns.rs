@@ -110,6 +110,67 @@ impl Edge {
         let return_product_ids: Vec<Uuid> = lines.iter().map(|line| line.product_id).collect();
         rp_db::ensure_products_not_merged(&self.pool, &return_product_ids).await?;
         let original_lines = rp_db::list_transaction_lines(&self.pool, original_tx_id).await?;
+        // Net prior returns (migration `0041` link): cumulative
+        // returned quantity per product and cumulative card
+        // refunds already issued against this sale. Without this
+        // the same sale could be returned — and refunded —
+        // repeatedly, each event passing its own per-event cap.
+        // Returns recorded before `0041` carry no link and cannot
+        // be netted; every return from now on is stamped.
+        let prior_returns = rp_db::list_returns_for_original(&self.pool, original_tx_id).await?;
+        let mut prior_returned_qty: std::collections::HashMap<Uuid, Decimal> =
+            std::collections::HashMap::new();
+        let mut prior_card_refunded = Decimal::ZERO;
+        for prior in &prior_returns {
+            for line in rp_db::list_transaction_lines(&self.pool, prior.id).await? {
+                // Return lines store negative quantities.
+                *prior_returned_qty.entry(line.product_id).or_default() += -line.qty;
+            }
+            for payment in rp_db::list_payments_for_transaction(&self.pool, prior.id).await? {
+                // Refund rows store negative amounts.
+                if payment.amount < Decimal::ZERO
+                    && TenderKind::from_str_opt(&payment.tender).is_some_and(TenderKind::is_card)
+                {
+                    prior_card_refunded += -payment.amount;
+                }
+            }
+        }
+        // Aggregate this request per product first: the same
+        // product on two return lines must not sum past what is
+        // still returnable even if each line alone would pass.
+        let mut requested_qty: std::collections::HashMap<Uuid, Decimal> =
+            std::collections::HashMap::new();
+        for ret in &lines {
+            if ret.qty <= Decimal::ZERO {
+                return Err(EdgeError::InvalidInput(format!(
+                    "return qty must be positive: {}",
+                    ret.qty
+                )));
+            }
+            *requested_qty.entry(ret.product_id).or_default() += ret.qty;
+        }
+        for (product_id, requested) in &requested_qty {
+            let sold: Decimal = original_lines
+                .iter()
+                .filter(|l| l.product_id == *product_id)
+                .map(|l| l.qty)
+                .sum();
+            if sold <= Decimal::ZERO {
+                return Err(EdgeError::NotFound(format!(
+                    "product {product_id} was not on transaction {original_tx_id}"
+                )));
+            }
+            let already = prior_returned_qty
+                .get(product_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if already + requested > sold {
+                return Err(EdgeError::InvalidInput(format!(
+                    "cannot return {requested} of {product_id}; only {sold} were sold \
+                     and {already} were already returned"
+                )));
+            }
+        }
         let ctx = PricingContext::load(
             &self.pool,
             self.config.org_id,
@@ -137,12 +198,9 @@ impl Edge {
         let mut tax_total = zero;
         let mut eco_fee_total = zero;
         for ret in &lines {
-            if ret.qty <= Decimal::ZERO {
-                return Err(EdgeError::InvalidInput(format!(
-                    "return qty must be positive: {}",
-                    ret.qty
-                )));
-            }
+            // Quantity was validated cumulatively above (this
+            // request + prior returns <= sold); here we only need
+            // the original line to reuse its price and cost.
             let Some(orig_line) = original_lines
                 .iter()
                 .find(|l| l.product_id == ret.product_id)
@@ -152,12 +210,6 @@ impl Edge {
                     ret.product_id
                 )));
             };
-            if ret.qty > orig_line.qty {
-                return Err(EdgeError::InvalidInput(format!(
-                    "cannot return {} of {}; only {} were sold",
-                    ret.qty, ret.product_id, orig_line.qty
-                )));
-            }
             let qty = -ret.qty;
             let unit_price = Money::new(orig_line.unit_price, currency);
             let unit_cost = Money::new(orig_line.base_unit_cost, currency);
@@ -212,10 +264,25 @@ impl Edge {
             .collect();
 
         // Issue card refunds through the payment provider before writing
-        // the return rows, capping each refund chunk at the original card
-        // payment amount (exact Decimal arithmetic — zero floats).
+        // the return rows, capping each refund chunk at what is left of
+        // the original card payment after prior returns' refunds
+        // (exact Decimal arithmetic — zero floats). Prior refunds are
+        // attributed FIFO across the original card payments — refund
+        // rows do not name the payment they reversed — so cumulative
+        // refunds against any one original payment never exceed it.
+        let mut refund_capacity: Vec<Decimal> = Vec::with_capacity(card_payments.len());
+        let mut unattributed_prior = prior_card_refunded;
+        for orig_payment in &card_payments {
+            let already = unattributed_prior.min(orig_payment.amount);
+            unattributed_prior -= already;
+            refund_capacity.push(orig_payment.amount - already);
+        }
         let mut refund_payments: Vec<PaymentResult> = Vec::new();
-        if !card_payments.is_empty() {
+        if refund_capacity
+            .iter()
+            .any(|capacity| *capacity > Decimal::ZERO)
+            && grand_total.amount() < Decimal::ZERO
+        {
             let Some(provider) = provider else {
                 return Err(EdgeError::NoPaymentProvider(
                     "no payment provider configured for card refund (call Edge::set_payment_provider)"
@@ -223,11 +290,14 @@ impl Edge {
                 ));
             };
             let mut remaining = -grand_total.amount();
-            for orig_payment in &card_payments {
+            for (orig_payment, capacity) in card_payments.iter().zip(&refund_capacity) {
                 if remaining <= Decimal::ZERO {
                     break;
                 }
-                let chunk = remaining.min(orig_payment.amount);
+                let chunk = remaining.min(*capacity);
+                if chunk <= Decimal::ZERO {
+                    continue;
+                }
                 let result = provider
                     .refund(&orig_payment.reference, Money::new(chunk, currency))
                     .await?;
@@ -278,6 +348,9 @@ impl Edge {
         let mut db_tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
         rp_db::insert_transaction(&mut *db_tx, &transaction).await?;
         rp_db::set_transaction_return_reason_code(&mut *db_tx, tx_id, reason_code.id).await?;
+        // Link to the original sale (migration `0041`) in the
+        // same transaction, so the next return nets this one.
+        rp_db::set_transaction_original_transaction(&mut *db_tx, tx_id, original_tx_id).await?;
         let mut outbox_entries: Vec<OutboxEntry> = Vec::new();
         for (index, line) in priced.iter().enumerate() {
             rp_db::insert_transaction_line(
@@ -427,6 +500,7 @@ impl Edge {
                 "grand_total": grand_total.amount().to_string(),
                 "return_reason_code_id": reason_code.id.to_string(),
                 "return_reason_code": reason_code.code.clone(),
+                "original_transaction_id": original_tx_id.to_string(),
             }),
         ));
         for entry in &outbox_entries {

@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   getArAging,
+  getArAgingCsv,
   getArCollections,
   getCustomer,
   getCustomerSummary,
@@ -27,6 +28,7 @@ import {
   deleteCustomerJob,
   downloadStatementPdf,
   financeChargeJournal,
+  financeChargeJournalCsv,
   getFinanceChargeSettings,
   listCustomerJobs,
   listStatements,
@@ -49,6 +51,16 @@ import CustomerFormModal from './CustomerFormModal'
 import HistoryModal from './HistoryModal'
 import InvoiceView from './InvoiceView'
 import EmailComposeModal, { type EmailComposeInitial } from './EmailComposeModal'
+import { hasAnyPermission, isForbidden, permissionNote } from '../rbac'
+
+function saveCsv(csv: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 function displayName(c: CustomerSearchResult): string {
   return c.company_name ?? ([c.first_name, c.last_name].filter(Boolean).join(' ') || c.account_number)
@@ -71,17 +83,33 @@ function jobSiteText(j: CustomerJob): string | null {
 export default function AccountsScreen({
   storeId,
   userRole,
+  storeName,
   onToast,
 }: {
   storeId: string | null
   userRole: string
+  storeName: string
   onToast: (msg: string) => void
 }) {
+  // Customer search/edit is CustomerManage (Cashier and up);
+  // the AR parts gate separately: aging/collections/summary/
+  // statements/finance reads ArView, applying a payment
+  // ArPayment, statement + finance runs ArStatementRun, store
+  // defaults read SyncIngest / write SystemAdmin. A 403 in any
+  // part renders as a permission note, never as an empty list.
+  const canArView = hasAnyPermission(userRole, 'ArView')
+  const canArPayment = hasAnyPermission(userRole, 'ArPayment')
+  const canStatementRun = hasAnyPermission(userRole, 'ArStatementRun')
+  const canReadDefaults = hasAnyPermission(userRole, 'SyncIngest')
+  const isAdmin = hasAnyPermission(userRole, 'SystemAdmin')
   const [aging, setAging] = useState<AgingView | null>(null)
   const [collections, setCollections] = useState<CollectionsView | null>(null)
   const [arTab, setArTab] = useState<'aging' | 'collections'>('aging')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [arNote, setArNote] = useState<string | null>(null)
+  const [searchNote, setSearchNote] = useState<string | null>(null)
+  const [detailNote, setDetailNote] = useState<string | null>(null)
 
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<CustomerSearchResult[]>([])
@@ -121,31 +149,69 @@ export default function AccountsScreen({
 
   const loadAr = useCallback(async () => {
     if (!storeId) return
+    if (!canArView) {
+      setAging(null)
+      setCollections(null)
+      setArNote(permissionNote('Receivables aging and collections', 'ArView'))
+      return
+    }
     setLoading(true)
+    const [aRes, cRes] = await Promise.allSettled([
+      getArAging(storeId),
+      getArCollections(storeId),
+    ])
+    const notes: string[] = []
+    if (aRes.status === 'fulfilled') setAging(aRes.value)
+    else {
+      setAging(null)
+      notes.push(
+        isForbidden(aRes.reason)
+          ? permissionNote('Receivables aging', 'ArView')
+          : `Aging unavailable: ${aRes.reason instanceof Error ? aRes.reason.message : String(aRes.reason)}`,
+      )
+    }
+    if (cRes.status === 'fulfilled') setCollections(cRes.value)
+    else {
+      setCollections(null)
+      notes.push(
+        isForbidden(cRes.reason)
+          ? permissionNote('Collections', 'ArView')
+          : `Collections unavailable: ${cRes.reason instanceof Error ? cRes.reason.message : String(cRes.reason)}`,
+      )
+    }
+    setArNote(notes.length ? notes.join(' ') : null)
+    setLoading(false)
+  }, [storeId, canArView])
+
+  async function doDownloadCsv(name: string, fetchCsv: () => Promise<string>) {
     setError(null)
     try {
-      const [a, c] = await Promise.all([getArAging(storeId), getArCollections(storeId)])
-      setAging(a)
-      setCollections(c)
+      saveCsv(await fetchCsv(), name)
+      onToast('CSV downloaded.')
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLoading(false)
     }
-  }, [storeId])
+  }
 
   const loadCustomers = useCallback(async (q: string) => {
     setSearching(true)
     try {
       setResults(await searchCustomers(q.trim()))
-    } catch {
+      setSearchNote(null)
+    } catch (e) {
       setResults([])
+      setSearchNote(
+        isForbidden(e)
+          ? permissionNote('Customer search', 'CustomerManage')
+          : `Customer search unavailable: ${e instanceof Error ? e.message : String(e)}`,
+      )
     } finally {
       setSearching(false)
     }
   }, [])
 
   const loadFinanceChargeSettings = useCallback(async () => {
+    if (!canReadDefaults) return
     try {
       const s: FinanceChargeSettings = await getFinanceChargeSettings()
       setFcRate(s.default_rate_pct_monthly ?? '')
@@ -153,50 +219,101 @@ export default function AccountsScreen({
       setFcMinBalance(s.min_balance ?? '')
       setFcMinAssessment(s.min_assessment ?? '')
       setFcDescription(s.description ?? '')
-    } catch {
-      // Settings are Admin-visible; a read failure leaves the form blank.
+    } catch (e) {
+      setDetailNote(
+        isForbidden(e)
+          ? permissionNote('Finance-charge store defaults', 'SyncIngest')
+          : `Finance-charge defaults unavailable: ${e instanceof Error ? e.message : String(e)}`,
+      )
     }
-  }, [])
+  }, [canReadDefaults])
 
-  const loadFinanceChargeJournal = useCallback(async (period: string) => {
-    try {
-      setFcJournal(await financeChargeJournal(period))
-    } catch {
-      setFcJournal([])
-    }
-  }, [])
+  const loadFinanceChargeJournal = useCallback(
+    async (period: string) => {
+      if (!canArView) return
+      try {
+        setFcJournal(await financeChargeJournal(period))
+      } catch (e) {
+        setFcJournal([])
+        setDetailNote(
+          isForbidden(e)
+            ? permissionNote('Finance-charge journal', 'ArView')
+            : `Finance-charge journal unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        )
+      }
+    },
+    [canArView],
+  )
 
   useEffect(() => {
     void loadAr()
     void loadCustomers('')
     void loadFinanceChargeSettings()
     void loadFinanceChargeJournal(new Date().toISOString().slice(0, 7))
-    void getPriceLevels().then(setLevels).catch(() => setLevels([]))
+    void getPriceLevels()
+      .then(setLevels)
+      .catch((e) => {
+        setLevels([])
+        setDetailNote(
+          isForbidden(e)
+            ? permissionNote('Price levels', 'PosCheckout')
+            : `Price levels unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        )
+      })
   }, [loadAr, loadCustomers, loadFinanceChargeSettings, loadFinanceChargeJournal])
 
-  const loadSummary = useCallback(async (id: string) => {
-    try {
-      setSummary(await getCustomerSummary(id))
-    } catch {
-      setSummary(null)
-    }
-  }, [])
+  const loadSummary = useCallback(
+    async (id: string) => {
+      if (!canArView) {
+        setSummary(null)
+        return
+      }
+      try {
+        setSummary(await getCustomerSummary(id))
+      } catch (e) {
+        setSummary(null)
+        setDetailNote(
+          isForbidden(e)
+            ? permissionNote('Account balance summary', 'ArView')
+            : `Account summary unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        )
+      }
+    },
+    [canArView],
+  )
 
   const loadJobs = useCallback(async (id: string) => {
     try {
       setJobs(await listCustomerJobs(id))
-    } catch {
+    } catch (e) {
       setJobs([])
+      setDetailNote(
+        isForbidden(e)
+          ? permissionNote('Customer jobs', 'CustomerManage')
+          : `Customer jobs unavailable: ${e instanceof Error ? e.message : String(e)}`,
+      )
     }
   }, [])
 
-  const loadStatements = useCallback(async (id: string) => {
-    try {
-      setStatements(await listStatements(id))
-    } catch {
-      setStatements([])
-    }
-  }, [])
+  const loadStatements = useCallback(
+    async (id: string) => {
+      if (!canArView) {
+        setStatements([])
+        return
+      }
+      try {
+        setStatements(await listStatements(id))
+      } catch (e) {
+        setStatements([])
+        setDetailNote(
+          isForbidden(e)
+            ? permissionNote('Statements', 'ArView')
+            : `Statements unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        )
+      }
+    },
+    [canArView],
+  )
 
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
 
@@ -466,7 +583,7 @@ export default function AccountsScreen({
     const period = stmtPreview.period_start.slice(0, 7)
     setEmailCompose({
       recipient: selected.email ?? '',
-      subject: `Statement ${period} — ${stmtPreview.account_number} — North Shore Decorating Centre`,
+      subject: `Statement ${period} — ${stmtPreview.account_number} — ${storeName}`,
       body: [
         `Statement for ${selected.company_name ?? selected.account_number} (${stmtPreview.account_number}), ${period}.`,
         `Opening balance: ${fmtMoney(stmtPreview.opening_balance)}`,
@@ -477,7 +594,7 @@ export default function AccountsScreen({
         '',
         'The statement PDF is attached.',
         '',
-        'Thank you for shopping at North Shore Decorating Centre.',
+        `Thank you for shopping at ${storeName}.`,
       ].join('\n'),
       customerId: selected.id,
       attachmentType: 'statement',
@@ -489,7 +606,7 @@ export default function AccountsScreen({
     if (!selected) return
     setEmailCompose({
       recipient: selected.email ?? '',
-      subject: `North Shore Decorating Centre — ${selected.account_number}`,
+      subject: `${storeName} — ${selected.account_number}`,
       body: '',
       customerId: selected.id,
       attachmentType: 'none',
@@ -535,6 +652,12 @@ export default function AccountsScreen({
         </div>
       )}
 
+      {!canArView ? (
+        <div className="screen-panel">
+          <h3>Receivables</h3>
+          <p className="screen-note">{arNote ?? permissionNote('Receivables aging and collections', 'ArView')}</p>
+        </div>
+      ) : (
       <div className="screen-panel">
         <div className="screen-tabs" role="tablist" aria-label="Receivables">
           <button
@@ -556,6 +679,21 @@ export default function AccountsScreen({
             Collections {collections ? `— ${collections.customers.length} account${collections.customers.length === 1 ? '' : 's'}` : ''}
           </button>
         </div>
+        {arTab === 'aging' && (
+          <div className="screen-form-row">
+            <button
+              type="button"
+              className="screen-btn"
+              disabled={!storeId || !aging}
+              onClick={() =>
+                storeId &&
+                void doDownloadCsv('ar-aging.csv', () => getArAgingCsv(storeId))
+              }
+            >
+              Download aging CSV
+            </button>
+          </div>
+        )}
         {loading && !aging ? (
           <p className="screen-empty">Loading…</p>
         ) : arTab === 'aging' ? (
@@ -613,7 +751,9 @@ export default function AccountsScreen({
             </tbody>
           </table>
         )}
+        {arNote && <p className="screen-note">{arNote}</p>}
       </div>
+      )}
 
       <div className="screen-split">
         <div className="screen-panel">
@@ -626,9 +766,10 @@ export default function AccountsScreen({
             aria-label="Search customers"
             onChange={(e) => void doSearch(e.target.value)}
           />
+          {searchNote && <p className="screen-note">{searchNote}</p>}
           {searching ? (
             <p className="screen-empty">Searching…</p>
-          ) : results.length === 0 ? (
+          ) : results.length === 0 && !searchNote ? (
             <p className="screen-empty">
               {query.trim() ? `No customers match “${query.trim()}”.` : 'No customers yet. Click “+ New customer” to add one.'}
             </p>
@@ -656,6 +797,7 @@ export default function AccountsScreen({
             <p className="screen-empty">Pick a customer from the list, or click “+ New customer”.</p>
           ) : (
             <>
+              {detailNote && <p className="screen-note">{detailNote}</p>}
               <p className="screen-meta">
                 {displayName(selected)} · <span className="mono">{selected.account_number}</span>
                 {selected.customer_type ? ` · ${selected.customer_type}` : ''}
@@ -666,7 +808,7 @@ export default function AccountsScreen({
               <dl className="screen-facts">
                 <div>
                   <dt>Balance</dt>
-                  <dd>{balance ? fmtMoney(balance) : '—'}</dd>
+                  <dd>{balance ? fmtMoney(balance) : canArView ? '—' : '— (needs ArView)'}</dd>
                 </div>
                 <div>
                   <dt>Credit limit</dt>
@@ -779,11 +921,14 @@ export default function AccountsScreen({
 
               <div className="screen-sub">
                 <h4>Apply payment</h4>
+                {!canArPayment && (
+                  <p className="screen-note">{permissionNote('Applying payments', 'ArPayment')}</p>
+                )}
                 <div className="screen-form-row">
                   <button
                     type="button"
                     className="screen-btn screen-btn-primary"
-                    disabled={busy || !summary || cmpDecimal(summary.balance.amount, '0') <= 0}
+                    disabled={!canArPayment || busy || !summary || cmpDecimal(summary.balance.amount, '0') <= 0}
                     onClick={() => setApplyPaymentOpen(true)}
                   >
                     Apply payment
@@ -890,6 +1035,13 @@ export default function AccountsScreen({
                 </p>
               </div>
 
+              {!canArView ? (
+                <div className="screen-sub">
+                  <h4>Statements &amp; finance charges</h4>
+                  <p className="screen-note">{permissionNote('Statements and finance charges', 'ArView')}</p>
+                </div>
+              ) : (
+              <>
               <div className="screen-sub">
                 <h4>Statements</h4>
                 <div className="screen-form-row">
@@ -906,7 +1058,7 @@ export default function AccountsScreen({
                       onChange={(e) => setStmtPeriod(e.target.value)}
                     />
                   </label>
-                  {userRole === 'Manager' || userRole === 'Admin' ? (
+                  {canStatementRun ? (
                     <button
                       type="button"
                       className="screen-btn screen-btn-primary"
@@ -1052,28 +1204,26 @@ export default function AccountsScreen({
                       onChange={(e) => setFcAsOf(e.target.value)}
                     />
                   </label>
-                  {userRole === 'Manager' || userRole === 'Admin' ? (
-                    <>
-                      <button
-                        type="button"
-                        className="screen-btn"
-                        disabled={fcRunning || !fcAsOf}
-                        onClick={() => void doPreviewFinanceCharges()}
-                      >
-                        {fcRunning ? 'Working…' : 'Preview'}
-                      </button>
-                      <button
-                        type="button"
-                        className="screen-btn screen-btn-primary"
-                        disabled={fcRunning || !fcAsOf}
-                        onClick={() => void doRunFinanceCharges()}
-                      >
-                        Run finance charges
-                      </button>
-                    </>
+                  <button
+                    type="button"
+                    className="screen-btn"
+                    disabled={fcRunning || !fcAsOf}
+                    onClick={() => void doPreviewFinanceCharges()}
+                  >
+                    {fcRunning ? 'Working…' : 'Preview'}
+                  </button>
+                  {canStatementRun ? (
+                    <button
+                      type="button"
+                      className="screen-btn screen-btn-primary"
+                      disabled={fcRunning || !fcAsOf}
+                      onClick={() => void doRunFinanceCharges()}
+                    >
+                      Run finance charges
+                    </button>
                   ) : (
                     <span className="screen-note">
-                      Finance-charge runs need a Manager or Admin sign-in.
+                      Finance-charge runs need ArStatementRun (Manager/Admin).
                     </span>
                   )}
                 </div>
@@ -1112,6 +1262,20 @@ export default function AccountsScreen({
                 {fcJournal.length > 0 && (
                   <>
                     <h4>Journal — {fcAsOf.slice(0, 7)}</h4>
+                    <div className="screen-form-row">
+                      <button
+                        type="button"
+                        className="screen-btn"
+                        onClick={() =>
+                          void doDownloadCsv(
+                            `finance-charge-journal-${fcAsOf.slice(0, 7)}.csv`,
+                            () => financeChargeJournalCsv(fcAsOf.slice(0, 7)),
+                          )
+                        }
+                      >
+                        Download journal CSV
+                      </button>
+                    </div>
                     <table className="screen-table">
                       <thead>
                         <tr>
@@ -1203,7 +1367,8 @@ export default function AccountsScreen({
                   <button
                     type="button"
                     className="screen-btn screen-btn-primary"
-                    disabled={busy}
+                    disabled={!isAdmin || busy}
+                    title={isAdmin ? undefined : 'Saving defaults needs an Admin (SystemAdmin)'}
                     onClick={() => void doSaveFinanceChargeSettings()}
                   >
                     Save defaults
@@ -1216,6 +1381,8 @@ export default function AccountsScreen({
                   Admin sign-in.
                 </p>
               </div>
+              </>
+              )}
             </>
           )}
         </div>
@@ -1250,6 +1417,7 @@ export default function AccountsScreen({
       )}
       {historyOpen && selected && (
         <HistoryModal
+          storeName={storeName}
           customer={selected}
           onReprint={(inv) => {
             setHistoryOpen(false)
@@ -1268,6 +1436,7 @@ export default function AccountsScreen({
       )}
       {invoice && (
         <InvoiceView
+          storeName={storeName}
           invoice={invoice.data}
           reprint={invoice.reprint}
           autoEmail={false}

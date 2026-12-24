@@ -100,7 +100,10 @@ async function http<T>(path: string, body?: unknown): Promise<T> {
       notifyUnauthorized()
       throw new UnauthorizedError()
     }
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   return json as T
 }
@@ -167,7 +170,10 @@ export async function downloadStatementPdf(
       throw new UnauthorizedError()
     }
     const json = await res.json().catch(() => null)
-    throw new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
   }
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)
@@ -248,6 +254,27 @@ export async function runFinanceCharges(
 /** Posted finance charges for a calendar month (`YYYY-MM`) — the journal. */
 export async function financeChargeJournal(period: string): Promise<FinanceChargeJournalEntry[]> {
   return http<FinanceChargeJournalEntry[]>(`/ar/finance-charges?period=${period}`)
+}
+
+/** Finance-charge journal CSV for a calendar month (`YYYY-MM`). */
+export async function financeChargeJournalCsv(period: string): Promise<string> {
+  const res = await fetch(
+    await apiUrl(`/ar/finance-charges?period=${encodeURIComponent(period)}&format=csv`),
+    { headers: { ...authHeaders() }, credentials: 'include' },
+  )
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSession()
+      notifyUnauthorized()
+      throw new UnauthorizedError()
+    }
+    const json = await res.json().catch(() => null)
+    throw Object.assign(
+      new Error(typeof json?.error === 'string' ? json.error : `HTTP ${res.status}`),
+      { status: res.status },
+    )
+  }
+  return res.text()
 }
 
 export async function getFinanceChargeSettings(): Promise<FinanceChargeSettings> {

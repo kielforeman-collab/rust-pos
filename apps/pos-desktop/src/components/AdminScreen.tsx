@@ -943,7 +943,7 @@ export default function AdminScreen({
                     <option value="mock">Mock (no live terminal)</option>
                     <option value="standalone">Standalone terminal</option>
                     <option value="stripe_terminal">Stripe Terminal</option>
-                    <option value="moneris">Moneris (not implemented — stub)</option>
+                    <option value="moneris">Moneris Go (Cloud) — needs RP_MONERIS_* env, not yet verified live</option>
                   </select>
                 </label>
               </div>

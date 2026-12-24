@@ -4,7 +4,7 @@
 // (roles holding ArPayment); cashiers can still create and edit
 // contact, address, pricing, tax-exempt, and counter rules.
 
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { createCustomer, getCustomerShipTo, listTaxExemptGroups, updateCustomer } from '../api'
 import type { CustomerInputPayload, CustomerSearchResult, PriceLevel, ShipToAddress, TaxExemptGroup } from '../types'
 
@@ -52,14 +52,39 @@ export default function CustomerFormModal({
   const [postalCode, setPostalCode] = useState(customer?.postal_code ?? '')
 
   // Saved ship-to (Wave 7 #26): loaded separately (it is not
-  // part of the customer row payload); blank clears it.
-  const [shipTo, setShipTo] = useState<ShipToAddress>({})
+  // part of the customer row payload); blank clears it. The
+  // load is async, so submitting before it lands used to send
+  // the initial blank object and wipe the saved ship-to.
+  // Guard: ship-to is only submitted once loaded or edited;
+  // until then the payload omits it (server leaves it
+  // untouched) and Save is disabled. A load failure surfaces
+  // and likewise never submits the blank.
+  const [shipTo, setShipToState] = useState<ShipToAddress>({})
+  const [shipToLoaded, setShipToLoaded] = useState(!customer)
+  const [shipToError, setShipToError] = useState<string | null>(null)
+  const shipToDirtyRef = useRef(false)
+  const setShipTo = (next: ShipToAddress) => {
+    shipToDirtyRef.current = true
+    setShipToState(next)
+  }
   useEffect(() => {
     if (!customer) return
     let cancelled = false
     void getCustomerShipTo(customer.id)
-      .then((saved) => { if (!cancelled && saved) setShipTo(saved) })
-      .catch(() => {})
+      .then((saved) => {
+        if (cancelled) return
+        // Don't clobber edits made while loading.
+        if (!shipToDirtyRef.current && saved) setShipToState(saved)
+        setShipToLoaded(true)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setShipToError(
+          `Saved ship-to could not be loaded (${e instanceof Error ? e.message : String(e)}). ` +
+            'Saving will leave the stored ship-to untouched unless you edit the fields below.',
+        )
+        setShipToLoaded(true)
+      })
     return () => { cancelled = true }
   }, [customer])
 
@@ -68,11 +93,18 @@ export default function CustomerFormModal({
   const [taxExemptExpires, setTaxExemptExpires] = useState(customer?.tax_exempt_expires ?? '')
   const [taxExemptGroupId, setTaxExemptGroupId] = useState(customer?.tax_exempt_group_id ?? '')
   const [taxExemptGroups, setTaxExemptGroups] = useState<TaxExemptGroup[]>([])
+  const [taxGroupsError, setTaxGroupsError] = useState<string | null>(null)
   useEffect(() => {
     let cancelled = false
     void listTaxExemptGroups(true)
       .then((groups) => { if (!cancelled) setTaxExemptGroups(groups) })
-      .catch(() => {})
+      .catch((e) => {
+        if (cancelled) return
+        setTaxGroupsError(
+          `Tax-exempt groups could not be loaded (${e instanceof Error ? e.message : String(e)}). ` +
+            'The current group selection is kept as-is.',
+        )
+      })
     return () => { cancelled = true }
   }, [])
   const [requirePo, setRequirePo] = useState(customer?.require_po_number ?? false)
@@ -96,6 +128,10 @@ export default function CustomerFormModal({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
+    if (!shipToLoaded && !shipToDirtyRef.current) {
+      setError('Saved ship-to is still loading — wait a moment before saving.')
+      return
+    }
     if (!companyName.trim() && !firstName.trim() && !lastName.trim()) {
       setError('Enter a company name or a first/last name.')
       return
@@ -120,7 +156,9 @@ export default function CustomerFormModal({
       province: province.trim() || null,
       postal_code: postalCode.trim() || null,
       notes: notes.trim() || null,
-      ship_to: shipTo,
+      // Omit until loaded/edited so an unloaded blank never
+      // wipes the stored ship-to (server: absent = untouched).
+      ship_to: shipToLoaded || shipToDirtyRef.current ? shipTo : undefined,
       price_level_id: priceLevelId || null,
       tax_exempt_cert: taxExemptCert.trim() || null,
       tax_exempt_expires: taxExemptExpires.trim() || null,
@@ -331,6 +369,8 @@ export default function CustomerFormModal({
               slips print this; invoices and the account keep the billing address.
               Leave blank for none.
             </p>
+            {!shipToLoaded && <p className="hint">Loading saved ship-to…</p>}
+            {shipToError && <p className="screen-note" role="alert">{shipToError}</p>}
             <div className="screen-form-row">
               <label>
                 Ship-to name
@@ -415,6 +455,10 @@ export default function CustomerFormModal({
                   onChange={(e) => setTaxExemptGroupId(e.target.value)}
                 >
                   <option value="">No group</option>
+                  {taxExemptGroupId &&
+                    !taxExemptGroups.some((g) => g.id === taxExemptGroupId) && (
+                      <option value={taxExemptGroupId}>Current group (not loaded)</option>
+                    )}
                   {taxExemptGroups.map((g) => (
                     <option key={g.id} value={g.id} disabled={!g.active && g.id !== taxExemptGroupId}>
                       {g.name} ({g.cert_number}{g.expires_on ? `, exp. ${g.expires_on}` : ''}){g.active ? '' : ' — retired'}
@@ -433,6 +477,7 @@ export default function CustomerFormModal({
                 />
               </label>
             </div>
+            {taxGroupsError && <p className="screen-note" role="alert">{taxGroupsError}</p>}
             <p className="screen-note">
               A customer certificate above overrides the group certificate;
               leave it blank to inherit the group&apos;s. Expired
@@ -568,8 +613,12 @@ export default function CustomerFormModal({
             <button type="button" onClick={onClose} disabled={busy}>
               Cancel
             </button>
-            <button type="submit" className="complete-btn" disabled={busy}>
-              {busy ? 'Saving…' : isEdit ? 'Save changes' : 'Create customer'}
+            <button
+              type="submit"
+              className="complete-btn"
+              disabled={busy || (!shipToLoaded && !shipToDirtyRef.current)}
+            >
+              {busy ? 'Saving…' : !shipToLoaded ? 'Loading ship-to…' : isEdit ? 'Save changes' : 'Create customer'}
             </button>
           </div>
         </form>

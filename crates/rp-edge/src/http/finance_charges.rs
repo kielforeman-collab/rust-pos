@@ -37,7 +37,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::str::FromStr;
 
-use super::{HandlerResult, err_response};
+use super::{ErrorResponse, HandlerResult, err_response, json_or_csv};
 use crate::ar::{FinanceChargeJournalEntry, FinanceChargePreview, FinanceChargeRunSummary};
 use crate::edge::Edge;
 use crate::error::EdgeError;
@@ -58,6 +58,7 @@ pub struct RunFinanceChargesRequest {
 pub struct FinanceChargeQuery {
     pub as_of: Option<String>,
     pub period: Option<String>,
+    pub format: Option<String>,
 }
 
 fn parse_as_of(as_of: &str) -> Result<NaiveDate, EdgeError> {
@@ -130,20 +131,49 @@ pub(super) async fn preview_finance_charges(
         .map_err(err_response)
 }
 
+/// Finance-charge journal as CSV with a `TOTAL` row.
+fn render_finance_charge_journal_csv(entries: &[FinanceChargeJournalEntry]) -> String {
+    let mut out = String::from(
+        "entry_id,customer_id,account_number,amount,assessed_on,period_start,period_end\n",
+    );
+    let mut total = Decimal::ZERO;
+    for entry in entries {
+        total += entry.amount.amount();
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            entry.entry_id,
+            entry.customer_id,
+            rp_reports::csv_field(&entry.account_number),
+            entry.amount.amount(),
+            entry.assessed_on,
+            entry.period_start,
+            entry.period_end,
+        ));
+    }
+    out.push_str(&format!(",TOTAL,,{total},,,\n"));
+    out
+}
+
 pub(super) async fn finance_charge_journal(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<FinanceChargeQuery>,
-) -> HandlerResult<Vec<FinanceChargeJournalEntry>> {
+) -> Result<axum::response::Response, (axum::http::StatusCode, Json<ErrorResponse>)> {
     let period = query.period.as_deref().ok_or_else(|| {
         err_response(EdgeError::InvalidInput(
             "period is required (YYYY-MM)".to_string(),
         ))
     })?;
     let (period_start, period_end) = parse_period(period).map_err(err_response)?;
-    edge.finance_charge_journal(period_start, period_end)
+    let entries = edge
+        .finance_charge_journal(period_start, period_end)
         .await
-        .map(Json)
-        .map_err(err_response)
+        .map_err(err_response)?;
+    json_or_csv(
+        query.format.as_deref(),
+        &entries,
+        format!("finance-charges-{period}.csv"),
+        render_finance_charge_journal_csv(&entries),
+    )
 }
 
 /// The effective policy for a run: the saved store settings with

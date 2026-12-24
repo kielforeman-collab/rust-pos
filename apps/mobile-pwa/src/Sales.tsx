@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createActivity, getKpis, listActivities, recordQuote } from './api'
-import { DEMO_CATALOG } from './catalog'
-import type { CrmActivity, MobileKpis, SaleLineInput } from './types'
-import { fmtMoney } from './types'
-
-// Demo portal contractor from apps/phase5-seed-demo.sql.
-export const DEMO_CUSTOMER_ID = '00000000-0000-7000-8000-000000000101'
+import { discountedUnitPrice, isValidDiscountPct } from './catalog'
+import { CustomerPicker, ProductPicker } from './pickers'
+import type {
+  CrmActivity,
+  CustomerSearchResult,
+  MobileKpis,
+  ProductSearchResult,
+  SaleLineInput,
+} from './types'
+import { fmtMoney, money } from './types'
 
 function useNotice() {
   const [msg, setMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
@@ -16,12 +20,18 @@ function useNotice() {
   return { show, node }
 }
 
-export default function Sales({ storeId }: { storeId: string }) {
+export default function Sales({
+  storeId,
+  currency,
+}: {
+  storeId: string
+  currency: string
+}) {
   return (
     <div>
       <Kpis storeId={storeId} />
       <Activities />
-      <QuoteBuilder />
+      <QuoteBuilder currency={currency} />
     </div>
   )
 }
@@ -93,7 +103,7 @@ const ACTIVITY_TYPES = ['call', 'visit', 'email', 'note', 'follow_up']
 
 function Activities() {
   const [activities, setActivities] = useState<CrmActivity[]>([])
-  const [customerId, setCustomerId] = useState(DEMO_CUSTOMER_ID)
+  const [customer, setCustomer] = useState<CustomerSearchResult | null>(null)
   const [type, setType] = useState('call')
   const [subject, setSubject] = useState('')
   const [notes, setNotes] = useState('')
@@ -103,12 +113,12 @@ function Activities() {
   const refresh = useCallback(async () => {
     try {
       setActivities(
-        await listActivities(customerId.trim() ? { customer_id: customerId.trim() } : undefined),
+        await listActivities(customer ? { customer_id: customer.id } : undefined),
       )
     } catch (err) {
       show('error', err instanceof Error ? err.message : String(err))
     }
-  }, [customerId, show])
+  }, [customer, show])
 
   useEffect(() => {
     void refresh()
@@ -122,7 +132,7 @@ function Activities() {
     setBusy(true)
     try {
       const res = await createActivity({
-        customer_id: customerId.trim() || null,
+        customer_id: customer?.id ?? null,
         activity_type: type,
         subject: subject.trim(),
         notes: notes.trim() || null,
@@ -146,15 +156,12 @@ function Activities() {
     <section className="card">
       <h2>CRM Activities</h2>
       {node}
-      <label className="field">
-        Customer id
-        <input
-          type="text"
-          value={customerId}
-          onChange={(e) => setCustomerId(e.target.value)}
-          placeholder="customer UUID (blank = all)"
-        />
-      </label>
+      <CustomerPicker
+        label="Customer"
+        value={customer}
+        onChange={setCustomer}
+        noneLabel="all customers"
+      />
       {activities.length === 0 ? (
         <p className="muted">No activities for this customer yet.</p>
       ) : (
@@ -198,20 +205,22 @@ function Activities() {
 }
 
 interface QuoteLine {
-  product_id: string
+  product: ProductSearchResult | null
   qty: string
+  /** Manual discount percent (decimal string); '' = none. */
+  discountPct: string
 }
 
-function QuoteBuilder() {
-  const [customerId, setCustomerId] = useState(DEMO_CUSTOMER_ID)
+function QuoteBuilder({ currency }: { currency: string }) {
+  const [customer, setCustomer] = useState<CustomerSearchResult | null>(null)
   const [poNumber, setPoNumber] = useState('')
-  const [lines, setLines] = useState<QuoteLine[]>([{ product_id: DEMO_CATALOG[0].product_id, qty: '1' }])
+  const [lines, setLines] = useState<QuoteLine[]>([{ product: null, qty: '1', discountPct: '' }])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<string | null>(null)
   const { show, node } = useNotice()
 
   function addLine() {
-    setLines((ls) => [...ls, { product_id: DEMO_CATALOG[0].product_id, qty: '1' }])
+    setLines((ls) => [...ls, { product: null, qty: '1', discountPct: '' }])
   }
 
   function updateLine(i: number, patch: Partial<QuoteLine>) {
@@ -225,28 +234,39 @@ function QuoteBuilder() {
   async function submit() {
     const saleLines: SaleLineInput[] = []
     for (const l of lines) {
-      const product = DEMO_CATALOG.find((p) => p.product_id === l.product_id)!
       const qty = l.qty.trim()
-      if (!qty || Number(qty) <= 0) continue
+      if (!l.product || !qty || Number(qty) <= 0) continue
+      const pct = l.discountPct.trim()
+      if (pct && !isValidDiscountPct(pct)) {
+        show('error', `Discount for ${l.product.sku} must be above 0% and below 100%.`)
+        return
+      }
+      const discounted = pct ? discountedUnitPrice(l.product.list_price, pct) : l.product.list_price
       saleLines.push({
-        product_id: product.product_id,
-        sku: product.sku,
-        description: product.description,
+        product_id: l.product.product_id,
+        sku: l.product.sku,
+        description: l.product.name,
         qty,
-        uom: product.uom,
-        unit_price: { amount: product.unit_price, currency: 'Usd' },
-        unit_cost: { amount: product.unit_cost, currency: 'Usd' },
+        uom: l.product.base_uom,
+        unit_price: money(discounted, currency),
+        unit_cost: money(l.product.standard_cost, currency),
+        // Audit fields: null when no manual discount, so a
+        // discounted mobile quote records the same price
+        // exception a till sale would.
+        list_unit_price: pct ? money(l.product.list_price, currency) : null,
+        manual_discount_pct: pct || null,
+        prompt_answers: [],
       })
     }
     if (!saleLines.length) {
-      show('error', 'Add at least one line with a positive quantity.')
+      show('error', 'Pick a product and a positive quantity on at least one line.')
       return
     }
     setBusy(true)
     setResult(null)
     try {
       const res = await recordQuote({
-        customer_id: customerId.trim() || null,
+        customer_id: customer?.id ?? null,
         job_id: null,
         lines: saleLines,
         tenders: [],
@@ -269,43 +289,65 @@ function QuoteBuilder() {
       <h2>New Quote</h2>
       {node}
       {result && <div className="ok">{result}</div>}
-      <label className="field">
-        Customer id
-        <input type="text" value={customerId} onChange={(e) => setCustomerId(e.target.value)} />
-      </label>
+      <CustomerPicker
+        label="Customer"
+        value={customer}
+        onChange={setCustomer}
+        noneLabel="walk-in / none"
+      />
       <label className="field">
         PO number (optional)
         <input type="text" value={poNumber} onChange={(e) => setPoNumber(e.target.value)} />
       </label>
       {lines.map((l, i) => (
-        <div className="row" key={i} style={{ marginBottom: 8 }}>
-          <select
-            value={l.product_id}
-            onChange={(e) => updateLine(i, { product_id: e.target.value })}
-            aria-label={`Quote line ${i + 1} product`}
-            style={{ flex: 1, minHeight: 44 }}
-          >
-            {DEMO_CATALOG.map((p) => (
-              <option key={p.product_id} value={p.product_id}>
-                {p.sku} — {p.description} (${Number(p.unit_price).toFixed(2)})
-              </option>
-            ))}
-          </select>
-          <input
-            type="number"
-            min="0"
-            step="any"
-            inputMode="decimal"
-            placeholder="Qty"
-            style={{ width: 80, minHeight: 44 }}
-            value={l.qty}
-            onChange={(e) => updateLine(i, { qty: e.target.value })}
-            aria-label={`Quote line ${i + 1} quantity`}
+        <div key={i} style={{ marginBottom: 12 }}>
+          <ProductPicker
+            label={`Line ${i + 1} product`}
+            value={l.product}
+            currency={currency}
+            onChange={(product) => updateLine(i, { product })}
           />
-          {lines.length > 1 && (
-            <button className="btn secondary small" onClick={() => removeLine(i)} aria-label={`Remove line ${i + 1}`}>
-              ✕
-            </button>
+          <div className="row">
+            <label className="field" style={{ flex: 1 }}>
+              Qty
+              <input
+                type="number"
+                min="0"
+                step="any"
+                inputMode="decimal"
+                placeholder="Qty"
+                value={l.qty}
+                onChange={(e) => updateLine(i, { qty: e.target.value })}
+                aria-label={`Quote line ${i + 1} quantity`}
+              />
+            </label>
+            <label className="field" style={{ flex: 1 }}>
+              Discount % (optional)
+              <input
+                type="number"
+                min="0"
+                max="99"
+                step="any"
+                inputMode="decimal"
+                placeholder="0"
+                value={l.discountPct}
+                onChange={(e) => updateLine(i, { discountPct: e.target.value })}
+                aria-label={`Quote line ${i + 1} manual discount percent`}
+              />
+            </label>
+            {lines.length > 1 && (
+              <button className="btn secondary small" onClick={() => removeLine(i)} aria-label={`Remove line ${i + 1}`}>
+                ✕
+              </button>
+            )}
+          </div>
+          {l.product && (
+            <p className="muted">
+              {l.product.sku}: list {fmtMoney(money(l.product.list_price, currency))}
+              {l.discountPct.trim() && isValidDiscountPct(l.discountPct)
+                ? ` → ${fmtMoney(money(discountedUnitPrice(l.product.list_price, l.discountPct), currency))} after ${l.discountPct.trim()}% off`
+                : ''}
+            </p>
           )}
         </div>
       ))}
@@ -319,7 +361,7 @@ function QuoteBuilder() {
       </div>
       <p className="muted">
         Quotes are open transactions (no tender, no outbox entry) — they show up in the
-        open-quotes KPI once recorded.
+        open-quotes KPI once recorded. Prices are in {currency}.
       </p>
     </section>
   )

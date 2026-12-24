@@ -127,6 +127,11 @@ export default function DashboardsScreen({
       {view === 'sales' && (
         <div className="screen-panel">
           <h3>Sales — {start} to {end}</h3>
+          {(agg || kpi) && (
+            <p className="screen-meta">
+              Days are store-local ({agg?.timezone ?? kpi?.timezone}).
+            </p>
+          )}
           {!hasSales ? (
             <p className="screen-empty">No sales in this period.</p>
           ) : (
@@ -147,7 +152,7 @@ export default function DashboardsScreen({
                   </>
                 )}
               </dl>
-              <h4>Daily sales</h4>
+              <h4>Daily sales{agg ? ` (${agg.timezone})` : ''}</h4>
               {!agg || agg.daily.length === 0 ? (
                 <p className="screen-empty">No daily sales in this period.</p>
               ) : (

@@ -608,11 +608,18 @@ table.sheet-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .formula-row { display: grid; grid-template-columns: 1fr 80px 24px 56px 40px; gap: 8px; align-items: center; font-size: 0.9rem; }
 .formula-row input { min-height: 2rem; padding: 4px 8px; text-align: right; }
 
-/* --- Print: sheet only, letter --- */
+/* --- Print, letter ---
+   Three print targets:
+   1. Invoice / label sheet open: sheet only (as before).
+   2. A .print-area panel (fulfilment packing slip): that panel
+      only — previously this printed a blank page because rule
+      1 hid everything unconditionally.
+   3. Otherwise (Reports/Dashboards/any screen): the screen
+      content, minus chrome and controls, panels unclipped. */
 @page { size: letter; margin: 0.5in; }
 @media print {
   body { background: #fff !important; }
-  body * { visibility: hidden; }
+  body:has(#invoice-sheet) *, body:has(#label-sheet) * { visibility: hidden; }
   #invoice-sheet, #invoice-sheet * { visibility: visible; }
   #invoice-sheet { position: absolute; inset: 0; max-height: none; max-width: none; aspect-ratio: auto; border: none; overflow: visible; }
   #label-sheet, #label-sheet * { visibility: visible; }
@@ -628,6 +635,29 @@ table.sheet-table { width: 100%; border-collapse: collapse; font-size: 12px; }
   .modal-overlay { position: static; padding: 0; background: none; overflow: visible; }
   .invoice-modal { max-width: none; border: none; box-shadow: none; padding: 0; }
   .modal-head, .modal-foot { display: none !important; }
+
+  /* Packing slip (.print-area): only that panel prints. */
+  body:has(.print-area):not(:has(#invoice-sheet)):not(:has(#label-sheet)) * { visibility: hidden; }
+  .print-area, .print-area * { visibility: visible; }
+  .print-area { position: absolute; inset: 0; border: none; color: #000; background: #fff; }
+
+  /* Screen/report printing: drop app chrome + controls, let
+     panels and tables flow over pages instead of clipping at
+     the viewport-height scroll box. */
+  .topbar, .sidebar, .fnbar, .screen-actions, .screen-tabs,
+  .print-hidden { display: none !important; }
+  .app, .main { display: block !important; }
+  .screen {
+    max-height: none !important; overflow: visible !important;
+    border: none; color: #000; background: #fff;
+  }
+  .screen-panel { break-inside: avoid; border-color: #999; }
+  .screen-table { color: #000; }
+  .screen-table th, .screen-table td { border-bottom-color: #bbb; }
+  .screen-scroll-pane { max-height: none !important; overflow: visible !important; }
+  button, input, select, textarea { display: none !important; }
+  /* Inputs that carry report values stay readable as text. */
+  .screen input, .screen select, .screen textarea { display: none !important; }
 }
 
 /* --- Responsive --- */

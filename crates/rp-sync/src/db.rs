@@ -508,6 +508,17 @@ impl DbHq {
                     .await
                     .map_err(db_err)?;
             }
+            // Return -> original sale link (migration `0041`):
+            // stamp it when the payload carries one, same
+            // idempotent backfill rule as the return reason
+            // above. No FK on the column, so an original sale
+            // that has not synced yet cannot block ingest; HQ
+            // can then net repeat returns against the original.
+            if let Some(original_id) = payload_opt_uuid(&entry.payload, "original_transaction_id") {
+                rp_db::set_transaction_original_transaction(&mut **tx, candidate.id, original_id)
+                    .await
+                    .map_err(db_err)?;
+            }
             // Fulfilment + temp ship-to (Wave 7 #21/#26): stamp
             // when the payload carries them, same idempotent
             // backfill rule as the return reason above. Older

@@ -461,18 +461,196 @@ export interface CatalogImportResponse {
 // --- Reports & BI (Phase 2 + Phase 6) --------------------------------------
 
 export interface DailyUsageReport {
-  date: string
   store_id: string
-  tint_count?: number
-  sales_total?: Money
-  [key: string]: unknown
+  org_id: string
+  date: string
+  currency: 'Usd' | 'Cad'
+  /** IANA timezone the date was bucketed by (store-local day). */
+  timezone: string
+  formulas_recorded: number
+  per_color: { color_code: string; color_name: string; tints: number }[]
+  colorant_used: {
+    colorant_id: string | null
+    code: string
+    name: string
+    fl_oz: string
+    cost: Money
+  }[]
+  total_tint_cost: Money
+  sales: {
+    sale_count: number
+    return_count: number
+    subtotal: Money
+    tax_total: Money
+    eco_fee_total: Money
+    pos_fee_total: Money
+    grand_total: Money
+  }
 }
 
 export interface LowStockReport {
-  date: string
   store_id: string
-  low_products?: unknown[]
-  [key: string]: unknown
+  date: string
+  products: {
+    product_id: string
+    description: string
+    on_hand: string
+    min_level: string
+    shortfall: string
+    suggested_order_qty: string
+  }[]
+  /** Draft PO suggestions only — nothing ordered or persisted. */
+  suggested_purchase_orders: {
+    id: string
+    po_number: string
+    vendor_id: string
+    store_id: string
+    status: string
+    lines: {
+      line_no: number
+      product_id: string
+      vendor_sku: string
+      description: string
+      qty: string
+      uom: string
+      unit_cost: string
+    }[]
+    created_at: string
+  }[]
+}
+
+// --- Standard reports -------------------------------------------------------
+// Sales breakdown / gross margin / returns by reason / open
+// layaway-hold-quote aging / shrinkage. Periods are store-local
+// days; `timezone` names the zone actually used. Amounts are
+// exact decimal strings / Money; margin_pct is null at zero
+// revenue (never an invented percent).
+
+export type SalesDimension = 'department' | 'vendor' | 'clerk' | 'category'
+
+export interface SalesBreakdownRow {
+  key: string
+  label: string
+  transaction_count: number
+  line_count: number
+  qty: string
+  revenue: Money
+  cogs: Money
+  margin: Money
+  margin_pct: string | null
+}
+
+export interface SalesBreakdownReport {
+  org_id: string
+  store_id: string
+  from: string
+  to: string
+  timezone: string
+  dimension: SalesDimension
+  rows: SalesBreakdownRow[]
+  total: SalesBreakdownRow
+}
+
+export type GrossMarginReport = SalesBreakdownReport
+
+export interface ReturnsByReasonRow {
+  reason_code_id: string | null
+  reason_code: string
+  reason_name: string
+  clerk_id: string | null
+  clerk_name: string
+  return_count: number
+  qty: string
+  amount: Money
+  grand_amount: Money
+}
+
+export interface ReturnsByReasonReport {
+  org_id: string
+  store_id: string
+  from: string
+  to: string
+  timezone: string
+  rows: ReturnsByReasonRow[]
+  total: ReturnsByReasonRow
+}
+
+export interface OpenDocumentRow {
+  kind: 'layaway' | 'quote' | 'hold' | string
+  id: string
+  doc_number: string
+  customer_id: string | null
+  customer_name: string
+  created_at: string
+  age_days: number
+  bucket: string
+  total: Money
+  /** Holds only: parked lines at parked prices, pre-tax. */
+  total_is_estimate: boolean
+  deposits_applied: Money
+  balance_owing: Money
+  expiry: string | null
+}
+
+export interface OpenDocumentsAgingReport {
+  org_id: string
+  store_id: string
+  as_of: string
+  timezone: string
+  rows: OpenDocumentRow[]
+  buckets: { bucket: string; count: number; balance_owing: Money }[]
+  total_count: number
+  total_balance_owing: Money
+}
+
+export interface ShrinkageRow {
+  store_id: string
+  store_code: string
+  reason_type: string
+  reason: string
+  entry_count: number
+  qty_delta: string
+  value_at_cost: Money
+}
+
+export interface ShrinkageReport {
+  org_id: string
+  /** Null is every store (bucketed UTC, labelled as such). */
+  store_id: string | null
+  from: string
+  to: string
+  timezone: string
+  rows: ShrinkageRow[]
+  total: ShrinkageRow
+}
+
+/** Mid-shift X read: non-resetting, no state change. */
+export interface XReport {
+  till_id: string
+  store_id: string
+  cashier_id: string
+  status: string
+  opened_at: string
+  generated_at: string
+  opening_float: Money
+  sale_count: number
+  subtotal: Money
+  tax_total: Money
+  eco_fee_total: Money
+  pos_fee_total: Money
+  gross_sales: Money
+  tenders: { tender: string; count: number; total: Money }[]
+  return_count: number
+  return_total: Money
+  return_tax_total: Money
+  cash_returns: Money
+  void_count: number
+  void_total: Money
+  payout_count: number
+  total_payouts: Money
+  total_petty_cash_in: Money
+  total_petty_cash_out: Money
+  expected_cash: Money
 }
 
 export interface EcoJurisdictionRow {
@@ -720,6 +898,8 @@ export interface SalesReports {
   from: string
   to: string
   months: number
+  /** IANA timezone hours/dates were bucketed by (store-local). */
+  timezone: string
   by_rep: SalesByRepRow[]
   by_hour: SalesByHourRow[]
   top_customers: TopCustomerSalesRow[]
