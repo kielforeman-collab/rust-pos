@@ -1327,7 +1327,6 @@ export default function App() {
           setActiveNav(name)
           document.documentElement.classList.remove('nav-open')
         }}
-        onChangeLocation={() => say('Change location is unavailable — this build serves a single store.')}
         onSwitchOperator={() => setSwitching(true)}
         onSignOut={() => void doLogout()}
       />
@@ -1372,7 +1371,7 @@ export default function App() {
           <CommissionScreen onToast={say} />
         ) : activeNav === 'Sync' ? (
           <SyncScreen userRole={session.user.role} onSyncUpdated={setSync} onToast={say} />
-        ) : activeNav === 'Admin' ? (
+        ) : activeNav === 'Settings' ? (
           <AdminScreen
             currentUserId={session.user.id}
             userRole={session.user.role}
@@ -1384,6 +1383,17 @@ export default function App() {
               setStoreCurrency(store.currency)
             }}
             onToast={say}
+            provider={provider}
+            providerSwitchable={providerSwitchable}
+            onProvider={(name) => void doSwitchProvider(name)}
+            onSyncUpdated={setSync}
+            themes={theme.allThemes}
+            themeId={theme.themeId}
+            themeNote={theme.themeDef.note}
+            liveMonitors={theme.liveMonitors}
+            onSetTheme={theme.setTheme}
+            onToggleLiveMonitors={theme.setLiveMonitors}
+            onAddCustomTheme={theme.addCustomTheme}
           />
         ) : (
           <>
@@ -1655,7 +1665,6 @@ export default function App() {
             onSync={() => void doSync()}
             provider={provider}
             providerSwitchable={providerSwitchable}
-            onProvider={(name) => void doSwitchProvider(name)}
             zReport={zReport}
             saleEmpty={lines.length === 0}
           />

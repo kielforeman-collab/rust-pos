@@ -61,7 +61,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   grid-template-columns: 208px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas: 'top top' 'side main' 'side fnbar';
-  min-height: 100vh;
+  height: 100dvh;
 }
 .app-login { display: block; max-width: 1200px; margin: 0 auto; padding: 12px 16px 32px; }
 .topbar { grid-area: top; }
@@ -926,3 +926,140 @@ kbd { background: #eee; border: 1px solid #999; border-radius: 3px; padding: 0 5
 @media print {
   .print-hidden { display: none !important; }
 }
+
+/* =====================================================================
+   UI overhaul Phase 1 — no-scroll shell + layout system.
+   Target: HP 1920x1080 (also fits 1366x768). The page never scrolls;
+   only long lists / table regions scroll internally. Fixed header,
+   sidebar, fn-bar and screen heads; compact multi-column forms.
+   Theme tokens only — all 5 themes + custom keep working.
+   ===================================================================== */
+:root {
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  --field-h: 32px; --radius: 8px; --modal-s: 560px; --modal-m: 680px; --modal-l: 900px;
+}
+html, body, #root { height: 100%; }
+body { overflow: hidden; }
+.app { height: 100dvh; min-height: 0; overflow: hidden; }
+.topbar, .fnbar { flex: none; }
+.sidebar { min-height: 0; overflow-y: auto; }
+.main { min-height: 0; min-width: 0; overflow: hidden; align-items: stretch; }
+.register { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+.register .ticket-wrap { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.till-aside { min-height: 0; overflow-y: auto; }
+
+/* Screens: fixed head, body region flexes, lists scroll internally.
+   Direct panel/split children become the scroll region so unmigrated
+   screens still never scroll the page or clip content. */
+.screen {
+  height: 100%; max-height: none; min-height: 0; overflow: hidden;
+  gap: var(--sp-2); padding: var(--sp-3);
+}
+.screen > * { flex: none; min-height: 0; min-width: 0; }
+.screen-head { flex: none; }
+.screen-head h2 { font-size: 1.25rem; }
+.screen-head h3 { flex: 1; }
+.screen-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-2); }
+.screen > .screen-panel, .screen > .screen-split, .screen > form {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+}
+.screen-split { align-items: stretch; min-height: 0; }
+.screen-split > .screen-panel { min-height: 0; overflow-y: auto; }
+.screen-split > .screen-panel:last-child { position: static; max-height: none; }
+.screen-scroll-pane, .list-region { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+.screen-panel { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); border-radius: var(--radius); }
+.screen-panel > * { min-width: 0; }
+.screen-panel h3 { font-size: 1.05rem; margin: 0; }
+.screen-panel h4, .card > h3, .card > h4 {
+  font-size: 0.85rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--ink-2); margin: 0;
+}
+.hint { color: var(--ink-3); font-size: 0.9rem; margin: 0; }
+.screen-tabs { flex-wrap: wrap; margin-bottom: 0; }
+.screen-table thead th {
+  position: sticky; top: 0; z-index: 1; background: var(--panel-2);
+}
+.screen-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--panel-2) 55%, transparent); }
+.screen-table .num, .num { text-align: right; font-variant-numeric: tabular-nums; }
+.screen-table--fixed { table-layout: fixed; }
+
+/* Form rows: equal columns that actually align (was flex 180-320px). */
+.screen-form-row { gap: var(--sp-2); margin-bottom: 0; align-items: end; }
+.screen-form-row label { flex: 1 1 0; min-width: 130px; max-width: none; gap: 2px; font-size: 0.8rem; }
+.screen-form-row label:has(> input[type="checkbox"]) { flex: 0 1 auto; min-width: 0; }
+.screen-input { min-height: var(--field-h); height: var(--field-h); padding: 4px 8px; font-size: 0.92rem; }
+textarea.screen-input { height: auto; min-height: var(--field-h); }
+:root[data-theme="lcars"] .screen-input { height: 28px; }
+
+/* 12-column form grid for migrated forms (Customer, Settings). */
+.form-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--sp-2); align-items: end; }
+.form-grid .f { display: flex; flex-direction: column; gap: 2px; font-size: 0.8rem; color: var(--ink-3); min-width: 0; }
+.form-grid .f .screen-input { width: 100%; }
+.span-1{grid-column:span 1}.span-2{grid-column:span 2}.span-3{grid-column:span 3}
+.span-4{grid-column:span 4}.span-5{grid-column:span 5}.span-6{grid-column:span 6}
+.span-7{grid-column:span 7}.span-8{grid-column:span 8}.span-9{grid-column:span 9}
+.span-10{grid-column:span 10}.span-11{grid-column:span 11}.span-12{grid-column:span 12}
+.f-check { flex-direction: row !important; align-items: center; gap: 6px; min-height: var(--field-h); font-size: 0.88rem; color: var(--ink-2); }
+.f-check input { min-height: 0; width: 16px; height: 16px; flex: none; }
+.card {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0;
+}
+.stack { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; min-height: 0; }
+
+/* Button hierarchy (aliases of screen-btn + danger). */
+.btn, .btn-primary, .btn-danger, .btn-ghost {
+  min-height: var(--field-h); padding: 4px 14px; border: 1px solid var(--line-strong);
+  background: var(--panel-2); color: var(--ink); border-radius: var(--pill);
+  font: inherit; font-size: 0.9rem; cursor: pointer; white-space: nowrap;
+}
+.btn-primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 700; }
+.btn-danger, .screen-btn-danger { background: transparent; color: var(--bad); border-color: var(--bad); font-weight: 700; }
+.btn-ghost { background: transparent; }
+.btn-lg { min-height: 40px; padding: 6px 18px; font-size: 0.95rem; }
+
+/* Modals: fixed head/foot, body is last-resort scroll only. */
+.modal-overlay { align-items: center; padding: var(--sp-3); overflow: hidden; }
+.modal { max-height: calc(100dvh - 24px); display: flex; flex-direction: column; }
+.modal-head, .modal-foot { flex: none; }
+.modal-foot { margin-top: var(--sp-3); }
+.modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.payment-modal { max-width: var(--modal-s); }
+.tint-modal { max-width: var(--modal-m); }
+.history-modal, .invoice-modal { max-width: var(--modal-l); }
+
+/* Customer form exemplar: wide two-column cards, fits 1366x768. */
+.customer-modal { width: min(1240px, 96vw); max-width: min(1240px, 96vw); padding: var(--sp-3); }
+.customer-form { display: flex; flex-direction: column; min-height: 0; }
+.customer-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-2); align-items: start; }
+.customer-modal .modal-head { margin-bottom: var(--sp-2); }
+.customer-modal textarea.screen-input { resize: none; }
+@media (max-width: 900px) { .customer-cols { grid-template-columns: minmax(0, 1fr); } }
+
+/* Settings: left rail + section body. */
+.settings-layout { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: var(--sp-3); }
+.settings-rail { display: flex; flex-direction: column; gap: var(--sp-2); min-height: 0; }
+.settings-search { flex: none; }
+.settings-nav { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; min-height: 0; }
+.settings-nav button {
+  text-align: left; min-height: 34px; padding: 6px 12px; border: 1px solid transparent;
+  background: transparent; color: var(--ink); border-radius: var(--pill); font: inherit; font-size: 0.92rem;
+}
+.settings-nav button:hover { background: var(--panel-2); }
+.settings-nav button.active { background: var(--line-strong); color: var(--panel); font-weight: 600; }
+:root[data-theme="lcars"] .settings-nav button.active { background: #fff; color: #000; }
+.settings-body { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-2); padding-right: 2px; }
+.settings-body > .screen-panel, .settings-body > .screen-split { flex: none; overflow: visible; }
+.settings-body .screen { height: auto; overflow: visible; border: none; padding: 0; background: transparent; }
+@media (max-width: 900px) { .settings-layout { grid-template-columns: minmax(0, 1fr); } .settings-nav { flex-direction: row; flex-wrap: wrap; } }
+@media print {
+  body { overflow: visible; }
+  .app, .screen, .settings-body, .screen-body { height: auto !important; overflow: visible !important; }
+  .settings-rail { display: none !important; }
+  .settings-layout { display: block; }
+}
+.screen-panel > * { flex: none; }
+.screen-panel > .list-region, .screen-panel > .screen-scroll-pane { flex: 1 1 auto; min-height: 0; }
+.modal > form { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+.customer-form { overflow: hidden; }
+.app-login { height: 100dvh; overflow-y: auto; }

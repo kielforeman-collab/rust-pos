@@ -1,7 +1,7 @@
-// Admin — Store & tax jurisdiction settings, Staff & users CRUD (with
-// password/PIN/badge rotation and session revocation), and rss_ store
-// service token management. Uses existing pos-desktop CSS tokens so all
-// themes (mono, dark, expanse, lcars, tos, custom) stay consistent.
+// Settings (formerly Admin) — left-rail sections mapping the old
+// Admin tabs plus pricing/appearance/about panels. Existing tab
+// panels/logic are reused unchanged; sections a role cannot use are
+// hidden instead of showing blocked panels. Theme tokens only.
 
 import { useCallback, useEffect, useState } from 'react'
 import { listStores, type Store } from '../api'
@@ -10,6 +10,13 @@ import TaxExemptGroupsPanel from './TaxExemptGroupsPanel'
 import DiscountCardsPanel from './DiscountCardsPanel'
 import ItemPromptsPanel from './ItemPromptsPanel'
 import MergePanel from './MergePanel'
+import PricingRulesPanel from './PricingRulesPanel'
+import PromotionsPanel from './PromotionsPanel'
+import SyncScreen from './SyncScreen'
+import ThemeBar from './ThemeBar'
+import type { ThemeDef, ThemeId } from '../../../shared-themes/themes'
+import type { SyncState } from '../types'
+import { version as appVersion } from '../../package.json'
 import {
   createAdminServiceToken,
   createAdminUser,
@@ -43,17 +50,18 @@ import type {
   ReplicaStatus,
 } from '../backofficeApi'
 
-type AdminTab =
+type SettingsSection =
   | 'store'
+  | 'tax'
+  | 'payments'
   | 'hardware'
   | 'users'
-  | 'tokens'
-  | 'backups'
-  | 'audit'
-  | 'tax-exempt'
-  | 'discount-cards'
-  | 'item-prompts'
-  | 'merge'
+  | 'pricing'
+  | 'sync'
+  | 'email'
+  | 'appearance'
+  | 'data'
+  | 'about'
 
 const ROLES = [
   'Cashier',
@@ -102,17 +110,75 @@ export default function AdminScreen({
   storeId,
   onStoreUpdated,
   onToast,
+  provider,
+  providerSwitchable,
+  onProvider,
+  onSyncUpdated,
+  themes,
+  themeId,
+  themeNote,
+  liveMonitors,
+  onSetTheme,
+  onToggleLiveMonitors,
+  onAddCustomTheme,
 }: {
   currentUserId: string
   userRole: string
   storeId: string | null
   onStoreUpdated: (store: StoreProfile) => void
   onToast: (msg: string) => void
+  provider: string
+  providerSwitchable: boolean
+  onProvider: (name: string) => void
+  onSyncUpdated: (state: SyncState) => void
+  themes: ThemeDef[]
+  themeId: ThemeId
+  themeNote: string
+  liveMonitors: boolean
+  onSetTheme: (id: ThemeId) => void
+  onToggleLiveMonitors: (on: boolean) => void
+  onAddCustomTheme: (t: { name: string; bg: string; ink: string; accent: string }) => void
 }) {
   const isAdmin = userRole === 'Admin'
   const canReadStore = isAdmin || userRole === 'Manager'
 
-  const [tab, setTab] = useState<AdminTab>('store')
+  const [tab, setTab] = useState<SettingsSection>('store')
+  const [sectionQuery, setSectionQuery] = useState('')
+  // Sections this role can actually use; the rest are hidden.
+  const sections: { id: SettingsSection; label: string; keywords: string }[] = [
+    ...(canReadStore
+      ? [
+          { id: 'store' as const, label: 'Store', keywords: 'name code country region currency timezone warehouse tax jurisdiction' },
+          { id: 'tax' as const, label: 'Tax', keywords: 'tax-exempt groups certificate gst pst eco fee' },
+          { id: 'payments' as const, label: 'Payments', keywords: 'payment provider terminal mock standalone tender' },
+          { id: 'hardware' as const, label: 'Hardware', keywords: 'printer drawer terminal diagnostics receipt label scale' },
+        ]
+      : []),
+    ...(isAdmin
+      ? [{ id: 'users' as const, label: 'Users & roles', keywords: 'staff users roles pin password badge sessions' }]
+      : []),
+    ...(canReadStore
+      ? [
+          { id: 'pricing' as const, label: 'Pricing rules', keywords: 'pricing rules promotions discount cards loyalty item prompts' },
+          { id: 'sync' as const, label: 'Sync & HQ', keywords: 'sync hq outbox dead letter service tokens' },
+          { id: 'email' as const, label: 'Email', keywords: 'email smtp invoice sending' },
+          { id: 'appearance' as const, label: 'Appearance', keywords: 'theme appearance custom monitors' },
+        ]
+      : []),
+    ...(isAdmin
+      ? [{ id: 'data' as const, label: 'Data', keywords: 'backups restore merge audit user log' }]
+      : []),
+    { id: 'about' as const, label: 'About', keywords: 'about version build' },
+  ]
+  const visibleSections = sections.filter(
+    (sec) =>
+      sectionQuery.trim() === '' ||
+      `${sec.label} ${sec.keywords}`.toLowerCase().includes(sectionQuery.trim().toLowerCase()),
+  )
+  useEffect(() => {
+    if (!sections.some((sec) => sec.id === tab)) setTab(sections[0]?.id ?? 'about')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userRole])
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -310,9 +376,9 @@ export default function AdminScreen({
     if (tab === 'store') void loadStore()
     else if (tab === 'hardware') void loadHardware()
     else if (tab === 'users') void loadUsers()
-    else if (tab === 'tokens') void loadTokens()
-    else void loadBackups()
-  }, [tab, loadStore, loadHardware, loadUsers, loadTokens, loadBackups])
+    else if (tab === 'sync' && isAdmin) void loadTokens()
+    else if (tab === 'data' && isAdmin) void loadBackups()
+  }, [tab, isAdmin, loadStore, loadHardware, loadUsers, loadTokens, loadBackups])
 
   async function doBackupNow() {
     setSaving(true)
@@ -586,41 +652,39 @@ export default function AdminScreen({
   const isEditingSelf = selectedUser?.id === currentUserId
 
   return (
-    <section className="screen" aria-label="Administration">
+    <section className="screen" aria-label="Settings">
       <div className="screen-head">
-        <h2>Administration</h2>
-        <div className="screen-tabs" role="tablist">
-          {(
-            [
-              ['store', 'Store & tax'],
-              ['hardware', 'Hardware & terminal'],
-              ['users', 'Staff & users'],
-              ['tokens', 'Service tokens'],
-              ['backups', 'Backups'],
-              ['audit', 'User log'],
-              ['tax-exempt', 'Tax-exempt groups'],
-              ['discount-cards', 'Discount cards'],
-              ['item-prompts', 'Item prompts'],
-              ['merge', 'Merge'],
-            ] as [AdminTab, string][]
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              className={tab === id ? 'active' : ''}
-              onClick={() => {
-                setError(null)
-                setTab(id)
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <h2>Settings</h2>
       </div>
-
+      <div className="settings-layout">
+        <div className="settings-rail">
+          <input
+            className="screen-input settings-search"
+            type="search"
+            placeholder="Search settings…"
+            aria-label="Search settings sections"
+            value={sectionQuery}
+            onChange={(e) => setSectionQuery(e.target.value)}
+          />
+          <nav className="settings-nav" aria-label="Settings sections">
+            {visibleSections.map((sec) => (
+              <button
+                key={sec.id}
+                type="button"
+                aria-current={tab === sec.id ? 'page' : undefined}
+                className={tab === sec.id ? 'active' : ''}
+                onClick={() => {
+                  setError(null)
+                  setTab(sec.id)
+                }}
+              >
+                {sec.label}
+              </button>
+            ))}
+            {visibleSections.length === 0 && <p className="hint">No sections match.</p>}
+          </nav>
+        </div>
+        <div className="settings-body">
       {error && (
         <div className="error" role="alert">
           <span>{error}</span>
@@ -1369,7 +1433,7 @@ export default function AdminScreen({
         )
       )}
 
-      {tab === 'tokens' && (
+      {tab === 'sync' && isAdmin && (
         !isAdmin ? (
           <div className="screen-panel">
             <h3>Store service tokens</h3>
@@ -1537,7 +1601,7 @@ export default function AdminScreen({
         )
       )}
 
-      {tab === 'backups' && (
+      {tab === 'data' && (
         !isAdmin ? (
           <div className="screen-panel">
             <h3>Database backups</h3>
@@ -1737,7 +1801,7 @@ export default function AdminScreen({
           </>
         )
       )}
-      {tab === 'tax-exempt' &&
+      {tab === 'tax' &&
         (!canReadStore ? (
           <div className="screen-panel">
             <h3>Tax-exempt groups</h3>
@@ -1750,7 +1814,7 @@ export default function AdminScreen({
         ) : (
           <TaxExemptGroupsPanel onToast={onToast} />
         ))}
-      {tab === 'discount-cards' &&
+      {tab === 'pricing' &&
         (!canReadStore ? (
           <div className="screen-panel">
             <h3>Discount / loyalty cards</h3>
@@ -1763,7 +1827,7 @@ export default function AdminScreen({
         ) : (
           <DiscountCardsPanel onToast={onToast} />
         ))}
-      {tab === 'item-prompts' &&
+      {tab === 'pricing' &&
         (!canReadStore ? (
           <div className="screen-panel">
             <h3>Item prompts</h3>
@@ -1776,7 +1840,7 @@ export default function AdminScreen({
         ) : (
           <ItemPromptsPanel onToast={onToast} />
         ))}
-      {tab === 'merge' &&
+      {tab === 'data' &&
         (!isAdmin ? (
           <div className="screen-panel">
             <h3>Merge customers / inventory</h3>
@@ -1789,7 +1853,7 @@ export default function AdminScreen({
         ) : (
           <MergePanel onToast={onToast} />
         ))}
-      {tab === 'audit' &&
+      {tab === 'data' &&
         (!isAdmin ? (
           <div className="screen-panel">
             <h3>User log</h3>
@@ -1802,6 +1866,91 @@ export default function AdminScreen({
           <AuditLogPanel onToast={onToast} />
         ))}
 
+      {tab === 'pricing' && canReadStore && (
+        <>
+          <PricingRulesPanel onToast={onToast} />
+          <PromotionsPanel onToast={onToast} />
+        </>
+      )}
+
+      {tab === 'sync' && canReadStore && (
+        <SyncScreen userRole={userRole} onSyncUpdated={onSyncUpdated} onToast={onToast} />
+      )}
+
+      {tab === 'payments' && canReadStore && (
+        <div className="screen-panel">
+          <h3>Payments</h3>
+          <div className="form-grid">
+            <label className="f span-6">
+              Payment provider
+              <select
+                className="screen-input"
+                value={providerSwitchable ? provider : 'mock'}
+                disabled={!providerSwitchable || !isAdmin}
+                onChange={(e) => onProvider(e.target.value)}
+              >
+                <option value="mock">Mock terminal</option>
+                <option value="standalone">Standalone terminal</option>
+              </select>
+            </label>
+          </div>
+          {!providerSwitchable && (
+            <p className="hint">Provider switching needs the native Tauri app; the dev server uses its mock terminal.</p>
+          )}
+          {!isAdmin && <p className="hint">Read-only view — switching provider requires Admin.</p>}
+          <p className="hint">
+            The till panel shows the active provider as status only; switching lives here so it
+            cannot change mid-sale from the counter.
+          </p>
+        </div>
+      )}
+
+      {tab === 'email' && canReadStore && (
+        <div className="screen-panel">
+          <h3>Email</h3>
+          <p className="screen-note">
+            No mail-server (SMTP) configuration is exposed in this build yet — invoice and
+            statement email is composed from Customers / Invoice history and sent through the
+            server&apos;s configured transport. This section is the home for that configuration
+            when the backend exposes it; nothing here is a placeholder control.
+          </p>
+        </div>
+      )}
+
+      {tab === 'appearance' && canReadStore && (
+        <div className="screen-panel">
+          <h3>Appearance</h3>
+          <ThemeBar
+            themes={themes}
+            themeId={themeId}
+            themeNote={themeNote}
+            liveMonitors={liveMonitors}
+            onSetTheme={onSetTheme}
+            onToggleLiveMonitors={onToggleLiveMonitors}
+            onAddCustomTheme={onAddCustomTheme}
+            onToast={onToast}
+            idSuffix="-settings"
+          />
+          <p className="hint">
+            The top-bar theme picker stays for roles that cannot open Settings (cashiers);
+            both switch the same theme.
+          </p>
+        </div>
+      )}
+
+      {tab === 'about' && (
+        <div className="screen-panel">
+          <h3>About</h3>
+          <dl className="screen-facts">
+            <div><dt>App</dt><dd>Rust POS (pos-desktop)</dd></div>
+            <div><dt>Version</dt><dd className="mono">{appVersion}</dd></div>
+            <div><dt>Signed in as</dt><dd>{userRole}</dd></div>
+            <div><dt>Store</dt><dd className="mono">{storeId ?? '—'}</dd></div>
+          </dl>
+        </div>
+      )}
+        </div>
+      </div>
     </section>
   )
 }

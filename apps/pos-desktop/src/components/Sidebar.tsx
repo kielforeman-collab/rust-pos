@@ -5,7 +5,6 @@ interface SidebarProps {
   deadLetterCount?: number
   userRole?: string
   onNavigate: (name: string) => void
-  onChangeLocation: () => void
   onSwitchOperator: () => void
   onSignOut: () => void
 }
@@ -76,7 +75,7 @@ export const NAV_GROUPS: {
       // Sync state/run is PosCheckout; dead-letter triage inside
       // is SyncIngest (Manager/Admin).
       { name: 'Sync', permissions: ['PosCheckout', 'SyncIngest'] },
-      { name: 'Admin', permissions: ['SyncIngest'] },
+      { name: 'Settings', permissions: ['SyncIngest'] },
     ],
   },
 ]
@@ -95,7 +94,6 @@ export default function Sidebar({
   deadLetterCount = 0,
   userRole,
   onNavigate,
-  onChangeLocation,
   onSwitchOperator,
   onSignOut,
 }: SidebarProps) {
@@ -129,14 +127,6 @@ export default function Sidebar({
         )
       })}
       <div className="side-foot">
-        <button
-          type="button"
-          className="side-foot-btn"
-          onClick={onChangeLocation}
-          title="Single-store build — location switching is unavailable"
-        >
-          Change location (unavailable)
-        </button>
         <button type="button" className="side-foot-btn" onClick={onSwitchOperator}>
           Switch operator
         </button>

@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import {
+  completeBopisPickup,
   getOrderPackingSlip,
   listFulfilmentQueue,
   markOrderFulfilled,
@@ -82,6 +83,24 @@ export default function FulfilmentQueueScreen({
     }
   }
 
+  // Pickup orders must complete through BOPIS completion — it is
+  // the only path that moves committed stock to sold. Generic
+  // mark-fulfilled would leave inventory committed forever.
+  async function doCompletePickup(row: FulfilmentQueueEntry) {
+    setBusy(true)
+    setError(null)
+    try {
+      await completeBopisPickup(row.transaction_id)
+      onToast(`${row.doc_number} pickup completed — stock moved to sold.`)
+      if (slip?.transaction_id === row.transaction_id) setSlip(null)
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function doPackingSlip(row: FulfilmentQueueEntry) {
     setBusy(true)
     setError(null)
@@ -142,8 +161,9 @@ export default function FulfilmentQueueScreen({
         </button>
       </div>
       <p className="hint">
-        Will-call and delivery orders still to go out, overdue first. Take-now sales
-        never queue. Marking fulfilled does not change any total.
+        Will-call, delivery and pickup orders still to go out, overdue first. Take-now sales
+        never queue. Completing a pickup moves its stock to sold; marking other orders
+        fulfilled does not change any total.
       </p>
       {error && (
         <div className="error" role="alert">
@@ -183,9 +203,21 @@ export default function FulfilmentQueueScreen({
             </div>
           )}
           <div className="screen-form-row">
-            <button type="button" className="screen-btn" disabled={busy} onClick={() => void doMarkFulfilled(row)}>
-              Mark fulfilled
-            </button>
+            {row.fulfillment_mode === 'pickup' ? (
+              <button
+                type="button"
+                className="screen-btn screen-btn-primary"
+                disabled={busy}
+                title="Moves committed stock to sold and completes the pickup order"
+                onClick={() => void doCompletePickup(row)}
+              >
+                Complete pickup
+              </button>
+            ) : (
+              <button type="button" className="screen-btn" disabled={busy} onClick={() => void doMarkFulfilled(row)}>
+                Mark fulfilled
+              </button>
+            )}
             <button type="button" className="screen-btn" disabled={busy} onClick={() => void doPackingSlip(row)}>
               Packing slip
             </button>

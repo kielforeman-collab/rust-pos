@@ -90,7 +90,6 @@ interface TillPanelProps {
   onSync: () => void
   provider: string
   providerSwitchable: boolean
-  onProvider: (name: string) => void
   zReport: ZReport | null
   saleEmpty: boolean
 }
@@ -109,7 +108,7 @@ export default function TillPanel(props: TillPanelProps) {
     discountCardInput, onDiscountCardInput, appliedDiscountCard, onApplyDiscountCard, onClearDiscountCard, grandDue, tillOpen, openingFloat, onOpeningFloat,
     onOpenTill, countedCash, onCountedCash, onCloseTill, onComplete, completeDisabled,
     onHold, onQuote, onVoid, onOpenDrawer, pendingSync, onSync, provider, providerSwitchable,
-    onProvider, zReport, saleEmpty, jobs: jobsProp, jobId: jobIdProp, onJobId,
+    zReport, saleEmpty, jobs: jobsProp, jobId: jobIdProp, onJobId,
   } = props
 
   const [custQuery, setCustQuery] = useState('')
@@ -527,14 +526,10 @@ export default function TillPanel(props: TillPanelProps) {
           <span>Pending outbox: {pendingSync}</span>
           <button type="button" onClick={onSync}>Sync now</button>
         </div>
-        <label>
-          Payment provider
-          <select value={providerSwitchable ? provider : 'mock'} disabled={!providerSwitchable} onChange={(e) => onProvider(e.target.value)}>
-            <option value="mock">Mock terminal</option>
-            <option value="standalone">Standalone terminal</option>
-          </select>
-        </label>
-        {!providerSwitchable && <p className="hint">Provider switching needs the native Tauri app; the dev server uses its mock terminal.</p>}
+        <div className="sync-row">
+          <span>Payment provider: {providerSwitchable ? provider : 'mock (dev server)'}</span>
+        </div>
+        <p className="hint">Switch provider in Settings → Payments.</p>
       </details>
     </div>
   )

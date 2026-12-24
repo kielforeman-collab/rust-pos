@@ -196,9 +196,12 @@ export default function CustomerFormModal({
     }
   }
 
+  // UI overhaul exemplar: wide two-column card layout, fixed
+  // head/foot, fits 1366x768 with no internal scroll. All fields
+  // and handlers unchanged from the single-column form.
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={isEdit ? 'Edit customer' : 'New customer'}>
-      <div className="modal" style={{ maxWidth: 740, width: '94vw', maxHeight: '90vh', overflowY: 'auto' }}>
+      <div className="modal customer-modal">
         <div className="modal-head">
           <h2>{isEdit ? `Edit customer · ${customer.account_number}` : 'New customer'}</h2>
           <button type="button" className="modal-x" aria-label="Close" onClick={onClose} disabled={busy}>
@@ -213,409 +216,282 @@ export default function CustomerFormModal({
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)}>
-          <div className="screen-sub" style={{ marginTop: 0 }}>
-            <h4>Identity &amp; contact</h4>
-            <div className="screen-form-row">
-              <label>
-                Account #
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={accountNumber}
-                  placeholder={isEdit ? '' : 'Auto (e.g. C-1001)'}
-                  disabled={busy}
-                  onChange={(e) => setAccountNumber(e.target.value)}
-                />
-              </label>
-              <label>
-                Customer type
-                <select
-                  className="screen-input"
-                  value={customerType}
-                  disabled={busy}
-                  onChange={(e) => setCustomerType(e.target.value)}
-                >
-                  {CUSTOMER_TYPES.map((t) => (
-                    <option key={t.value} value={t.value}>{t.label}</option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label>
-                Company name
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={companyName}
-                  placeholder="Harbourview Painting Ltd."
-                  disabled={busy}
-                  onChange={(e) => setCompanyName(e.target.value)}
-                />
-              </label>
-              <label>
-                First name
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={firstName}
-                  disabled={busy}
-                  onChange={(e) => setFirstName(e.target.value)}
-                />
-              </label>
-              <label>
-                Last name
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={lastName}
-                  disabled={busy}
-                  onChange={(e) => setLastName(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label>
-                Email
-                <input
-                  type="email"
-                  className="screen-input"
-                  value={email}
-                  placeholder="accounts@example.com"
-                  disabled={busy}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </label>
-              <label>
-                Phone
-                <input
-                  type="tel"
-                  className="screen-input"
-                  value={phone}
-                  placeholder="604-555-0100"
-                  disabled={busy}
-                  onChange={(e) => setPhone(e.target.value)}
-                />
-              </label>
-            </div>
-          </div>
+        <form className="customer-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="customer-cols">
+            <div className="stack">
+              <div className="card">
+                <h3>Identity &amp; contact</h3>
+                <div className="form-grid">
+                  <label className="f span-4">
+                    Account #
+                    <input type="text" className="screen-input" value={accountNumber}
+                      placeholder={isEdit ? '' : 'Auto (e.g. C-1001)'} disabled={busy}
+                      onChange={(e) => setAccountNumber(e.target.value)} />
+                  </label>
+                  <label className="f span-4">
+                    Customer type
+                    <select className="screen-input" value={customerType} disabled={busy}
+                      onChange={(e) => setCustomerType(e.target.value)}>
+                      {CUSTOMER_TYPES.map((t) => (
+                        <option key={t.value} value={t.value}>{t.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="f span-4">
+                    Price level
+                    <select className="screen-input" value={priceLevelId} disabled={busy}
+                      onChange={(e) => setPriceLevelId(e.target.value)}>
+                      <option value="">Retail (default)</option>
+                      {levels.map((l) => (
+                        <option key={l.id} value={l.id}>{l.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="f span-6">
+                    Company name
+                    <input type="text" className="screen-input" value={companyName}
+                      placeholder="Harbourview Painting Ltd." disabled={busy}
+                      onChange={(e) => setCompanyName(e.target.value)} />
+                  </label>
+                  <label className="f span-3">
+                    First name
+                    <input type="text" className="screen-input" value={firstName} disabled={busy}
+                      onChange={(e) => setFirstName(e.target.value)} />
+                  </label>
+                  <label className="f span-3">
+                    Last name
+                    <input type="text" className="screen-input" value={lastName} disabled={busy}
+                      onChange={(e) => setLastName(e.target.value)} />
+                  </label>
+                  <label className="f span-6">
+                    Email
+                    <input type="email" className="screen-input" value={email}
+                      placeholder="accounts@example.com" disabled={busy}
+                      onChange={(e) => setEmail(e.target.value)} />
+                  </label>
+                  <label className="f span-6">
+                    Phone
+                    <input type="tel" className="screen-input" value={phone}
+                      placeholder="604-555-0100" disabled={busy}
+                      onChange={(e) => setPhone(e.target.value)} />
+                  </label>
+                </div>
+              </div>
 
-          <div className="screen-sub">
-            <h4>Billing / mailing address</h4>
-            <div className="screen-form-row">
-              <label>
-                Address line 1
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={addressLine1}
-                  disabled={busy}
-                  onChange={(e) => setAddressLine1(e.target.value)}
-                />
-              </label>
-              <label>
-                Address line 2
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={addressLine2}
-                  placeholder="Suite / Unit"
-                  disabled={busy}
-                  onChange={(e) => setAddressLine2(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label>
-                City
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={city}
-                  disabled={busy}
-                  onChange={(e) => setCity(e.target.value)}
-                />
-              </label>
-              <label>
-                Province / State
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={province}
-                  placeholder="BC"
-                  disabled={busy}
-                  onChange={(e) => setProvince(e.target.value)}
-                />
-              </label>
-              <label>
-                Postal / ZIP
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={postalCode}
-                  placeholder="V6B 1A1"
-                  disabled={busy}
-                  onChange={(e) => setPostalCode(e.target.value)}
-                />
-              </label>
-            </div>
-          </div>
+              <div className="card">
+                <h3>Billing / mailing address</h3>
+                <div className="form-grid">
+                  <label className="f span-8">
+                    Address line 1
+                    <input type="text" className="screen-input" value={addressLine1} disabled={busy}
+                      onChange={(e) => setAddressLine1(e.target.value)} />
+                  </label>
+                  <label className="f span-4">
+                    Address line 2
+                    <input type="text" className="screen-input" value={addressLine2}
+                      placeholder="Suite / Unit" disabled={busy}
+                      onChange={(e) => setAddressLine2(e.target.value)} />
+                  </label>
+                  <label className="f span-6">
+                    City
+                    <input type="text" className="screen-input" value={city} disabled={busy}
+                      onChange={(e) => setCity(e.target.value)} />
+                  </label>
+                  <label className="f span-2">
+                    Prov. / State
+                    <input type="text" className="screen-input" value={province}
+                      placeholder="BC" disabled={busy}
+                      onChange={(e) => setProvince(e.target.value)} />
+                  </label>
+                  <label className="f span-4">
+                    Postal / ZIP
+                    <input type="text" className="screen-input" value={postalCode}
+                      placeholder="V6B 1A1" disabled={busy}
+                      onChange={(e) => setPostalCode(e.target.value)} />
+                  </label>
+                </div>
+              </div>
 
-          <div className="screen-sub">
-            <h4>Saved ship-to (delivery destination)</h4>
-            <p className="hint">
-              Where deliveries usually go, when it differs from billing. Packing
-              slips print this; invoices and the account keep the billing address.
-              Leave blank for none.
-            </p>
-            {!shipToLoaded && <p className="hint">Loading saved ship-to…</p>}
-            {shipToError && <p className="screen-note" role="alert">{shipToError}</p>}
-            <div className="screen-form-row">
-              <label>
-                Ship-to name
-                <input type="text" className="screen-input" value={shipTo.name ?? ''} disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, name: e.target.value })} />
-              </label>
-              <label>
-                Address line 1
-                <input type="text" className="screen-input" value={shipTo.address_line1 ?? ''} disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, address_line1: e.target.value })} />
-              </label>
-              <label>
-                Address line 2
-                <input type="text" className="screen-input" value={shipTo.address_line2 ?? ''} placeholder="Suite / Unit" disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, address_line2: e.target.value })} />
-              </label>
+              <div className="card">
+                <h3>Pricing, tax &amp; counter rules</h3>
+                <div className="form-grid">
+                  <label className="f span-4">
+                    Tax-exempt certificate #
+                    <input type="text" className="screen-input" value={taxExemptCert} disabled={busy}
+                      onChange={(e) => setTaxExemptCert(e.target.value)} />
+                  </label>
+                  <label className="f span-5">
+                    Tax-exempt group
+                    <select className="screen-input" value={taxExemptGroupId} disabled={busy}
+                      onChange={(e) => setTaxExemptGroupId(e.target.value)}>
+                      <option value="">No group</option>
+                      {taxExemptGroupId &&
+                        !taxExemptGroups.some((g) => g.id === taxExemptGroupId) && (
+                          <option value={taxExemptGroupId}>Current group (not loaded)</option>
+                        )}
+                      {taxExemptGroups.map((g) => (
+                        <option key={g.id} value={g.id} disabled={!g.active && g.id !== taxExemptGroupId}>
+                          {g.name} ({g.cert_number}{g.expires_on ? `, exp. ${g.expires_on}` : ''}){g.active ? '' : ' — retired'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="f span-3">
+                    Exemption expires
+                    <input type="date" className="screen-input" value={taxExemptExpires} disabled={busy}
+                      onChange={(e) => setTaxExemptExpires(e.target.value)} />
+                  </label>
+                  <label className="f f-check span-6">
+                    <input type="checkbox" checked={requirePo} disabled={busy}
+                      onChange={(e) => setRequirePo(e.target.checked)} />
+                    Require PO # at checkout
+                  </label>
+                  <label className="f f-check span-6">
+                    <input type="checkbox" checked={requireJob} disabled={busy}
+                      onChange={(e) => setRequireJob(e.target.checked)} />
+                    Require Job name at checkout
+                  </label>
+                </div>
+                {taxGroupsError && <p className="screen-note" role="alert">{taxGroupsError}</p>}
+                <p className="hint">
+                  A customer certificate overrides the group certificate; leave it blank to
+                  inherit the group&apos;s. Expired certificates are taxed at the till with a warning.
+                </p>
+              </div>
             </div>
-            <div className="screen-form-row">
-              <label>
-                City
-                <input type="text" className="screen-input" value={shipTo.city ?? ''} disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, city: e.target.value })} />
-              </label>
-              <label>
-                Province / State
-                <input type="text" className="screen-input" value={shipTo.province ?? ''} placeholder="BC" disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, province: e.target.value })} />
-              </label>
-              <label>
-                Postal / ZIP
-                <input type="text" className="screen-input" value={shipTo.postal_code ?? ''} placeholder="V6B 1A1" disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, postal_code: e.target.value })} />
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label>
-                Phone
-                <input type="tel" className="screen-input" value={shipTo.phone ?? ''} disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, phone: e.target.value })} />
-              </label>
-              <label>
-                Delivery instructions
-                <input type="text" className="screen-input" value={shipTo.instructions ?? ''} placeholder="e.g. Leave at back door" disabled={busy}
-                  onChange={(e) => setShipTo({ ...shipTo, instructions: e.target.value })} />
-              </label>
-            </div>
-          </div>
 
-          <div className="screen-sub">
-            <h4>Pricing, tax &amp; counter rules</h4>
-            <div className="screen-form-row">
-              <label>
-                Price level
-                <select
-                  className="screen-input"
-                  value={priceLevelId}
-                  disabled={busy}
-                  onChange={(e) => setPriceLevelId(e.target.value)}
-                >
-                  <option value="">Retail (default)</option>
-                  {levels.map((l) => (
-                    <option key={l.id} value={l.id}>{l.name}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Tax-exempt certificate #
-                <input
-                  type="text"
-                  className="screen-input"
-                  value={taxExemptCert}
-                  disabled={busy}
-                  onChange={(e) => setTaxExemptCert(e.target.value)}
-                />
-              </label>
-              <label>
-                Tax-exempt group
-                <select
-                  className="screen-input"
-                  value={taxExemptGroupId}
-                  disabled={busy}
-                  onChange={(e) => setTaxExemptGroupId(e.target.value)}
-                >
-                  <option value="">No group</option>
-                  {taxExemptGroupId &&
-                    !taxExemptGroups.some((g) => g.id === taxExemptGroupId) && (
-                      <option value={taxExemptGroupId}>Current group (not loaded)</option>
-                    )}
-                  {taxExemptGroups.map((g) => (
-                    <option key={g.id} value={g.id} disabled={!g.active && g.id !== taxExemptGroupId}>
-                      {g.name} ({g.cert_number}{g.expires_on ? `, exp. ${g.expires_on}` : ''}){g.active ? '' : ' — retired'}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Tax-exempt expires
-                <input
-                  type="date"
-                  className="screen-input"
-                  value={taxExemptExpires}
-                  disabled={busy}
-                  onChange={(e) => setTaxExemptExpires(e.target.value)}
-                />
-              </label>
-            </div>
-            {taxGroupsError && <p className="screen-note" role="alert">{taxGroupsError}</p>}
-            <p className="screen-note">
-              A customer certificate above overrides the group certificate;
-              leave it blank to inherit the group&apos;s. Expired
-              certificates are taxed at the till with a warning.
-            </p>
-            <div className="screen-form-row" style={{ alignItems: 'center' }}>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
-                <input
-                  type="checkbox"
-                  checked={requirePo}
-                  disabled={busy}
-                  onChange={(e) => setRequirePo(e.target.checked)}
-                />
-                Require PO # at checkout
-              </label>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
-                <input
-                  type="checkbox"
-                  checked={requireJob}
-                  disabled={busy}
-                  onChange={(e) => setRequireJob(e.target.checked)}
-                />
-                Require Job name at checkout
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label style={{ maxWidth: 'none' }}>
-                Notes
-                <textarea
-                  className="screen-input"
-                  rows={2}
-                  value={notes}
-                  disabled={busy}
-                  onChange={(e) => setNotes(e.target.value)}
-                />
-              </label>
-            </div>
-          </div>
+            <div className="stack">
+              <div className="card">
+                <h3>Ship-to (delivery) — blank if same as billing</h3>
+                {!shipToLoaded && <p className="hint">Loading saved ship-to…</p>}
+                {shipToError && <p className="screen-note" role="alert">{shipToError}</p>}
+                <div className="form-grid">
+                  <label className="f span-6">
+                    Ship-to name
+                    <input type="text" className="screen-input" value={shipTo.name ?? ''} disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, name: e.target.value })} />
+                  </label>
+                  <label className="f span-6">
+                    Phone
+                    <input type="tel" className="screen-input" value={shipTo.phone ?? ''} disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, phone: e.target.value })} />
+                  </label>
+                  <label className="f span-8">
+                    Address line 1
+                    <input type="text" className="screen-input" value={shipTo.address_line1 ?? ''} disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, address_line1: e.target.value })} />
+                  </label>
+                  <label className="f span-4">
+                    Address line 2
+                    <input type="text" className="screen-input" value={shipTo.address_line2 ?? ''}
+                      placeholder="Suite / Unit" disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, address_line2: e.target.value })} />
+                  </label>
+                  <label className="f span-6">
+                    City
+                    <input type="text" className="screen-input" value={shipTo.city ?? ''} disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, city: e.target.value })} />
+                  </label>
+                  <label className="f span-2">
+                    Prov. / State
+                    <input type="text" className="screen-input" value={shipTo.province ?? ''}
+                      placeholder="BC" disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, province: e.target.value })} />
+                  </label>
+                  <label className="f span-4">
+                    Postal / ZIP
+                    <input type="text" className="screen-input" value={shipTo.postal_code ?? ''}
+                      placeholder="V6B 1A1" disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, postal_code: e.target.value })} />
+                  </label>
+                  <label className="f span-12">
+                    Delivery instructions
+                    <input type="text" className="screen-input" value={shipTo.instructions ?? ''}
+                      placeholder="e.g. Leave at back door" disabled={busy}
+                      onChange={(e) => setShipTo({ ...shipTo, instructions: e.target.value })} />
+                  </label>
+                </div>
+                <p className="hint">
+                  Packing slips print this; invoices and the account keep the billing address.
+                </p>
+              </div>
 
-          <div className="screen-sub">
-            <h4>Charge account &amp; credit controls</h4>
-            {!creditEditable && (
-              <p className="screen-note">
-                Only a Manager or Admin can change charge-account, credit limit, terms, or portal settings.
-              </p>
-            )}
-            <div className="screen-form-row" style={{ alignItems: 'center' }}>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
-                <input
-                  type="checkbox"
-                  checked={chargeEnabled}
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setChargeEnabled(e.target.checked)}
-                />
-                Charge account enabled
-              </label>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
-                <input
-                  type="checkbox"
-                  checked={creditHold}
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setCreditHold(e.target.checked)}
-                />
-                Credit hold
-              </label>
-              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 'none' }}>
-                <input
-                  type="checkbox"
-                  checked={portalEnabled}
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setPortalEnabled(e.target.checked)}
-                />
-                Contractor portal enabled
-              </label>
-            </div>
-            <div className="screen-form-row">
-              <label>
-                Credit limit ($)
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="screen-input"
-                  value={creditLimit}
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setCreditLimit(e.target.value)}
-                />
-              </label>
-              <label>
-                Payment terms
-                <input
-                  type="text"
-                  list="customer-payment-terms"
-                  className="screen-input"
-                  value={paymentTerms}
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setPaymentTerms(e.target.value)}
-                />
-                <datalist id="customer-payment-terms">
-                  {COMMON_TERMS.map((t) => (
-                    <option key={t} value={t} />
-                  ))}
-                </datalist>
-              </label>
-              <label>
-                Terms days override
-                <input
-                  type="number"
-                  min={0}
-                  max={365}
-                  className="screen-input"
-                  value={termsDays}
-                  placeholder="From terms"
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setTermsDays(e.target.value)}
-                />
-              </label>
-              <label>
-                Finance rate (% / mo)
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="screen-input"
-                  value={financeRate}
-                  placeholder="Default"
-                  disabled={busy || !creditEditable}
-                  onChange={(e) => setFinanceRate(e.target.value)}
-                />
-              </label>
+              <div className="card">
+                <h3>Charge account &amp; credit controls</h3>
+                {!creditEditable && (
+                  <p className="screen-note">
+                    Only a Manager or Admin can change charge-account, credit limit, terms, or portal settings.
+                  </p>
+                )}
+                <div className="form-grid">
+                  <label className="f f-check span-4">
+                    <input type="checkbox" checked={chargeEnabled} disabled={busy || !creditEditable}
+                      onChange={(e) => setChargeEnabled(e.target.checked)} />
+                    Charge account
+                  </label>
+                  <label className="f f-check span-4">
+                    <input type="checkbox" checked={creditHold} disabled={busy || !creditEditable}
+                      onChange={(e) => setCreditHold(e.target.checked)} />
+                    Credit hold
+                  </label>
+                  <label className="f f-check span-4">
+                    <input type="checkbox" checked={portalEnabled} disabled={busy || !creditEditable}
+                      onChange={(e) => setPortalEnabled(e.target.checked)} />
+                    Contractor portal
+                  </label>
+                  <label className="f span-3">
+                    Credit limit ($)
+                    <input type="text" inputMode="decimal" className="screen-input" value={creditLimit}
+                      disabled={busy || !creditEditable}
+                      onChange={(e) => setCreditLimit(e.target.value)} />
+                  </label>
+                  <label className="f span-3">
+                    Payment terms
+                    <input type="text" list="customer-payment-terms" className="screen-input"
+                      value={paymentTerms} disabled={busy || !creditEditable}
+                      onChange={(e) => setPaymentTerms(e.target.value)} />
+                    <datalist id="customer-payment-terms">
+                      {COMMON_TERMS.map((t) => (
+                        <option key={t} value={t} />
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="f span-3">
+                    Terms days override
+                    <input type="number" min={0} max={365} className="screen-input" value={termsDays}
+                      placeholder="From terms" disabled={busy || !creditEditable}
+                      onChange={(e) => setTermsDays(e.target.value)} />
+                  </label>
+                  <label className="f span-3">
+                    Finance rate (% / mo)
+                    <input type="text" inputMode="decimal" className="screen-input" value={financeRate}
+                      placeholder="Default" disabled={busy || !creditEditable}
+                      onChange={(e) => setFinanceRate(e.target.value)} />
+                  </label>
+                </div>
+              </div>
+
+              <div className="card">
+                <h3>Notes</h3>
+                <div className="form-grid">
+                  <label className="f span-12">
+                    <span className="sr-only">Notes</span>
+                    <textarea className="screen-input" rows={2} value={notes} disabled={busy}
+                      placeholder="Counter notes — never printed on customer copy"
+                      onChange={(e) => setNotes(e.target.value)} />
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
 
           <div className="modal-foot">
-            <button type="button" onClick={onClose} disabled={busy}>
+            <button type="button" className="btn btn-ghost btn-lg" onClick={onClose} disabled={busy}>
               Cancel
             </button>
             <button
               type="submit"
-              className="complete-btn"
+              className="complete-btn btn-primary btn-lg"
               disabled={busy || (!shipToLoaded && !shipToDirtyRef.current)}
             >
               {busy ? 'Saving…' : !shipToLoaded ? 'Loading ship-to…' : isEdit ? 'Save changes' : 'Create customer'}
