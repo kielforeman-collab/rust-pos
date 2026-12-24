@@ -262,6 +262,14 @@ pub struct Colorant {
     pub shots_per_fl_oz: i32,
 }
 
+fn default_tint_system() -> String {
+    // Rows/payloads predating per-system units are Benjamin Moore Gennex.
+    "Gennex".to_string()
+}
+fn default_shots_per_fl_oz() -> i32 {
+    32
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TintFormula {
     pub id: Uuid,
@@ -282,6 +290,12 @@ pub struct TintFormula {
     pub tint_surcharge: Decimal,
     pub dispenser_name: Option<String>,
     pub external_formula_ref: Option<String>,
+    /// Tint system this formula belongs to (e.g. "Gennex", "Sansin").
+    #[serde(default = "default_tint_system")]
+    pub tint_system: String,
+    /// Shots/fl oz of `tint_system` at record time (Gennex 32, Sansin 48).
+    #[serde(default = "default_shots_per_fl_oz")]
+    pub shots_per_fl_oz: i32,
     pub dispensed_at: DateTime<Utc>,
 }
 

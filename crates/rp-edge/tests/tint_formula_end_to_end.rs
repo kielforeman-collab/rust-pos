@@ -231,7 +231,7 @@ async fn formula_tracking_and_daily_usage_end_to_end() {
                 code: code.to_string(),
                 name: name.to_string(),
                 cost_per_fl_oz: dec(cost),
-                shots_per_fl_oz: 48,
+                shots_per_fl_oz: 32,
             },
         )
         .await
@@ -279,7 +279,7 @@ async fn formula_tracking_and_daily_usage_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
 
-    // 4. Create tracked formula: Y3 0 oz + 12 shots (0.25 fl oz * 0.42 = 0.1050) + R1 1 oz (0.5000) = 0.6050.
+    // 4. Create tracked formula: Y3 0 oz + 8 shots (0.25 fl oz at Gennex 32 * 0.42 = 0.1050) + R1 1 oz (0.5000) = 0.6050.
     let (status, created) = post_json(
         &edge,
         "/pos/tinting/formulas",
@@ -291,7 +291,7 @@ async fn formula_tracking_and_daily_usage_end_to_end() {
             "container_volume_ml": 3785,
             "sheen": "Eggshell",
             "colorants": [
-                { "code": "Y3", "oz": "0", "shots": 12 },
+                { "code": "Y3", "oz": "0", "shots": 8 },
                 { "code": "R1", "oz": "1", "shots": 0 }
             ]
         }),

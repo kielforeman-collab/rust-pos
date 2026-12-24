@@ -271,6 +271,8 @@ async fn portal_reorder_pay_and_bopis_exit() {
             tint_surcharge: dec("0"),
             dispenser_name: None,
             external_formula_ref: None,
+            tint_system: "Gennex".to_string(),
+            shots_per_fl_oz: 32,
             dispensed_at: Utc::now() - Duration::days(1),
         },
     )

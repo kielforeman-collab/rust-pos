@@ -393,7 +393,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "get_customer_colour_history",
-            "Tint formulas recorded for a customer, newest first (32 shots/fl oz).",
+            "Tint formulas recorded for a customer, newest first. Each carries tint_system + shots_per_fl_oz (Benjamin Moore Gennex 32, Sansin 48); never convert between systems.",
             json!({ "customer_id": { "type": "string" }, "limit": limit }),
             &["customer_id"],
         ),
@@ -453,7 +453,8 @@ fn formula_json(row: &sqlx::any::AnyRow) -> Value {
         "room_or_usage": opt_text(row, "room_or_usage"),
         "is_custom_match": int(row, "is_custom_match") != 0,
         "colorants": colorants,
-        "shots_per_fl_oz": 32,
+        "tint_system": opt_text(row, "tint_system"),
+        "shots_per_fl_oz": row.try_get::<i32, _>("shots_per_fl_oz").unwrap_or(32),
         "total_tint_cost": text(row, "total_tint_cost"),
         "tint_surcharge": text(row, "tint_surcharge"),
         "external_formula_ref": opt_text(row, "external_formula_ref"),
@@ -545,6 +546,22 @@ mod tests {
              container_volume_ml, colorants_json, total_tint_cost, dispensed_at) \
              VALUES ($1,$2,$3,$4,'CC-40','Cloud White',$5,3785,\
              '[{\"code\":\"S1\",\"ounces\":\"0\",\"shots\":14}]','0.18','2026-12-24T10:00:00Z')",
+            vec![
+                Uuid::now_v7().to_string(),
+                org.to_string(),
+                store.to_string(),
+                customer.to_string(),
+                product.to_string(),
+            ],
+        )
+        .await;
+        exec(
+            "INSERT INTO tint_formulas (id, org_id, store_id, customer_id, \
+             color_code_snapshot, color_name_snapshot, base_product_id, \
+             container_volume_ml, colorants_json, total_tint_cost, tint_system, \
+             shots_per_fl_oz, dispensed_at) \
+             VALUES ($1,$2,$3,$4,'SAN-1','Sansin Cedar',$5,3785,\
+             '[{\"code\":\"S1\",\"ounces\":\"0\",\"shots\":24,\"system\":\"Sansin\",\"shots_per_fl_oz\":48}]','0.24','Sansin',48,'2026-12-24T10:05:00Z')",
             vec![
                 Uuid::now_v7().to_string(),
                 org.to_string(),
@@ -650,8 +667,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(v["formulas"][0]["colour_code"], "CC-40");
-        assert_eq!(v["formulas"][0]["shots_per_fl_oz"], 32);
+        // Newest first: Sansin formula carries 48, Gennex carries 32.
+        assert_eq!(v["formulas"][0]["tint_system"], "Sansin");
+        assert_eq!(v["formulas"][0]["shots_per_fl_oz"], 48);
+        assert_eq!(v["formulas"][1]["colour_code"], "CC-40");
+        assert_eq!(v["formulas"][1]["tint_system"], "Gennex");
+        assert_eq!(v["formulas"][1]["shots_per_fl_oz"], 32);
 
         let v = server
             .call_tool("list_tint_formulas", &json!({ "colour_code": "cc-40" }))

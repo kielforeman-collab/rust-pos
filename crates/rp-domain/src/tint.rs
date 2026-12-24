@@ -1,7 +1,10 @@
 //! Tint formula costing (spec §5.3 `tint_formulas`, `colorants`).
 //!
-//! A colorant is dispensed in fluid ounces plus shots (32nds of a fluid
-//! ounce for Gennex, Kiel Dec 2026, per `colorants.shots_per_fl_oz`). Cost is exact
+//! A colorant is dispensed in fluid ounces plus shots. Shots per fluid
+//! ounce is a property of the tint system, never a global constant:
+//! Benjamin Moore Gennex = 32, Sansin = 48 (Kiel Dec 24, 2026). Every
+//! formula carries its system + `shots_per_fl_oz`; conversions between
+//! systems are explicit and never silent. Cost is exact
 //! decimal arithmetic on `cost_per_fl_oz`.
 //!
 //! Note: this is the *formula cost* math only. No tinter hardware, no
@@ -13,6 +16,20 @@ use crate::money::Money;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+/// Benjamin Moore Gennex shots per fluid ounce.
+pub const GENNEX_SHOTS_PER_FL_OZ: u32 = 32;
+/// Sansin shots per fluid ounce.
+pub const SANSIN_SHOTS_PER_FL_OZ: u32 = 48;
+
+/// Canonical shots/fl oz for a named tint system, if known.
+pub fn shots_per_fl_oz_for_system(system: &str) -> Option<u32> {
+    match system.trim().to_ascii_lowercase().as_str() {
+        "gennex" | "benjamin moore" | "benjamin-moore" | "bm" => Some(GENNEX_SHOTS_PER_FL_OZ),
+        "sansin" => Some(SANSIN_SHOTS_PER_FL_OZ),
+        _ => None,
+    }
+}
+
 /// One colorant line of a tint formula.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TintColorant {
@@ -21,7 +38,7 @@ pub struct TintColorant {
     pub ounces: Decimal,
     /// Shots (subdivisions of a fluid ounce).
     pub shots: u32,
-    /// Shots per fluid ounce for this colorant system (32 for Gennex).
+    /// Shots per fluid ounce for this line's tint system (Gennex 32, Sansin 48).
     pub shots_per_fl_oz: u32,
     /// Cost per fluid ounce.
     pub cost_per_fl_oz: Money,
@@ -45,6 +62,18 @@ impl TintColorant {
 /// Total tint cost of a formula: the sum of its colorant lines. All
 /// lines must share a currency.
 pub fn tint_cost(colorants: &[TintColorant]) -> Result<Money, DomainError> {
+    // One formula, one tint system: mixed shot denominators mean lines
+    // from different systems were combined — refuse, never convert.
+    if let Some(first) = colorants.first() {
+        if colorants
+            .iter()
+            .any(|l| l.shots_per_fl_oz != first.shots_per_fl_oz)
+        {
+            return Err(DomainError::InvalidQuantity(
+                "mixed shots_per_fl_oz in one formula (different tint systems)".to_string(),
+            ));
+        }
+    }
     let mut total: Option<Money> = None;
     for line in colorants {
         let cost = line.cost()?;
@@ -91,6 +120,26 @@ mod tests {
             tint_cost(&lines).unwrap(),
             Money::from_str_amount("0.68375", Currency::Usd).unwrap()
         );
+    }
+
+    #[test]
+    fn sansin_uses_48_shots_per_fl_oz() {
+        assert_eq!(shots_per_fl_oz_for_system("Sansin"), Some(48));
+        assert_eq!(shots_per_fl_oz_for_system("Gennex"), Some(32));
+        let mut line = colorant("S1", "0", 24, "0.4800");
+        line.shots_per_fl_oz = SANSIN_SHOTS_PER_FL_OZ;
+        // 24/48 fl oz * $0.48 = $0.24
+        assert_eq!(
+            tint_cost(&[line]).unwrap(),
+            Money::from_str_amount("0.24", Currency::Usd).unwrap()
+        );
+    }
+
+    #[test]
+    fn mixed_systems_are_refused_not_converted() {
+        let mut sansin = colorant("S1", "0", 24, "0.4800");
+        sansin.shots_per_fl_oz = SANSIN_SHOTS_PER_FL_OZ;
+        assert!(tint_cost(&[colorant("Y3", "0", 14, "0.4200"), sansin]).is_err());
     }
 
     #[test]

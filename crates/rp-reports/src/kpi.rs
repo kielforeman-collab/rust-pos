@@ -1053,6 +1053,8 @@ mod tests {
                     tint_surcharge: Decimal::ZERO,
                     dispenser_name: None,
                     external_formula_ref: None,
+                    tint_system: "Gennex".to_string(),
+                    shots_per_fl_oz: 32,
                     dispensed_at: when,
                 },
             )
