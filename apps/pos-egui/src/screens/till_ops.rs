@@ -601,6 +601,15 @@ impl App {
                 self.preview = None;
                 clear_draft_file();
                 self.draft_sig = self.ticket_sig();
+                if self
+                    .last_txn
+                    .as_ref()
+                    .and_then(|t| t.customer_id.clone())
+                    .is_some()
+                {
+                    self.crm_note_text.clear();
+                    self.crm_note_open = true;
+                }
                 self.status_msg = Some((
                     false,
                     format!(
@@ -614,6 +623,39 @@ impl App {
                     Some((true, format!("Checkout failed: {}", edge_error(status, &v))));
             }
             Err(e) => self.status_msg = Some((true, format!("Checkout failed: {e}"))),
+        }
+    }
+    /// Slice 17 post-sale CRM/colour-room note prompt.
+    pub(crate) fn save_crm_note(&mut self) {
+        let note = self.crm_note_text.trim().to_string();
+        if note.is_empty() {
+            self.crm_note_open = false;
+            return;
+        }
+        let Some(cust) = self.last_txn.as_ref().and_then(|t| t.customer_id.clone()) else {
+            self.crm_note_open = false;
+            return;
+        };
+        let doc = self
+            .last_txn
+            .as_ref()
+            .map(|t| t.doc.clone())
+            .unwrap_or_default();
+        let Some((base, token)) = self.edge_auth("Customer note") else {
+            return;
+        };
+        let body = serde_json::json!({"customer_id": cust, "activity_type": "note",
+            "subject": format!("Sale {doc} note"), "notes": note, "created_by": null, "due_at": null});
+        match http_post(&base, "/crm/activities", &body, Some(&token)) {
+            Ok((200 | 201, _)) => {
+                self.crm_note_open = false;
+                self.crm_note_text.clear();
+                self.status_msg = Some((false, "Customer note saved to contact activity.".into()));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Note failed: {}", edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Note failed: {e}"))),
         }
     }
 }

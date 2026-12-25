@@ -101,23 +101,10 @@ impl App {
                     ui.label(egui::RichText::new("Statements / CCP").strong()
                         .color(theme.accent));
                     ui.label(egui::RichText::new(
-                        "Statement preview/run: Customers → Aging (edge /ar/statements). CCP: local export preview only — not submitted to BM, no credentials stored.")
+                        "Statement preview/run/PDF/email: Customers → Aging. CCP capture = charge-account sales in From..To as CSV (Save CSV writes the file) — NOT submitted to BM, no credentials stored, BM file format not claimed.")
                         .size(15.0).color(theme.muted));
-                    if ui.button("CCP export preview (charge accounts)").clicked() {
-                        let mut lines = vec![
-                            "account,name,terms,credit_limit".to_string()];
-                        for c in self.customers.iter().filter(|c| c.charge_enabled) {
-                            lines.push(format!("{},{},{},{}",
-                                c.account, c.name.replace(',', " "), c.terms,
-                                money(c.credit_limit_cents)));
-                        }
-                        if lines.len() == 1 {
-                            lines.push("(no charge accounts in local DB)".into());
-                        }
-                        self.report_table = None;
-                        self.report_title =
-                            "CCP export preview — NOT submitted".into();
-                        self.report_lines = lines;
+                    if ui.button("CCP charge-sales capture (CSV)").clicked() {
+                        self.ccp_capture();
                     }
                 });
             });
@@ -306,6 +293,72 @@ impl App {
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
         }
+    }
+
+    /// Slice 17 CCP capture: real charge-account sales (payments
+    /// tender=charge_account) in the From..To range from the local
+    /// DB, as a table the existing Save CSV button writes to a
+    /// file. Local capture only — never submitted, no BM format
+    /// claimed (that needs BM's spec + Kiel credentials).
+    pub(crate) fn ccp_capture(&mut self) {
+        let path = if self.live_mode || self.edge_base.is_none() {
+            self.db_path.clone()
+        } else {
+            self.checkout_db_label
+                .clone()
+                .unwrap_or_else(|| self.db_path.clone())
+        };
+        let Some(conn) = open_ro(&path) else {
+            self.status_msg = Some((
+                true,
+                "CCP capture: could not open store DB read-only.".into(),
+            ));
+            return;
+        };
+        let from = if self.report_from.trim().len() == 10 {
+            self.report_from.trim().to_string()
+        } else {
+            "0000-01-01".into()
+        };
+        let to = if self.report_to.trim().len() == 10 {
+            self.report_to.trim().to_string()
+        } else {
+            "9999-12-31".into()
+        };
+        let headers: Vec<String> = [
+            "date",
+            "account",
+            "customer",
+            "doc_number",
+            "job",
+            "po_number",
+            "grand_total",
+            "charge_amount",
+        ]
+        .iter()
+        .map(|h| h.to_string())
+        .collect();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT substr(t.created_at,1,10), COALESCE(c.account_number,''),              COALESCE(NULLIF(c.company_name,''), TRIM(COALESCE(c.first_name,'')||' '||COALESCE(c.last_name,''))),              t.doc_number, COALESCE(j.job_code,''), COALESCE(t.po_number,''), t.grand_total, p.amount              FROM payments p JOIN transactions t ON t.id=p.transaction_id              LEFT JOIN customers c ON c.id=t.customer_id              LEFT JOIN customer_jobs j ON j.id=t.job_id              WHERE p.tender='charge_account' AND substr(t.created_at,1,10) BETWEEN ?1 AND ?2              ORDER BY t.created_at") {
+            if let Ok(q) = stmt.query_map([&from, &to], |r| {
+                let mut row = Vec::new();
+                for i in 0..8 { row.push(r.get::<_, Option<String>>(i)?.unwrap_or_default()); }
+                Ok(row)
+            }) { rows = q.flatten().collect(); }
+        }
+        let total: i64 = rows.iter().map(|r| parse_cents(&r[7])).sum();
+        self.report_title = format!("CCP charge-sales capture {from}..{to} — NOT submitted");
+        self.report_lines = vec![
+            format!(
+                "{} charge sales · charge total {}",
+                rows.len(),
+                money(total)
+            ),
+            "Use Save CSV to write the capture file. Not submitted to BM; no credentials stored."
+                .into(),
+        ];
+        self.report_table = Some((headers, rows));
     }
 
     pub(crate) fn save_csv_file(&mut self, name: &str, content: &str) {

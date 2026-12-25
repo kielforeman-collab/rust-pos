@@ -124,6 +124,9 @@ impl App {
         // still a backend gap; contact activity is real.
         if matches!(self.cust_tab, 1 | 6 | 9) {
             self.cust_tab_lines = self.cust_tab_local(c);
+            if self.cust_tab == 1 {
+                self.load_contact_rows(c);
+            }
             return;
         }
         let Some((base, tok)) = self.edge_auth("Loading customer tab") else {
@@ -173,6 +176,195 @@ impl App {
                         })
                         .collect();
                 }
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    pub(crate) fn load_contact_rows(&mut self, c: &Customer) {
+        let path = if self.live_mode || self.edge_base.is_none() {
+            self.db_path.clone()
+        } else {
+            self.checkout_db_label
+                .clone()
+                .unwrap_or_else(|| self.db_path.clone())
+        };
+        self.contact_rows.clear();
+        let Some(conn) = open_ro(&path) else { return };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id,name,role,COALESCE(email,''),COALESCE(phone,''),is_primary FROM customer_contacts WHERE customer_id=?1 ORDER BY is_primary DESC,name") {
+            if let Ok(rows) = stmt.query_map([&c.id], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)? != 0))) {
+                self.contact_rows = rows.flatten().collect();
+            }
+        };
+    }
+
+    pub(crate) fn contact_save(&mut self, c: &Customer) {
+        let Some((base, tok)) = self.edge_auth("Saving a contact") else {
+            return;
+        };
+        let body = serde_json::json!({"name": self.ct_name, "role": self.ct_role,
+            "email": self.ct_email, "phone": self.ct_phone, "is_primary": self.ct_primary, "notes": null});
+        let path = if self.contact_edit_id.is_empty() {
+            format!("/pos/customers/{}/contacts", c.id)
+        } else {
+            format!("/pos/customers/contacts/{}/update", self.contact_edit_id)
+        };
+        match http_post(&base, &path, &body, Some(&tok)) {
+            Ok((200 | 201, _)) => {
+                self.status_msg = Some((false, "Contact saved.".into()));
+                self.contact_edit_id.clear();
+                self.ct_name.clear();
+                self.ct_role.clear();
+                self.ct_email.clear();
+                self.ct_phone.clear();
+                self.ct_primary = false;
+                self.load_contact_rows(c);
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    pub(crate) fn contact_delete(&mut self, c: &Customer, id: &str) {
+        let Some((base, tok)) = self.edge_auth("Deleting a contact") else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/pos/customers/contacts/{id}/delete"),
+            &serde_json::json!({}),
+            Some(&tok),
+        ) {
+            Ok((200 | 201, _)) => {
+                self.status_msg = Some((false, "Contact deleted.".into()));
+                self.load_contact_rows(c);
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn statement_period(&self) -> String {
+        if self.report_from.trim().len() >= 7 {
+            return self.report_from.trim()[..7].to_string();
+        }
+        // current month UTC via civil-from-days
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 86400) as i64)
+            .unwrap_or(0);
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        format!("{:04}-{:02}", if m <= 2 { y + 1 } else { y }, m)
+    }
+
+    /// Slice 17: save the frozen statement PDF (edge Typst render)
+    /// to Downloads. Fails honestly when batch not run / no Typst.
+    pub(crate) fn statement_save_pdf(&mut self, c: &Customer) {
+        let Some((base, tok)) = self.edge_auth("Statement PDF") else {
+            return;
+        };
+        let period = self.statement_period();
+        match http_get_bytes(
+            &base,
+            &format!("/ar/statements/pdf?customer_id={}&period={period}", c.id),
+            Some(&tok),
+        ) {
+            Ok((200, bytes)) if bytes.starts_with(b"%PDF") => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let dir = std::path::PathBuf::from(&home).join("Downloads");
+                let dir = if dir.is_dir() {
+                    dir
+                } else {
+                    std::path::PathBuf::from(&home)
+                };
+                let path = dir.join(format!("statement-{}-{period}.pdf", c.account));
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        self.status_msg =
+                            Some((false, format!("Statement PDF saved: {}", path.display())))
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((true, format!("Statement PDF save failed: {e}")))
+                    }
+                }
+            }
+            Ok((st, bytes)) => {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "Statement PDF failed (HTTP {st}): {}",
+                        String::from_utf8_lossy(&bytes)
+                            .chars()
+                            .take(200)
+                            .collect::<String>()
+                    ),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Statement PDF failed: {e}"))),
+        }
+    }
+
+    /// Slice 17: queue statement email (PDF attached at send time
+    /// by edge; queued is never dressed as sent).
+    pub(crate) fn statement_email(&mut self, c: &Customer) {
+        let email = if !c.email.trim().is_empty() {
+            c.email.trim().to_string()
+        } else {
+            self.contact_rows
+                .iter()
+                .find(|r| r.5 && !r.3.is_empty())
+                .or_else(|| self.contact_rows.iter().find(|r| !r.3.is_empty()))
+                .map(|r| r.3.clone())
+                .unwrap_or_default()
+        };
+        if email.is_empty() || !email.contains('@') {
+            self.status_msg = Some((
+                true,
+                "Statement email: no email on customer or contacts — add one first.".into(),
+            ));
+            return;
+        }
+        let Some((base, tok)) = self.edge_auth("Statement email") else {
+            return;
+        };
+        let period = self.statement_period();
+        let payload = serde_json::json!({"recipient": email,
+            "subject": format!("Statement {period} — {}", self.store_name),
+            "body": format!("Your {period} statement is attached."),
+            "customer_id": c.id, "transaction_id": null,
+            "attachment_type": "statement", "attachment_ref": period});
+        match http_post(&base, "/pos/email/queue", &payload, Some(&tok)) {
+            Ok((200 | 201, v)) => {
+                let st = v["status"].as_str().unwrap_or("queued");
+                let err = v["error"].as_str().unwrap_or("");
+                self.status_msg = Some((
+                    st == "failed",
+                    match st {
+                        "sent" => format!("Statement {period} emailed to {email}."),
+                        "failed" => {
+                            format!("Statement email to {email} failed: {err} (kept for retry).")
+                        }
+                        _ => format!(
+                            "Statement {period} queued for {email} — not sent yet{}.",
+                            if err.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({err})")
+                            }
+                        ),
+                    },
+                ));
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
@@ -452,7 +644,7 @@ impl App {
         }
         ui.add_space(10.0);
         let detail_h = if self.cust_detail.is_some() {
-            238.0
+            478.0 // slice17: tabs + contacts form fit at 1366x768
         } else {
             0.0
         };
@@ -651,63 +843,70 @@ impl App {
                     });
                     ui.add_space(6.0);
                     // Customer-record structure: identity | contact | credit
-                    ui.horizontal_top(|ui| {
-                        let field = |ui: &mut egui::Ui, label: &str, val: &str| {
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [118.0, 20.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(label).size(15.0).color(theme.muted),
-                                    ),
+                    // Slice17: grid only on Properties tab so tab content
+                    // (contacts form etc.) fits at 1366x768 no-scroll.
+                    if self.cust_tab == 0 {
+                        ui.horizontal_top(|ui| {
+                            let field = |ui: &mut egui::Ui, label: &str, val: &str| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [118.0, 20.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(label)
+                                                .size(15.0)
+                                                .color(theme.muted),
+                                        ),
+                                    );
+                                    ui.label(if val.is_empty() { "—" } else { val });
+                                });
+                            };
+                            ui.vertical(|ui| {
+                                field(ui, "Number", &c.account);
+                                field(ui, "Type", &c.cust_type);
+                                field(ui, "Company", &c.name);
+                                field(ui, "Contact", &c.contact);
+                                field(ui, "Address", &c.address);
+                                field(
+                                    ui,
+                                    "City / Prov / Postal",
+                                    &format!("{} {} {}", c.city, c.province, c.postal),
                                 );
-                                ui.label(if val.is_empty() { "—" } else { val });
                             });
-                        };
-                        ui.vertical(|ui| {
-                            field(ui, "Number", &c.account);
-                            field(ui, "Type", &c.cust_type);
-                            field(ui, "Company", &c.name);
-                            field(ui, "Contact", &c.contact);
-                            field(ui, "Address", &c.address);
-                            field(
-                                ui,
-                                "City / Prov / Postal",
-                                &format!("{} {} {}", c.city, c.province, c.postal),
-                            );
+                            ui.add_space(36.0);
+                            ui.vertical(|ui| {
+                                field(ui, "Phone", &c.phone);
+                                field(ui, "Email", &c.email);
+                                field(
+                                    ui,
+                                    "Price Level",
+                                    if c.price_level.is_empty() {
+                                        "Retail"
+                                    } else {
+                                        &c.price_level
+                                    },
+                                );
+                                field(ui, "Terms", &c.terms);
+                            });
+                            ui.add_space(36.0);
+                            ui.vertical(|ui| {
+                                field(
+                                    ui,
+                                    "Charge Account",
+                                    if c.charge_enabled { "Yes" } else { "No" },
+                                );
+                                field(ui, "Credit Limit", &money(c.credit_limit_cents));
+                                field(ui, "Credit Hold", if c.credit_hold { "YES" } else { "No" });
+                                field(ui, "PO Required", if c.require_po { "Yes" } else { "No" });
+                                field(ui, "Job Required", if c.require_job { "Yes" } else { "No" });
+                            });
                         });
-                        ui.add_space(36.0);
-                        ui.vertical(|ui| {
-                            field(ui, "Phone", &c.phone);
-                            field(ui, "Email", &c.email);
-                            field(
-                                ui,
-                                "Price Level",
-                                if c.price_level.is_empty() {
-                                    "Retail"
-                                } else {
-                                    &c.price_level
-                                },
+                        if !c.notes.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!("Notes: {}", c.notes))
+                                    .color(theme.muted),
                             );
-                            field(ui, "Terms", &c.terms);
-                        });
-                        ui.add_space(36.0);
-                        ui.vertical(|ui| {
-                            field(
-                                ui,
-                                "Charge Account",
-                                if c.charge_enabled { "Yes" } else { "No" },
-                            );
-                            field(ui, "Credit Limit", &money(c.credit_limit_cents));
-                            field(ui, "Credit Hold", if c.credit_hold { "YES" } else { "No" });
-                            field(ui, "PO Required", if c.require_po { "Yes" } else { "No" });
-                            field(ui, "Job Required", if c.require_job { "Yes" } else { "No" });
-                        });
-                    });
-                    if !c.notes.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(format!("Notes: {}", c.notes)).color(theme.muted),
-                        );
+                        }
                     }
                     ui.add_space(6.0);
                     // Kiel-approved tab structure. Properties is live
@@ -750,17 +949,79 @@ impl App {
                     });
                     if self.cust_tab == 1 {
                         ui.label(format!(
-                            "Primary contact: {} · {} · {}",
+                            "Account contact: {} · {} · {}",
                             c.contact, c.phone, c.email
                         ));
-                        ui.label(egui::RichText::new("Contact activity (crm_activities). Multi-contact records are still a backend gap — not faked.").color(theme.muted));
+                        ui.label(egui::RichText::new("Additional contacts (estimator / AP / site lead). Writes need live/copy mode + sign-in.").color(theme.muted));
+                        let mut act: Option<(bool, usize)> = None; // (delete, row)
+                        for (i, r) in self.contact_rows.clone().iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}{} · {} · {} · {}",
+                                    if r.5 { "★ " } else { "" },
+                                    r.1,
+                                    r.2,
+                                    r.4,
+                                    r.3
+                                ));
+                                if ui.button("Edit").clicked() {
+                                    self.contact_edit_id = r.0.clone();
+                                    self.ct_name = r.1.clone();
+                                    self.ct_role = r.2.clone();
+                                    self.ct_email = r.3.clone();
+                                    self.ct_phone = r.4.clone();
+                                    self.ct_primary = r.5;
+                                }
+                                if ui.button("Delete").clicked() {
+                                    act = Some((true, i));
+                                }
+                            });
+                        }
+                        if let Some((_, i)) = act {
+                            let id = self.contact_rows[i].0.clone();
+                            self.contact_delete(&c, &id);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [170.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.ct_name).hint_text("Name"),
+                            );
+                            ui.add_sized(
+                                [130.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.ct_role).hint_text("Role"),
+                            );
+                            ui.add_sized(
+                                [190.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.ct_email).hint_text("Email"),
+                            );
+                            ui.add_sized(
+                                [130.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.ct_phone).hint_text("Phone"),
+                            );
+                            ui.checkbox(&mut self.ct_primary, "Primary");
+                            if ui
+                                .button(if self.contact_edit_id.is_empty() {
+                                    "Add contact"
+                                } else {
+                                    "Save contact"
+                                })
+                                .clicked()
+                            {
+                                self.contact_save(&c);
+                            }
+                        });
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Contact activity (crm_activities):")
+                                .color(theme.muted),
+                        );
                         if self.cust_tab_lines.is_empty() {
                             ui.label(
                                 egui::RichText::new("No contact activity recorded.")
                                     .color(theme.muted),
                             );
                         }
-                        for line in self.cust_tab_lines.iter().take(6) {
+                        for line in self.cust_tab_lines.iter().take(4) {
                             ui.label(line);
                         }
                     } else if self.cust_tab == 6 {
@@ -807,6 +1068,12 @@ impl App {
                             }
                             if ui.button("Run statements (month-end)").clicked() {
                                 self.statement_action(true);
+                            }
+                            if ui.button("Save statement PDF").clicked() {
+                                self.statement_save_pdf(&c);
+                            }
+                            if ui.button("Email statement").clicked() {
+                                self.statement_email(&c);
                             }
                         });
                         ui.label(egui::RichText::new(

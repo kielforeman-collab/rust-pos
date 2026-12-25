@@ -1664,6 +1664,160 @@ pub(crate) fn selftest_checkout() -> i32 {
         }
         eprintln!("SELFTEST slice15 swatch+base-match(32/48)+colour-history-list ok");
     }
+
+    // Slice 17 contractor: multi-contacts CRUD + primary demotion,
+    // CRM note, statement email queue honesty, CCP charge capture query.
+    {
+        let (status, c1) = http_post(&base, &format!("/pos/customers/{cust_id}/contacts"),
+            &serde_json::json!({"name":"Ada Estimator","role":"estimator","email":"ada@example.invalid","phone":"555-1","is_primary":true}),
+            Some(&token)).expect("contact1");
+        let c1_id = c1["id"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || c1_id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice17 contact create: {}",
+                edge_error(status, &c1)
+            );
+            return 1;
+        }
+        let (status, c2) = http_post(&base, &format!("/pos/customers/{cust_id}/contacts"),
+            &serde_json::json!({"name":"Pat Payable","role":"AP","email":"ap@example.invalid","phone":"","is_primary":true}),
+            Some(&token)).expect("contact2");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice17 contact2: {}",
+                edge_error(status, &c2)
+            );
+            return 1;
+        }
+        let c2_id = c2["id"].as_str().unwrap_or("").to_string();
+        let (status, list) = http_get(
+            &base,
+            &format!("/pos/customers/{cust_id}/contacts"),
+            Some(&token),
+        )
+        .expect("contacts list");
+        let rows = list.as_array().cloned().unwrap_or_default();
+        let primaries = rows
+            .iter()
+            .filter(|r| r["is_primary"].as_bool() == Some(true))
+            .count();
+        if status != 200
+            || rows.len() != 2
+            || primaries != 1
+            || rows[0]["id"].as_str() != Some(c2_id.as_str())
+        {
+            eprintln!("SELFTEST FAIL slice17 contacts list/primary: {list}");
+            return 1;
+        }
+        let (status, bad) = http_post(
+            &base,
+            &format!("/pos/customers/{cust_id}/contacts"),
+            &serde_json::json!({"name":"Bad","email":"no-at"}),
+            Some(&token),
+        )
+        .expect("contact bad");
+        if status == 200 || status == 201 {
+            eprintln!("SELFTEST FAIL slice17 bad email accepted: {bad}");
+            return 1;
+        }
+        let (status, upd) = http_post(&base, &format!("/pos/customers/contacts/{c1_id}/update"),
+            &serde_json::json!({"name":"Ada Estimator","role":"lead estimator","email":"ada@example.invalid","phone":"555-2","is_primary":false}),
+            Some(&token)).expect("contact update");
+        if (status != 200 && status != 201) || upd["role"].as_str() != Some("lead estimator") {
+            eprintln!(
+                "SELFTEST FAIL slice17 contact update: {}",
+                edge_error(status, &upd)
+            );
+            return 1;
+        }
+        let (status, note) = http_post(&base, "/crm/activities",
+            &serde_json::json!({"customer_id":cust_id,"activity_type":"note","subject":"Sale note","notes":"Cloud White eggshell","created_by":null,"due_at":null}),
+            Some(&token)).expect("crm note");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice17 crm note: {}",
+                edge_error(status, &note)
+            );
+            return 1;
+        }
+        // Statement email: refused before batch (honest), then
+        // charge-enable + run batch + queues (no SMTP in selftest).
+        let (status, mail) = http_post(&base, "/pos/email/queue",
+            &serde_json::json!({"recipient":"ap@example.invalid","subject":"Statement 2026-12","body":"attached",
+                "customer_id":cust_id,"transaction_id":null,"attachment_type":"statement","attachment_ref":"2026-12"}),
+            Some(&token)).expect("statement email pre-batch");
+        if status == 200 || status == 201 {
+            eprintln!("SELFTEST FAIL slice17 statement email pre-batch accepted: {mail}");
+            return 1;
+        }
+        let (status, upd) = http_post(&base, &format!("/pos/customers/{cust_id}"),
+            &serde_json::json!({"company_name":"Selftest Painters","customer_type":"contractor",
+                "email":"crew@example.invalid","payment_terms":"NET30","charge_enabled":true,"credit_limit":"5000"}),
+            Some(&token)).expect("charge enable");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice17 charge enable: {}",
+                edge_error(status, &upd)
+            );
+            return 1;
+        }
+        let (status, run) = http_post(
+            &base,
+            "/ar/statements/run",
+            &serde_json::json!({"period":"2026-12"}),
+            Some(&token),
+        )
+        .expect("statement run");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice17 statement run: {}",
+                edge_error(status, &run)
+            );
+            return 1;
+        }
+        let (status, mail) = http_post(&base, "/pos/email/queue",
+            &serde_json::json!({"recipient":"ap@example.invalid","subject":"Statement 2026-12","body":"attached",
+                "customer_id":cust_id,"transaction_id":null,"attachment_type":"statement","attachment_ref":"2026-12"}),
+            Some(&token)).expect("statement email");
+        if (status != 200 && status != 201) || mail["status"].as_str() == Some("sent") {
+            eprintln!(
+                "SELFTEST FAIL slice17 statement email honesty: {}",
+                edge_error(status, &mail)
+            );
+            return 1;
+        }
+        // CCP capture query shape: seed a charge payment on the sale
+        // in the disposable DB, count it the way ccp_capture does.
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db ccp");
+            conn.execute("INSERT INTO payments (id,transaction_id,tender,amount,reference,created_at) VALUES (?1,?2,'charge_account','112.00','selftest',datetime('now'))",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), tx_id]).expect("seed charge payment");
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM payments p JOIN transactions t ON t.id=p.transaction_id WHERE p.tender='charge_account'",
+                [], |r| r.get(0)).expect("ccp count");
+            if n != 1 {
+                eprintln!("SELFTEST FAIL slice17 ccp capture count {n}");
+                return 1;
+            }
+        }
+        let (status, del) = http_post(
+            &base,
+            &format!("/pos/customers/contacts/{c2_id}/delete"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("contact delete");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice17 contact delete: {}",
+                edge_error(status, &del)
+            );
+            return 1;
+        }
+        eprintln!(
+            "SELFTEST slice17 contacts+primary+crm-note+statement-email-queued+ccp-capture ok"
+        );
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",

@@ -13,6 +13,9 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 17 v0.19.0 contractor depth: multi-contacts (migration 0045 +
+//! edge CRUD + Contacts tab), CCP charge-sales CSV capture (local only,
+//! not submitted), statement PDF save + email queue, post-sale CRM note.
 //! Slice 9 (v0.11.0) "Hand over the ticket": F8 invoice / F7 packing
 //! slip preview+print from the last completed transaction (edge
 //! GET /pos/transactions/{id}/invoice, reused not rebuilt), F12
@@ -267,6 +270,16 @@ struct App {
     cf_notes: String,
     job_code: String,
     job_name_new: String,
+    // slice 17 contractor: multi-contacts + post-sale CRM note
+    contact_rows: Vec<(String, String, String, String, String, bool)>, // id,name,role,email,phone,primary
+    contact_edit_id: String,
+    ct_name: String,
+    ct_role: String,
+    ct_email: String,
+    ct_phone: String,
+    ct_primary: bool,
+    crm_note_open: bool,
+    crm_note_text: String,
     // purchasing
     po_vendor: String,
     po_search: String,
@@ -714,6 +727,15 @@ impl App {
             cf_notes: String::new(),
             job_code: String::new(),
             job_name_new: String::new(),
+            contact_rows: Vec::new(),
+            contact_edit_id: String::new(),
+            ct_name: String::new(),
+            ct_role: String::new(),
+            ct_email: String::new(),
+            ct_phone: String::new(),
+            ct_primary: false,
+            crm_note_open: false,
+            crm_note_text: String::new(),
             po_vendor: String::new(),
             po_search: String::new(),
             po_lines: Vec::new(),
@@ -897,6 +919,22 @@ impl App {
         }
         if args.iter().any(|a| a == "--demo-override") {
             app.open_override();
+        }
+        if args.iter().any(|a| a == "--demo-crm-note") {
+            app.crm_note_open = true;
+        }
+        if args.iter().any(|a| a == "--demo-contacts") {
+            app.screen = Screen::Customers;
+            if !app.customers.is_empty() {
+                app.cust_detail = Some(0);
+                app.cust_tab = 1;
+                let c = app.customers[0].clone();
+                app.cust_fetch_tab(&c);
+            }
+        }
+        if args.iter().any(|a| a == "--demo-ccp") {
+            app.screen = Screen::Reports;
+            app.ccp_capture();
         }
         if args.iter().any(|a| a == "--demo-help") {
             app.help_open = true;
@@ -1332,7 +1370,7 @@ fn main() -> eframe::Result {
             "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
             | "--demo-help" | "--demo-layaway-pay" | "--demo-settings" | "--demo-firstrun"
             | "--demo-reports" | "--demo-closeout" | "--demo-inventory" | "--demo-receive"
-            | "--demo-colour" => {}
+            | "--demo-colour" | "--demo-crm-note" | "--demo-contacts" | "--demo-ccp" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new
             }

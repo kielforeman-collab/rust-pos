@@ -215,3 +215,64 @@ pub(crate) fn plain_edge_error(status: u16, v: &serde_json::Value) -> String {
         None => format!("The edge refused that (HTTP {status})"),
     }
 }
+
+/// Binary GET (statement PDF). Returns status + raw body bytes,
+/// de-chunked. Error bodies stay readable as lossy text by caller.
+pub(crate) fn http_get_bytes(
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let host = base.strip_prefix("http://").unwrap_or(base);
+    let mut stream =
+        std::net::TcpStream::connect(host).map_err(|e| format!("connect edge: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = &raw[split..];
+    if !head.contains("transfer-encoding: chunked") {
+        return Ok((status, body.to_vec()));
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let Ok(size) = usize::from_str_radix(String::from_utf8_lossy(&rest[..nl]).trim(), 16)
+        else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let start = nl + 2;
+        let end = (start + size).min(rest.len());
+        out.extend_from_slice(&rest[start..end]);
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    Ok((status, out))
+}

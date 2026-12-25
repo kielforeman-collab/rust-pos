@@ -556,8 +556,9 @@ use spiffs::{
     list_spiffs, pay_commission, update_salesperson, update_spiff,
 };
 use statements::{
-    create_customer_job, delete_customer_job, download_statement_pdf, list_customer_jobs,
-    list_statements, preview_statement, run_statements, update_customer_job,
+    create_customer_contact, create_customer_job, delete_customer_contact, delete_customer_job,
+    download_statement_pdf, list_customer_contacts, list_customer_jobs, list_statements,
+    preview_statement, run_statements, update_customer_contact, update_customer_job,
 };
 use tax_exempt_groups::{
     bi_tax_exempt_expiry, create_tax_exempt_group, get_customer_tax_exemption,
@@ -1283,6 +1284,18 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route(
             "/pos/customers/{id}/jobs",
             get(list_customer_jobs).post(create_customer_job),
+        )
+        .route(
+            "/pos/customers/{id}/contacts",
+            get(list_customer_contacts).post(create_customer_contact),
+        )
+        .route(
+            "/pos/customers/contacts/{contact_id}/update",
+            post(update_customer_contact),
+        )
+        .route(
+            "/pos/customers/contacts/{contact_id}/delete",
+            post(delete_customer_contact),
         )
         .route(
             "/pos/customers/jobs/{job_id}/update",
