@@ -478,9 +478,19 @@ pub struct ReportQuery {
 /// `?date=YYYY-MM-DD`, defaulting to today (UTC). A malformed date
 /// is a 400, not a silent default.
 fn report_date(query: &ReportQuery) -> Result<NaiveDate, (StatusCode, Json<ErrorResponse>)> {
+    Ok(optional_report_date(query)?.unwrap_or_else(|| chrono::Utc::now().date_naive()))
+}
+
+/// `?date=YYYY-MM-DD` with no default applied: `None` stays `None`
+/// so the caller can default in the store's timezone (daily usage
+/// buckets store-local; a UTC default is tomorrow every evening
+/// west of UTC). A malformed date is a 400.
+fn optional_report_date(
+    query: &ReportQuery,
+) -> Result<Option<NaiveDate>, (StatusCode, Json<ErrorResponse>)> {
     match &query.date {
-        None => Ok(chrono::Utc::now().date_naive()),
-        Some(text) => NaiveDate::from_str(text).map_err(|_| {
+        None => Ok(None),
+        Some(text) => NaiveDate::from_str(text).map(Some).map_err(|_| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -826,7 +836,7 @@ pub(super) async fn daily_usage(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<ReportQuery>,
 ) -> Result<Json<DailyUsageReport>, (StatusCode, Json<ErrorResponse>)> {
-    let date = report_date(&query)?;
+    let date = optional_report_date(&query)?;
     edge.daily_usage(date).await.map(Json).map_err(err_response)
 }
 

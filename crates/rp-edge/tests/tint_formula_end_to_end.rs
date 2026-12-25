@@ -313,13 +313,10 @@ async fn formula_tracking_and_daily_usage_end_to_end() {
     assert_eq!(history[0]["id"], created["id"]);
 
     // 6. Daily usage report summarizes the recorded formula and colorant usage.
-    let today = Utc::now().date_naive();
-    let (status, report) = get_json(
-        &edge,
-        &format!("/pos/reports/daily-usage?date={today}"),
-        manager,
-    )
-    .await;
+    // No ?date=: the default is store-local today (the seeded store
+    // is America/Los_Angeles; a UTC date is tomorrow every evening
+    // Pacific and the report comes back empty).
+    let (status, report) = get_json(&edge, "/pos/reports/daily-usage", manager).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["formulas_recorded"], 1);
     assert_eq!(report["total_tint_cost"]["amount"], "0.6050");

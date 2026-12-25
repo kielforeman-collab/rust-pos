@@ -126,7 +126,7 @@
 //! * `GET /pos/tinting/colorants` — org colorant catalog (formula tracking)
 //! * `GET /pos/tinting/colors?manufacturer=&query=` — color search
 //! * `GET /pos/reports/daily-usage?date=YYYY-MM-DD` — daily usage
-//!   report (defaults to today, UTC)
+//!   report (defaults to store-local today)
 //! * `GET /pos/reports/low-stock?date=YYYY-MM-DD` — low-stock
 //!   report (defaults to today, UTC)
 //! * `GET /bi/kpi?store_id=&start=&end=&as_of=` — KPI dashboard

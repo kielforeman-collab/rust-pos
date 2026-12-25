@@ -1,9 +1,19 @@
 name: CI
 
+# Dev builds run in the VM / on Kiel's machines. CI is for final
+# verification only: draft PRs are skipped, docs-only changes are
+# ignored, and [skip ci] in a commit message skips everything.
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   SQLX_OFFLINE: "true"
@@ -11,6 +21,7 @@ env:
 
 jobs:
   check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: groundbox-8vcpu
     steps:
       - uses: actions/checkout@v5
@@ -60,6 +71,7 @@ jobs:
         run: cargo test --workspace --doc
 
   frontend:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: groundbox-8vcpu
     strategy:
       matrix:
