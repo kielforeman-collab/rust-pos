@@ -4,6 +4,45 @@
 
 use crate::*;
 
+/// Slice 24 modal tender validation: single cash may be exact/overpay
+/// (empty = exact total), non-cash is exact total, split uses
+/// split_tender_check (cash may overpay, non-cash may not exceed total).
+fn tender_validation(
+    split_on: bool,
+    split_rows: &[SplitTender],
+    kind: usize,
+    cash_text: &str,
+    total: i64,
+) -> Result<(), String> {
+    if split_on {
+        let rows: Vec<(usize, i64)> = split_rows
+            .iter()
+            .map(|r| (r.kind, parse_cents(&r.amount_text)))
+            .collect();
+        split_tender_check(&rows, total).map(|_| ())
+    } else if kind == 0 {
+        if cash_text.trim().is_empty() {
+            Ok(())
+        } else {
+            let c = parse_cents(cash_text);
+            if c <= 0 {
+                Err("Enter the cash tendered amount.".into())
+            } else if c < total {
+                Err(format!(
+                    "Tendered {} is short of {} — {} still due.",
+                    money(c),
+                    money(total),
+                    money(total - c)
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    } else {
+        Ok(())
+    }
+}
+
 impl App {
     /// Slice 9 modals: recovery prompt, void confirm, doc preview.
     pub(crate) fn modals(&mut self, ctx: &egui::Context) {
@@ -382,7 +421,7 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        for (k, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                        for (k, label) in ["Cash", "Card", "On Account"].iter().enumerate() {
                             let b = egui::Button::new(*label).fill(if self.layaway_pay_kind == k {
                                 theme.accent
                             } else {
@@ -520,13 +559,31 @@ impl App {
                             .color(theme.accent),
                     );
                     for line in [
-                        "F1 Help (this overlay) · F2 Search field",
-                        "F4 Complete sale · F5 Save (hold) · F6 Void ticket",
-                        "F7 Packing slip · F8 Print invoice · F12 Email invoice",
-                        "F11 Deposit — layaway deposit on the current ticket",
-                        "F3 Misc — miscellaneous line (description, qty, unit price) on the MISC item",
-                        "F10 Map — customer / ship-to / job addresses, copy or open in maps",
-                        "Order Type Sale/Quote/Hold routes Complete (F4). Salesperson defaults to the cashier.",
+                        "F1 Help · F2 Search · F3 Misc · F4 Complete",
+                        "F5 Save (hold) · F6 Void · F7 Packing · F8 Print",
+                        "F10 Map · F11 Deposit (layaway) · F12 Email  (F9 not wired)",
+                        "F3: misc line on MISC · F10: billing/ship-to/job addresses",
+                        "Order Type Sale/Quote/Hold routes F4; salesperson = cashier",
+                    ] {
+                        ui.label(line);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Keyboard & Tender")
+                            .strong()
+                            .color(theme.accent),
+                    );
+                    for line in [
+                        "Tab = next field · F2 search: type code + Enter adds top match",
+                        "Repeated Enter walks closing; F4 on Sale opens Tender modal",
+                        "Quote/Hold/Return unchanged; Esc cancels, ticket untouched",
+                        "Tender letters (only when no text field has focus):",
+                        "C Cash · V Visa · M Mastercard · A Amex · D Debit",
+                        "E Interac e-Transfer · O On Account (never \"Charge\")",
+                        "Amount field: digits/Tab/Enter/Esc; Enter completes when valid",
+                        "Split tender in modal: cash may overpay, other kinds may not",
+                        "Card: key amount into Moneris manually; no card data in POS",
+                        "On Account: credit hold/enabled/limit; below-cost needs PIN",
                     ] {
                         ui.label(line);
                     }
@@ -537,13 +594,11 @@ impl App {
                             .color(theme.accent),
                     );
                     for line in [
-                        "Daily Work — holds, quotes, layaways, will-call/pickup, deliveries, POs. Row buttons act on that item.",
+                        "Daily Work — holds/quotes/layaways/pickups/deliveries/POs (row buttons act on row).",
                         "Point of Sale — till: search/scan, colours, tender, split tender, returns.",
-                        "Inventory — stock states, item record, pricing/costs.",
-                        "Customers — records, jobs, statements, charge accounts.",
-                        "Purchasing — create POs, receive selected PO.",
-                        "Reports — standard edge reports (day-end/GL pending).",
-                        "Settings — store, tax & eco, users, hardware, pricing, tint MCP, data/backup, appearance, about.",
+                        "Inventory — stock, items, pricing; Customers — records, jobs, charge accounts.",
+                        "Purchasing — POs; Reports — edge reports (day-end/GL pending).",
+                        "Settings — store, tax, users, hardware, pricing, tint, backup.",
                     ] {
                         ui.label(line);
                     }
@@ -1016,6 +1071,480 @@ impl App {
             self.disc_open = false;
         } else if cancel {
             self.disc_open = false;
+        }
+    }
+
+    /// Slice 24: Complete Sale tender modal (F4 / Complete button on
+    /// a Sale). Centred non-resizable dialog; Enter / Complete posts
+    /// via complete_sale and closes only on success; Esc cancels and
+    /// leaves the ticket untouched. No card data in POS — card tenders
+    /// show the amount to key into Moneris manually.
+    pub(crate) fn tender_modal(&mut self, ctx: &egui::Context) {
+        if !self.tender_open {
+            return;
+        }
+        let theme = self.theme;
+        let amount_id = egui::Id::new("tender_amount");
+        let split_amount_id = |i: usize| egui::Id::new(("tender_split_amount", i));
+        let total = self.tender_base_cents();
+        let customer_name = self
+            .till_customer
+            .and_then(|i| self.customers.get(i))
+            .map(|c| format!("{} — {}", c.account, c.name))
+            .unwrap_or_else(|| "CASH — Walk-in".to_string());
+
+        // Focus model (proved): on open, cash requests focus on the
+        // amount field; non-cash surrenders any focused id so the
+        // window has no text field focused and letter shortcuts work.
+        // While a text field is focused (ctx.memory focused id is a
+        // TextEdit, confirmed via ctx.text_edit_focused), letters are
+        // neither consumed nor treated as payment shortcuts — they
+        // just type into the field (amount digits / nothing harmful).
+        // Tab / Enter / Esc are handled separately and always work.
+        if self.tender_focus_pending {
+            self.tender_focus_pending = false;
+            if !self.split_on && self.tender_kind == 0 {
+                ctx.memory_mut(|m| m.request_focus(amount_id));
+            } else if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+
+        // Esc cancels back to the ticket untouched.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.tender_open = false;
+            self.tender_focus_pending = false;
+            return;
+        }
+
+        // Single-letter payment shortcuts only when no text field has
+        // focus. Shift is ignored logically by consume_key, so both
+        // lower and upper case letters map through
+        // payment_kind_for_letter; Ctrl/Cmd/Alt combinations (paste,
+        // etc.) never match.
+        let focused_id = ctx.memory(|m| m.focused());
+        let focused_modal_text = focused_id.is_some_and(|id| {
+            id == amount_id || (0..self.split_rows.len()).any(|i| id == split_amount_id(i))
+        });
+        let text_field_focused =
+            focused_modal_text || (focused_id.is_some() && ctx.text_edit_focused());
+        if !text_field_focused {
+            let letter_keys = [
+                (egui::Key::C, 'C'),
+                (egui::Key::V, 'V'),
+                (egui::Key::M, 'M'),
+                (egui::Key::A, 'A'),
+                (egui::Key::D, 'D'),
+                (egui::Key::E, 'E'),
+                (egui::Key::O, 'O'),
+            ];
+            let mut picked: Option<usize> = None;
+            for (key, letter) in letter_keys {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    picked = payment_kind_for_letter(letter);
+                    break;
+                }
+            }
+            if let Some(k) = picked {
+                self.tender_kind = k;
+                if !self.split_on && k == 0 {
+                    ctx.memory_mut(|m| m.request_focus(amount_id));
+                } else if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+        }
+
+        // Enter confirms when the current tender is valid and closes
+        // only on a successful complete_sale. Invalid Enter is a
+        // no-op (the inline still-due / split error explains why).
+        let pre_validation = tender_validation(
+            self.split_on,
+            &self.split_rows,
+            self.tender_kind,
+            &self.cash_text,
+            total,
+        );
+        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if enter && pre_validation.is_ok() && self.complete_sale() {
+            self.tender_open = false;
+            self.tender_focus_pending = false;
+            return;
+        }
+
+        let mut pick_kind: Option<usize> = None;
+        let mut split_toggle = false;
+        let mut add_row = false;
+        let mut remove_row: Option<usize> = None;
+        let mut fill_remaining = false;
+        let mut complete_clicked = false;
+        let mut cancel_clicked = false;
+
+        egui::Window::new("Complete Sale")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Amount Owing").strong().size(16.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(money(total))
+                                .strong()
+                                .size(30.0)
+                                .color(theme.accent),
+                        );
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(format!("Customer: {customer_name}"))
+                        .size(14.0)
+                        .color(theme.muted),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Select Tender")
+                        .strong()
+                        .size(15.0)
+                        .color(theme.accent_dark),
+                );
+                let col_w = ((ui.available_width() - 8.0) / 2.0).max(180.0);
+                for (row_idx, chunk) in PAYMENT_KINDS.chunks(2).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (col, (label, letter)) in chunk.iter().enumerate() {
+                            let k = row_idx * 2 + col;
+                            let (label, letter) = (*label, *letter);
+                            let selected = self.tender_kind == k;
+                            let text = egui::RichText::new(format!("[{letter}]  {label}"))
+                                .size(14.5)
+                                .color(if selected {
+                                    theme.on_accent
+                                } else {
+                                    theme.ink
+                                });
+                            let btn = egui::Button::new(text).fill(if selected {
+                                theme.accent
+                            } else {
+                                theme.panel
+                            });
+                            if ui.add_sized([col_w, 30.0], btn).clicked() {
+                                pick_kind = Some(k);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(2.0);
+                let split_btn = egui::Button::new(
+                    egui::RichText::new(if self.split_on {
+                        "Split tender: ON"
+                    } else {
+                        "Split tender"
+                    })
+                    .color(if self.split_on {
+                        theme.on_accent
+                    } else {
+                        theme.ink
+                    }),
+                )
+                .fill(if self.split_on {
+                    theme.accent
+                } else {
+                    theme.panel
+                });
+                if ui.add_sized([160.0, 28.0], split_btn).clicked() {
+                    split_toggle = true;
+                }
+                ui.separator();
+
+                if self.split_on {
+                    ui.label(
+                        egui::RichText::new("Split rows (cash may overpay for change; non-cash may not exceed the total)")
+                            .size(13.0)
+                            .color(theme.muted),
+                    );
+                    for i in 0..self.split_rows.len() {
+                        let current = PAYMENT_KINDS[self.split_rows[i]
+                            .kind
+                            .min(PAYMENT_KINDS.len() - 1)]
+                        .0;
+                        ui.horizontal(|ui| {
+                            let row = &mut self.split_rows[i];
+                            egui::ComboBox::from_id_salt(("tender_split_kind", i))
+                                .width(150.0)
+                                .height(30.0)
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    for (k, (label, letter)) in PAYMENT_KINDS.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut row.kind,
+                                            k,
+                                            format!("{label} ({letter})"),
+                                        );
+                                    }
+                                });
+                            ui.add_sized(
+                                [100.0, 30.0],
+                                egui::TextEdit::singleline(&mut row.amount_text)
+                                    .id(split_amount_id(i))
+                                    .hint_text("$"),
+                            );
+                            if ui
+                                .add_sized([80.0, 28.0], egui::Button::new("Remove"))
+                                .clicked()
+                            {
+                                remove_row = Some(i);
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized([130.0, 28.0], egui::Button::new("+ Add tender"))
+                            .clicked()
+                        {
+                            add_row = true;
+                        }
+                        if ui
+                            .add_sized([140.0, 28.0], egui::Button::new("Fill remaining"))
+                            .clicked()
+                        {
+                            fill_remaining = true;
+                        }
+                    });
+                    let rows: Vec<(usize, i64)> = self
+                        .split_rows
+                        .iter()
+                        .map(|r| (r.kind, parse_cents(&r.amount_text)))
+                        .collect();
+                    let paid: i64 = rows.iter().map(|(_, c)| *c).sum();
+                    match split_tender_check(&rows, total) {
+                        Ok((_, change)) if change > 0 => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Paid {} · Change due {}",
+                                    money(paid),
+                                    money(change)
+                                ))
+                                .strong()
+                                .color(theme.success),
+                            );
+                        }
+                        Ok(_) => {
+                            ui.label(
+                                egui::RichText::new(format!("Paid {} · exact", money(paid)))
+                                    .strong()
+                                    .color(theme.success),
+                            );
+                        }
+                        Err(e) => {
+                            ui.label(egui::RichText::new(e).size(14.0).color(theme.error));
+                        }
+                    }
+                    if self.split_rows.iter().any(|r| (1..=4).contains(&r.kind)) {
+                        ui.label(
+                            egui::RichText::new(
+                                "Card portion may carry the card surcharge — edge total is final.",
+                            )
+                            .size(13.0)
+                            .color(theme.muted),
+                        );
+                    }
+                } else if self.tender_kind == 0 {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Amount Tendered").size(15.0));
+                        ui.add_sized(
+                            [150.0, 32.0],
+                            egui::TextEdit::singleline(&mut self.cash_text)
+                                .id(amount_id)
+                                .hint_text(format!("Exact — {}", money(total))),
+                        );
+                        ui.label(
+                            egui::RichText::new("Cash").size(14.0).color(theme.muted),
+                        );
+                    });
+                    if self.cash_text.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Exact {} · no change",
+                                money(total)
+                            ))
+                            .color(theme.success),
+                        );
+                    } else {
+                        let tendered = parse_cents(&self.cash_text);
+                        if tendered > total {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Change due {}",
+                                    money(tendered - total)
+                                ))
+                                .strong()
+                                .size(17.0)
+                                .color(theme.success),
+                            );
+                        } else if tendered == total {
+                            ui.label(
+                                egui::RichText::new("Exact — no change")
+                                    .strong()
+                                    .color(theme.success),
+                            );
+                        } else if tendered > 0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} still due",
+                                    money(total - tendered)
+                                ))
+                                .strong()
+                                .size(17.0)
+                                .color(theme.error),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Enter the cash tendered amount.")
+                                    .color(theme.error),
+                            );
+                        }
+                    }
+                } else {
+                    let label = PAYMENT_KINDS
+                        .get(self.tender_kind)
+                        .map(|(l, _)| *l)
+                        .unwrap_or("Tender");
+                    let msg = match self.tender_kind {
+                        1..=4 => format!(
+                            "Key {} into the Moneris terminal for {label}. No card data is stored in POS.",
+                            money(total)
+                        ),
+                        5 => format!(
+                            "Interac e-Transfer: request {} and confirm receipt on your device.",
+                            money(total)
+                        ),
+                        6 => format!(
+                            "On Account: post {} to {customer_name}. Credit hold / enabled / limit guardrails apply at Complete.",
+                            money(total)
+                        ),
+                        _ => format!("Tender {label}: {}", money(total)),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(msg)
+                                .size(14.5)
+                                .color(theme.ink),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                if let Some((true, msg)) = &self.status_msg {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(13.0)
+                            .color(theme.error),
+                    );
+                }
+
+                let can_confirm = tender_validation(
+                    self.split_on,
+                    &self.split_rows,
+                    self.tender_kind,
+                    &self.cash_text,
+                    total,
+                )
+                .is_ok();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let complete = egui::Button::new(
+                        egui::RichText::new("Complete")
+                            .size(16.0)
+                            .strong()
+                            .color(theme.on_accent),
+                    )
+                    .fill(if can_confirm {
+                        theme.success
+                    } else {
+                        theme.muted
+                    })
+                    .min_size(egui::vec2(220.0, 40.0));
+                    if ui.add_enabled(can_confirm, complete).clicked() {
+                        complete_clicked = true;
+                    }
+                    if ui
+                        .add_sized([160.0, 40.0], egui::Button::new("Cancel (Esc)"))
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if let Some(k) = pick_kind {
+            self.tender_kind = k;
+            if !self.split_on && k == 0 {
+                ctx.memory_mut(|m| m.request_focus(amount_id));
+            } else if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+        if split_toggle {
+            self.split_on = !self.split_on;
+            if self.split_on && self.split_rows.is_empty() {
+                self.split_rows = vec![
+                    SplitTender {
+                        kind: 0,
+                        amount_text: String::new(),
+                    },
+                    SplitTender {
+                        kind: 1,
+                        amount_text: String::new(),
+                    },
+                ];
+            }
+            if self.split_on {
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+            } else if self.tender_kind == 0 {
+                ctx.memory_mut(|m| m.request_focus(amount_id));
+            }
+        }
+        if let Some(i) = remove_row {
+            if i < self.split_rows.len() {
+                self.split_rows.remove(i);
+            }
+        }
+        if add_row {
+            self.split_rows.push(SplitTender {
+                kind: 0,
+                amount_text: String::new(),
+            });
+        }
+        if fill_remaining {
+            let others: i64 = self
+                .split_rows
+                .iter()
+                .skip(1)
+                .map(|r| parse_cents(&r.amount_text))
+                .sum();
+            let rem = (total - others).max(0);
+            if let Some(first) = self.split_rows.first_mut() {
+                first.amount_text = format!("{}.{:02}", rem / 100, rem % 100);
+            }
+        }
+        let committed = !cancel_clicked
+            && complete_clicked
+            && tender_validation(
+                self.split_on,
+                &self.split_rows,
+                self.tender_kind,
+                &self.cash_text,
+                total,
+            )
+            .is_ok()
+            && self.complete_sale();
+        if cancel_clicked || committed {
+            self.tender_open = false;
+            self.tender_focus_pending = false;
         }
     }
 }

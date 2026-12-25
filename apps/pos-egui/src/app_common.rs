@@ -23,6 +23,39 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// Slice 24: Till header with the invoice number in the header
+    /// row. If a sale was completed this session show its real
+    /// doc number; otherwise a plain placeholder — never invent one.
+    pub(crate) fn till_header(&self, ui: &mut egui::Ui, title: &str) {
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).heading().strong());
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Till 1 · Order Entry").color(theme.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let who = self
+                    .till_customer
+                    .and_then(|i| self.customers.get(i))
+                    .map(|c| format!("{} — {}", c.account, c.name))
+                    .unwrap_or_else(|| "Walk-in customer".to_string());
+                ui.label(egui::RichText::new(who).color(theme.accent).strong());
+                ui.add_space(10.0);
+                if let Some(txn) = &self.last_txn {
+                    ui.label(
+                        egui::RichText::new(format!("Invoice {}", txn.doc))
+                            .strong()
+                            .color(theme.ink),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Invoice # assigned on Complete").color(theme.muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
     /// Start the embedded edge on the REAL store DB after an explicit
     /// click — same embedded-edge shape the Tauri app uses. Until this
     /// is clicked the GUI is read-only and never writes the real DB.

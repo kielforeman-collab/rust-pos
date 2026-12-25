@@ -50,6 +50,23 @@
 //! price-level % editing (Settings > Pricing over
 //! POST /pricing/levels/{id}, matrix rule synced in the same
 //! transaction so pricing moves) and format.rs unit tests.
+//! Slice 24 v0.26.0 tender modal: Complete Sale (F4/button) opens
+//! a centred non-resizable modal with Amount Owing, Cash / Visa /
+//! Mastercard / Amex / Debit / Interac e-Transfer / On Account
+//! (letter keys C/V/M/A/D/E/O only when no text field has focus),
+//! cash amount tendered with exact change / still due, card amount
+//! to key into Moneris, split tender inside the modal, and the old
+//! permanent tender pane / cash denominations removed. Payment kind
+//! indices are now 0 Cash, 1 Visa, 2 Mastercard, 3 Amex, 4 Debit,
+//! 5 E-Transfer, 6 On Account; draft version 2 migrates v1
+//! 0->0, 1(Card)->1(Visa), 2(Charge)->6(On Account). The totals
+//! pane keeps compact subtotal/GST/PST/eco/total, status, Override
+//! PIN, sign-in and Complete with no ScrollArea. F-key rail is
+//! narrower (80px), full Till height, own painter icons, reserved
+//! first so narrowing never hides it; search results and tender
+//! extras no longer scroll (only the cart list does); search field
+//! capped, Enter adds exact SKU/UPC or top match; invoice number
+//! (last completed, else "assigned on Complete") in Till header.
 //! Slice 19 v0.21.0 price import + labels + EDI honest GUI:
 //! Purchasing gains Price import (CSV load/preview old->new,
 //! apply in batches via POST /pos/inventory/import; pricing
@@ -171,6 +188,7 @@ mod config;
 mod db_load;
 mod draft;
 mod edge_client;
+mod fkey_icons;
 mod format;
 mod mcp;
 mod model;
@@ -266,8 +284,13 @@ struct App {
     job_name: String,
     po_number: String,
     selected_line: Option<usize>,
-    tender_kind: usize, // 0 cash, 1 card, 2 charge
+    tender_kind: usize, // slice 24: index into PAYMENT_KINDS (0 Cash..6 On Account)
     cash_text: String,
+    /// Slice 24: Complete Sale tender modal is open.
+    tender_open: bool,
+    /// Slice 24: one-shot focus setup when the tender modal opens
+    /// (cash amount field, else no text field so letters work).
+    tender_focus_pending: bool,
     // slice 20: order type, salesperson, F3/F10 dialogs, AR callout
     order_type: usize,                  // 0 Sale, 1 Quote, 2 Hold
     salespeople: Vec<(String, String)>, // (salespeople.id, label)
@@ -508,7 +531,7 @@ struct App {
     help_open: bool,
     layaway_pay: Option<QueueRow>, // layaway being paid (dialog)
     layaway_pay_text: String,
-    layaway_pay_kind: usize, // 0 cash, 1 card, 2 charge
+    layaway_pay_kind: usize, // 0 cash, 1 card, 2 On Account
     layaway_pay_error: Option<String>,
     // slice 12: Settings tabs + first-run setup
     settings_tab: usize,
@@ -600,7 +623,59 @@ fn level_index_for_customer(c: &Customer) -> usize {
         .unwrap_or(0)
 }
 
-/// One split-tender row (slice 10). kind: 0 cash, 1 card, 2 charge.
+/// Slice 24 payment kinds: label + single-letter keyboard shortcut,
+/// in index order used everywhere (`tender_kind`, split rows, draft).
+/// "On Account" is never labelled "Charge" in the UI.
+const PAYMENT_KINDS: [(&str, char); 7] = [
+    ("Cash", 'C'),
+    ("Visa", 'V'),
+    ("Mastercard", 'M'),
+    ("Amex", 'A'),
+    ("Debit", 'D'),
+    ("E-Transfer", 'E'),
+    ("On Account", 'O'),
+];
+
+/// Case-insensitive letter shortcut -> payment kind index. Pure for
+/// selftest and the tender modal focus model.
+fn payment_kind_for_letter(c: char) -> Option<usize> {
+    let upper = c.to_ascii_uppercase();
+    PAYMENT_KINDS.iter().position(|(_, key)| *key == upper)
+}
+
+/// Payment kind index -> the edge's TenderKind (branded cards, not
+/// generic Card; On Account maps to ChargeAccount backend kind).
+fn payment_tender_kind(kind: usize) -> rp_edge::TenderKind {
+    match kind {
+        0 => rp_edge::TenderKind::Cash,
+        1 => rp_edge::TenderKind::Visa,
+        2 => rp_edge::TenderKind::Mastercard,
+        3 => rp_edge::TenderKind::Amex,
+        4 => rp_edge::TenderKind::Debit,
+        5 => rp_edge::TenderKind::ETransfer,
+        6 => rp_edge::TenderKind::ChargeAccount,
+        _ => rp_edge::TenderKind::Cash,
+    }
+}
+
+/// Cash tendered for the sale body: empty (or unparseable/zero)
+/// means exact total; otherwise the parsed amount (cash may overpay
+/// for change, underpay is refused by the modal / edge).
+fn cash_tendered_cents(cash_text: &str, total: i64) -> i64 {
+    if cash_text.trim().is_empty() {
+        total
+    } else {
+        let c = parse_cents(cash_text);
+        if c <= 0 {
+            total
+        } else {
+            c
+        }
+    }
+}
+
+/// One split-tender row (slice 10; slice 24 kinds 0..6). kind:
+/// index into PAYMENT_KINDS.
 #[derive(Clone)]
 struct SplitTender {
     kind: usize,
@@ -628,7 +703,7 @@ fn split_tender_check(rows: &[(usize, i64)], total: i64) -> Result<(i64, i64), S
     }
     if non_cash > total {
         return Err(format!(
-            "Card/charge tenders ({}) exceed the total ({}) — only cash can overpay for change.",
+            "Non-cash tenders ({}) exceed the total ({}) — only cash can overpay for change.",
             money(non_cash),
             money(total)
         ));
@@ -655,7 +730,7 @@ fn guardrail_blocker(
     c: &Customer,
     po_number: &str,
     job_name: &str,
-    tender_kind: usize, // 0 cash, 1 card, 2 charge
+    tender_kind: usize, // slice 24: 0 Cash..6 On Account (6 = On Account)
     total_cents: i64,
 ) -> Option<String> {
     if c.require_po && po_number.trim().is_empty() {
@@ -670,22 +745,22 @@ fn guardrail_blocker(
             c.name
         ));
     }
-    if tender_kind == 2 {
+    if tender_kind == 6 {
         if c.credit_hold {
             return Some(format!(
-                "{} is on CREDIT HOLD — charge is blocked. Take cash/card, or have the hold released on the customer record.",
+                "{} is on CREDIT HOLD — On Account is blocked. Take cash/card, or have the hold released on the customer record.",
                 c.name
             ));
         }
         if !c.charge_enabled {
             return Some(format!(
-                "Charge is not enabled for {} — take cash/card, or enable charge on the customer record.",
+                "On Account is not enabled for {} — take cash/card, or enable On Account on the customer record.",
                 c.name
             ));
         }
         if c.credit_limit_cents > 0 && total_cents > c.credit_limit_cents {
             return Some(format!(
-                "This sale ({}) alone exceeds {}'s credit limit ({}) — charge blocked.",
+                "This sale ({}) alone exceeds {}'s credit limit ({}) — On Account blocked.",
                 money(total_cents),
                 c.name,
                 money(c.credit_limit_cents)
@@ -741,16 +816,6 @@ fn misc_entry(desc: &str, qty_text: &str, price_text: &str) -> Result<(String, i
     }
     Ok((desc, qty, cents))
 }
-
-/// Cash denomination quick buttons (slice 20): label + cents.
-/// Exact is handled separately (the sale total).
-const CASH_DENOMS: [(&str, i64); 5] = [
-    ("$5", 500),
-    ("$10", 1000),
-    ("$20", 2000),
-    ("$50", 5000),
-    ("$100", 10000),
-];
 
 /// Parse a percent like "10" / "12.5" into hundredths of a
 /// percent (10% = 1000), exact integer math, no float. Slice 21.
@@ -986,6 +1051,8 @@ impl App {
             selected_line: Some(0),
             tender_kind: 0,
             cash_text: String::new(),
+            tender_open: false,
+            tender_focus_pending: false,
             order_type: 0,
             salespeople,
             salesperson_pick: None,
@@ -1278,6 +1345,14 @@ impl App {
                     amount_text: String::new(),
                 },
             ];
+            app.tender_open = true;
+            app.tender_focus_pending = true;
+        }
+        if args.iter().any(|a| a == "--demo-tender") {
+            // Screenshot harness: open the Complete Sale tender modal
+            // (labelled demo via --demo-* capture; cart is real seed).
+            app.tender_open = true;
+            app.tender_focus_pending = true;
         }
         if args.iter().any(|a| a == "--demo-deposit") {
             app.deposit_open = true;
@@ -1766,6 +1841,7 @@ impl eframe::App for App {
                 }
             });
         self.modals(&ctx);
+        self.tender_modal(&ctx);
         self.slice10_modals(&ctx);
         self.slice11_modals(&ctx);
         self.slice20_modals(&ctx);
@@ -1846,6 +1922,7 @@ fn main() -> eframe::Result {
             }
             "--demo-void"
             | "--demo-split"
+            | "--demo-tender"
             | "--demo-deposit"
             | "--demo-override"
             | "--demo-help"

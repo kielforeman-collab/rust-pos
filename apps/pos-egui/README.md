@@ -206,3 +206,21 @@ labelling. Still blocked/labelled, not faked: day-end
 cash + GL (Kiel screenshots), integrated payments / CCP
 submit / EDI transport / autopay / gift-card ledger
 (credentials/decisions), BC EHF rates unverified.
+Slice 24 (v0.26.0, draft slice — not merged): Tender moves into a
+Complete Sale / F4 modal on a Sale (Amount Owing, Select Tender,
+Amount Tendered) instead of a permanent right pane — C Cash,
+V Visa, M Mastercard, A Amex, D Debit, E Interac e-Transfer,
+O On Account (never "Charge"), with letter keys only when no text
+field has focus, Enter to complete when valid, Esc to cancel back
+to the ticket untouched, and split tender rows inside the modal
+(denomination shortcut buttons removed). Card amounts are keyed
+manually into the Moneris terminal — no card data in POS; On
+Account keeps credit hold / not-enabled / limit guardrails and the
+below-cost manager override PIN. Compact Till layout: invoice
+number in the header (last completed invoice, or "Invoice # assigned
+on Complete" — never invented), visible totals block, narrower
+full-height F-key rail with drawn icons, capped search field, and
+only the main sale list scrolls. Keyboard-only sale: F2 search →
+type code + Enter adds the top match → Tab through fields → F4 →
+letter + Enter. Ticket draft version bumps 1→2 (v1 0 Cash / 1
+Card→Visa / 2 Charge→On Account maps on load).
