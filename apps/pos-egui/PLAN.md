@@ -197,3 +197,16 @@ Nav is switchable **top or left, default left**, toggle in the GUI
 `~/.config/rust-pos-egui/config.toml` (`nav = "left"|"top"`),
 survives restart. `--nav top|left` overrides for one run
 (screenshots) without persisting.
+
+## Theming (Kiel, Dec 24 — architecture now, variants later)
+
+Token-based from the start: a `Theme` struct of colour / spacing /
+radius / font-size tokens; screens read tokens, no hardcoded colours
+in screen code. This slice ships only the **clean default theme**
+(the prototype look). Later variants map to the existing five
+shared themes (`apps/shared-themes`: Expanse Ops default, Mono
+Document B/W, Dark W/B, LCARS TNG, TOS) — LCARS/Expanse explicitly
+deferred by Kiel; start clean, add variants once screens settle.
+Theme choice will persist alongside nav orientation in
+`~/.config/rust-pos-egui/config.toml`, and eventually follow the
+account preference like the web frontends (`/pos/auth/me/theme`).

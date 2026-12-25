@@ -5,11 +5,13 @@ Native egui front end for Rust POS, built slice by slice. See
 rp-edge HTTP on 127.0.0.1, same shape as Tauri), screen order, and
 safety rules.
 
-Slice 1 (v0.3.0): Till with Order Entry grid + F-key rail + stock
+Slice 1 (v0.3.3): Till with Order Entry grid + F-key rail + stock
 panel + sign-in/tender/checkout against a DB **copy** only
 (`--checkout-db <copy>`, COPY MODE banner; default launch is
 read-only against the real DB), Inventory with item-record detail,
-Customers list/search/detail (Properties live, other tabs pending).
+Customers list/search/detail (Properties live, other tabs pending),
+inventory edit save via edge (copy + sign-in), token-based theme
+(clean default; variants later), nav top/left persisted.
 
 ```bash
 cargo run -p pos-egui --release            # Till, read-only, ~/pos-desktop.db

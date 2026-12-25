@@ -8,19 +8,73 @@
 use eframe::egui;
 use std::time::Instant;
 
-// ---------- palette: clean counter-POS, Decor-Fusion-inspired structure ----------
-const NAVY: egui::Color32 = egui::Color32::from_rgb(0x1b, 0x3a, 0x5c);
-const NAVY_DARK: egui::Color32 = egui::Color32::from_rgb(0x13, 0x2c, 0x47);
-const TEAL: egui::Color32 = egui::Color32::from_rgb(0x0e, 0x7c, 0x86);
-const TEAL_DARK: egui::Color32 = egui::Color32::from_rgb(0x0a, 0x63, 0x6b);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x8e, 0x4f);
-const BG: egui::Color32 = egui::Color32::from_rgb(0xee, 0xf1, 0xf4);
-const PANEL: egui::Color32 = egui::Color32::WHITE;
-const BORDER: egui::Color32 = egui::Color32::from_rgb(0xd4, 0xdb, 0xe2);
-const INK: egui::Color32 = egui::Color32::from_rgb(0x1c, 0x27, 0x33);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(0x5d, 0x6d, 0x7d);
-const ROW_ALT: egui::Color32 = egui::Color32::from_rgb(0xf4, 0xf7, 0xfa);
-const AMBER_BG: egui::Color32 = egui::Color32::from_rgb(0xff, 0xf4, 0xdb);
+// ---------- theme tokens ----------
+// Token-based theming from the start (Kiel, Dec 24): screens read
+// Theme tokens, never hardcoded colours. This slice ships only the
+// clean default theme; Expanse/Mono/Dark/LCARS/TOS variants (see
+// apps/shared-themes) come later once screens settle.
+#[derive(Clone, Copy)]
+struct Theme {
+    name: &'static str,
+    nav_bg: egui::Color32,
+    nav_bg_dark: egui::Color32,
+    nav_muted: egui::Color32,
+    nav_text_muted: egui::Color32,
+    accent: egui::Color32,
+    accent_dark: egui::Color32,
+    success: egui::Color32,
+    bg: egui::Color32,
+    panel: egui::Color32,
+    border: egui::Color32,
+    ink: egui::Color32,
+    muted: egui::Color32,
+    row_alt: egui::Color32,
+    row_selected: egui::Color32,
+    hover_bg: egui::Color32,
+    active_bg: egui::Color32,
+    selection_bg: egui::Color32,
+    amber_bg: egui::Color32,
+    amber_text: egui::Color32,
+    error: egui::Color32,
+    on_accent: egui::Color32,
+    radius: f32,
+    card_radius: f32,
+    spacing: f32,
+    font_body: f32,
+    font_small: f32,
+    font_heading: f32,
+}
+
+const CLEAN_THEME: Theme = Theme {
+    name: "Clean",
+    nav_bg: egui::Color32::from_rgb(0x1b, 0x3a, 0x5c),
+    nav_bg_dark: egui::Color32::from_rgb(0x13, 0x2c, 0x47),
+    nav_muted: egui::Color32::from_rgb(0x8f, 0xa6, 0xbb),
+    nav_text_muted: egui::Color32::from_rgb(0xb9, 0xcb, 0xdb),
+    accent: egui::Color32::from_rgb(0x0e, 0x7c, 0x86),
+    accent_dark: egui::Color32::from_rgb(0x0a, 0x63, 0x6b),
+    success: egui::Color32::from_rgb(0x1e, 0x8e, 0x4f),
+    bg: egui::Color32::from_rgb(0xee, 0xf1, 0xf4),
+    panel: egui::Color32::WHITE,
+    border: egui::Color32::from_rgb(0xd4, 0xdb, 0xe2),
+    ink: egui::Color32::from_rgb(0x1c, 0x27, 0x33),
+    muted: egui::Color32::from_rgb(0x5d, 0x6d, 0x7d),
+    row_alt: egui::Color32::from_rgb(0xf4, 0xf7, 0xfa),
+    row_selected: egui::Color32::from_rgb(0xdc, 0xe9, 0xf5),
+    hover_bg: egui::Color32::from_rgb(0xe3, 0xec, 0xf5),
+    active_bg: egui::Color32::from_rgb(0xd7, 0xea, 0xec),
+    selection_bg: egui::Color32::from_rgb(0xc9, 0xe6, 0xe9),
+    amber_bg: egui::Color32::from_rgb(0xff, 0xf4, 0xdb),
+    amber_text: egui::Color32::from_rgb(0x7a, 0x5a, 0x00),
+    error: egui::Color32::from_rgb(0xb0, 0x23, 0x2a),
+    on_accent: egui::Color32::WHITE,
+    radius: 6.0,
+    card_radius: 8.0,
+    spacing: 8.0,
+    font_body: 14.5,
+    font_small: 12.5,
+    font_heading: 20.0,
+};
 
 #[derive(Clone)]
 struct Product {
@@ -119,7 +173,16 @@ struct App {
     cust_filtered: Vec<usize>,
     cust_dirty: bool,
     cust_detail: Option<usize>,
+    // inventory edit buffers (detail item index they belong to)
+    inv_edit_for: Option<usize>,
+    inv_edit_name: String,
+    inv_edit_list: String,
+    inv_edit_cost: String,
+    inv_edit_upc: String,
+    inv_edit_category: String,
+    inv_edit_uom: String,
     nav_top: bool,
+    theme: Theme,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -304,7 +367,7 @@ impl App {
             cart.push(CartLine {
                 product: i,
                 qty: 2,
-                note: Some("Colour: OC-130 Cloud White · Gennex 32 shots/fl oz".into()),
+                note: Some("Gennex 32 shots/fl oz · OC-130".into()),
             });
         }
         if let Some(i) = find("8110-001") {
@@ -355,7 +418,15 @@ impl App {
             cust_filtered: Vec::new(),
             cust_dirty: true,
             cust_detail,
+            inv_edit_for: None,
+            inv_edit_name: String::new(),
+            inv_edit_list: String::new(),
+            inv_edit_cost: String::new(),
+            inv_edit_upc: String::new(),
+            inv_edit_category: String::new(),
+            inv_edit_uom: String::new(),
             nav_top: load_nav_top(),
+            theme: CLEAN_THEME,
             screenshot_out,
             frames: 0,
             started,
@@ -604,22 +675,22 @@ fn selftest_checkout() -> i32 {
     0
 }
 
-fn style(ctx: &egui::Context) {
+fn style(ctx: &egui::Context, theme: Theme) {
     let mut v = egui::Visuals::light();
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = PANEL;
-    v.faint_bg_color = ROW_ALT;
-    v.override_text_color = Some(INK);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
-    v.widgets.inactive.bg_fill = PANEL;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, INK);
+    v.panel_fill = theme.bg;
+    v.window_fill = theme.panel;
+    v.extreme_bg_color = theme.panel;
+    v.faint_bg_color = theme.row_alt;
+    v.override_text_color = Some(theme.ink);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme.border);
+    v.widgets.inactive.bg_fill = theme.panel;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.border);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, theme.ink);
     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xe8, 0xf2, 0xf4);
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, TEAL);
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(0xd7, 0xea, 0xec);
-    v.selection.bg_fill = egui::Color32::from_rgb(0xc9, 0xe6, 0xe9);
-    v.selection.stroke = egui::Stroke::new(1.0, TEAL_DARK);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
+    v.widgets.active.bg_fill = theme.active_bg;
+    v.selection.bg_fill = theme.selection_bg;
+    v.selection.stroke = egui::Stroke::new(1.0, theme.accent_dark);
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -627,58 +698,58 @@ fn style(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(6);
+        w.corner_radius = egui::CornerRadius::same(theme.radius as u8);
     }
     ctx.set_visuals(v);
     let mut s = (*ctx.style_of(egui::Theme::Light)).clone();
     s.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(theme.font_body, egui::FontFamily::Proportional),
     );
     s.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(theme.font_body, egui::FontFamily::Proportional),
     );
     s.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+        egui::FontId::new(theme.font_heading, egui::FontFamily::Proportional),
     );
     s.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.5, egui::FontFamily::Proportional),
+        egui::FontId::new(theme.font_small, egui::FontFamily::Proportional),
     );
     s.text_styles.insert(
         egui::TextStyle::Monospace,
         egui::FontId::new(13.5, egui::FontFamily::Monospace),
     );
-    s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    s.spacing.item_spacing = egui::vec2(theme.spacing, 6.0);
     s.spacing.button_padding = egui::vec2(12.0, 7.0);
     s.spacing.interact_size.y = 34.0;
     ctx.set_style_of(egui::Theme::Light, s);
 }
 
-fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn card<R>(theme: Theme, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(PANEL)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(8.0)
+        .fill(theme.panel)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .corner_radius(theme.card_radius)
         .inner_margin(egui::Margin::same(12))
         .show(ui, add)
         .inner
 }
 
-fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> bool {
+fn nav_item(theme: Theme, ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 6.0, TEAL);
+        painter.rect_filled(rect, 6.0, theme.accent);
     } else if enabled && resp.hovered() {
-        painter.rect_filled(rect, 6.0, NAVY_DARK);
+        painter.rect_filled(rect, 6.0, theme.nav_bg_dark);
     }
     let color = if enabled || selected {
-        egui::Color32::WHITE
+        theme.on_accent
     } else {
-        egui::Color32::from_rgb(0x8f, 0xa6, 0xbb)
+        theme.nav_muted
     };
     painter.text(
         rect.left_center() + egui::vec2(14.0, 0.0),
@@ -709,6 +780,7 @@ fn col_text_center(ui: &egui::Ui, rect: egui::Rect, x: f32, w: f32, text: &str, 
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let theme = self.theme;
         let ctx = ui.ctx().clone();
         if self.first_frame_ms.is_none() {
             self.first_frame_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
@@ -764,20 +836,20 @@ impl eframe::App for App {
             egui::Panel::top(egui::Id::new("nav_top"))
                 .exact_size(58.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(NAVY)
+                .frame(egui::Frame::new().fill(theme.nav_bg)
                     .inner_margin(egui::Margin::symmetric(12, 8)))
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(egui::RichText::new("Rust POS").size(20.0).strong()
-                            .color(egui::Color32::WHITE));
+                            .color(theme.on_accent));
                         ui.add_space(14.0);
                         for (label, target) in nav_items {
                             let selected = target == Some(self.screen);
                             let btn = egui::Button::new(egui::RichText::new(label).size(15.0)
                                 .color(if target.is_some() || selected {
-                                    egui::Color32::WHITE
-                                } else { egui::Color32::from_rgb(0x8f, 0xa6, 0xbb) }))
-                                .fill(if selected { TEAL } else { NAVY })
+                                    theme.on_accent
+                                } else { theme.nav_muted }))
+                                .fill(if selected { theme.accent } else { theme.nav_bg })
                                 .stroke(egui::Stroke::NONE)
                                 .min_size(egui::vec2(118.0, 40.0));
                             if ui.add_enabled(target.is_some(), btn).clicked() {
@@ -792,7 +864,7 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(format!(
                                 "v{} · {} products", env!("CARGO_PKG_VERSION"),
                                 self.products.len()))
-                                .small().color(egui::Color32::from_rgb(0xb9, 0xcb, 0xdb)));
+                                .small().color(theme.nav_text_muted));
                         });
                     });
                 });
@@ -800,18 +872,18 @@ impl eframe::App for App {
             egui::Panel::left(egui::Id::new("nav"))
                 .exact_size(184.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(NAVY)
+                .frame(egui::Frame::new().fill(theme.nav_bg)
                     .inner_margin(egui::Margin::same(12)))
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Rust POS").size(22.0).strong()
-                        .color(egui::Color32::WHITE));
+                        .color(theme.on_accent));
                     ui.label(egui::RichText::new(format!(
                         "{} · MAIN · CAD", self.store_name))
-                        .small().color(egui::Color32::from_rgb(0xb9, 0xcb, 0xdb)));
+                        .small().color(theme.nav_text_muted));
                     ui.add_space(18.0);
                     for (label, target) in nav_items {
-                        if nav_item(ui, label, target == Some(self.screen),
+                        if nav_item(theme, ui, label, target == Some(self.screen),
                                     target.is_some()) {
                             if let Some(t) = target { self.screen = t; }
                         }
@@ -823,7 +895,7 @@ impl eframe::App for App {
                             self.customers.len(), self.db_load_ms,
                             if self.edge_base.is_some() { "\nCOPY MODE checkout" }
                             else { "\nread-only" }))
-                            .small().color(egui::Color32::from_rgb(0xb9, 0xcb, 0xdb)));
+                            .small().color(theme.nav_text_muted));
                         if ui.button("Nav: Left").clicked() {
                             self.nav_top = true;
                             save_nav_top(true);
@@ -836,7 +908,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(theme.bg)
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| match self.screen {
@@ -849,16 +921,17 @@ impl eframe::App for App {
 
 impl App {
     fn header(&self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        let theme = self.theme;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).heading().strong());
             ui.add_space(10.0);
-            ui.label(egui::RichText::new(subtitle).color(MUTED));
+            ui.label(egui::RichText::new(subtitle).color(theme.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let who = self.till_customer
                     .and_then(|i| self.customers.get(i))
                     .map(|c| format!("{} — {}", c.account, c.name))
                     .unwrap_or_else(|| "Walk-in customer".to_string());
-                ui.label(egui::RichText::new(who).color(NAVY).strong());
+                ui.label(egui::RichText::new(who).color(theme.nav_bg).strong());
             });
         });
         ui.add_space(8.0);
@@ -971,6 +1044,7 @@ impl App {
     }
 
     fn till(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
         // F-keys mirror the right rail.
         let fkey = ui.ctx().input(|i| {
             [egui::Key::F1, egui::Key::F2, egui::Key::F3, egui::Key::F4,
@@ -994,15 +1068,15 @@ impl App {
 
         self.header(ui, "Point of Sale", "Till 1 · Order Entry");
         // Customer / job strip (legacy counter top)
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Order Type").small().color(MUTED));
+                    ui.label(egui::RichText::new("Order Type").small().color(theme.muted));
                     ui.add_sized([110.0, 34.0], egui::Button::new("Sale"));
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Customer").small().color(MUTED));
+                    ui.label(egui::RichText::new("Customer").small().color(theme.muted));
                     ui.horizontal(|ui| {
                         let who = self.till_customer
                             .and_then(|i| self.customers.get(i))
@@ -1017,19 +1091,19 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Job / Ship To").small().color(MUTED));
+                    ui.label(egui::RichText::new("Job / Ship To").small().color(theme.muted));
                     ui.add_sized([190.0, 34.0], egui::TextEdit::singleline(&mut self.job_name)
                         .hint_text("Temp - for this order only"));
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Purchase Order").small().color(MUTED));
+                    ui.label(egui::RichText::new("Purchase Order").small().color(theme.muted));
                     ui.add_sized([120.0, 34.0],
                         egui::TextEdit::singleline(&mut self.po_number));
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Price Level").small().color(MUTED));
+                    ui.label(egui::RichText::new("Price Level").small().color(theme.muted));
                     egui::ComboBox::from_id_salt("price_level")
                         .width(150.0).height(34.0)
                         .selected_text(egui::RichText::new(
@@ -1044,9 +1118,9 @@ impl App {
         });
         ui.add_space(8.0);
         // Scan/search + fixed results panel (never a popup)
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Scan / Search  (F2)").strong().color(NAVY));
+                ui.label(egui::RichText::new("Scan / Search  (F2)").strong().color(theme.nav_bg));
                 ui.add_sized([ui.available_width() - 150.0, 36.0],
                     egui::TextEdit::singleline(&mut self.till_search)
                         .id(egui::Id::new("till_search"))
@@ -1060,20 +1134,21 @@ impl App {
                     .filter(|(_, p)| p.search_text.contains(&q))
                     .take(24).map(|(i, _)| i).collect()
             } else { Vec::new() };
-            egui::Frame::new().fill(ROW_ALT)
-                .stroke(egui::Stroke::new(1.0, BORDER))
+            egui::Frame::new().fill(theme.row_alt)
+                .stroke(egui::Stroke::new(1.0, theme.border))
                 .corner_radius(6.0).inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_height(64.0);
+                    ui.set_width(ui.available_width());
+                    ui.set_height(40.0);
                     if q.len() < 2 {
                         ui.label(egui::RichText::new(
                             "Type at least 2 characters — matches appear here. \
-                             Click a row to add it to the order grid.").color(MUTED));
+                             Click a row to add it to the order grid.").color(theme.muted));
                     } else if hits.is_empty() {
-                        ui.label(egui::RichText::new("No matches.").color(MUTED));
+                        ui.label(egui::RichText::new("No matches.").color(theme.muted));
                     } else {
                         egui::ScrollArea::vertical().auto_shrink([false, false])
-                            .max_height(60.0)
+                            .max_height(38.0)
                             .show(ui, |ui| {
                                 for i in hits {
                                     let (sku, name, vendor, list) = {
@@ -1086,15 +1161,15 @@ impl App {
                                         egui::Sense::click());
                                     if resp.hovered() {
                                         ui.painter().rect_filled(rect, 4.0,
-                                            egui::Color32::from_rgb(0xe3, 0xec, 0xf5));
+                                            theme.hover_bg);
                                     }
                                     let mono = egui::FontId::new(13.0, egui::FontFamily::Monospace);
                                     let body = egui::FontId::new(14.0, egui::FontFamily::Proportional);
                                     let rw = rect.width();
-                                    col_text(ui, rect, 0.0, 140.0, &sku, mono, INK, false);
-                                    col_text(ui, rect, 148.0, rw - 460.0, &name, body.clone(), INK, false);
-                                    col_text(ui, rect, rw - 300.0, 190.0, &vendor, body.clone(), MUTED, false);
-                                    col_text(ui, rect, rw - 90.0, 90.0, &money(list), body, INK, true);
+                                    col_text(ui, rect, 0.0, 140.0, &sku, mono, theme.ink, false);
+                                    col_text(ui, rect, 148.0, rw - 460.0, &name, body.clone(), theme.ink, false);
+                                    col_text(ui, rect, rw - 300.0, 190.0, &vendor, body.clone(), theme.muted, false);
+                                    col_text(ui, rect, rw - 90.0, 90.0, &money(list), body, theme.ink, true);
                                     if resp.clicked() {
                                         if let Some(pos) = self.cart.iter()
                                             .position(|l| l.product == i) {
@@ -1123,8 +1198,8 @@ impl App {
             let left_w = ui.available_width() - 252.0 - 104.0 - 16.0;
             ui.allocate_ui_with_layout(egui::vec2(left_w, main_h),
                 egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                card(ui, |ui| {
-                    ui.set_min_height(main_h - 92.0);
+                card(theme, ui, |ui| {
+                    ui.set_min_height(main_h - 84.0);
                     let cw = ui.available_width();
                     // Item | Description | Qty | UM | List | Disc | Unit | Total | x
                     let desc_w = (cw - 552.0).max(170.0);
@@ -1137,7 +1212,7 @@ impl App {
                     let x_x = amt_x + 82.0;
                     let (hrect, _) = ui.allocate_exact_size(
                         egui::vec2(cw, 20.0), egui::Sense::hover());
-                    let hf = egui::FontId::new(12.5, egui::FontFamily::Proportional);
+                    let hf = egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
                     for (x, w, t, right) in [
                         (0.0, 110.0, "Item", false),
                         (118.0, desc_w, "Description", false),
@@ -1148,12 +1223,12 @@ impl App {
                         (unit_x, 68.0, "Unit Price", true),
                         (amt_x, 76.0, "Total", true),
                     ] {
-                        col_text(ui, hrect, x, w, t, hf.clone(), MUTED, right);
+                        col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
                     }
                     ui.separator();
                     let mut remove: Option<usize> = None;
                     egui::ScrollArea::vertical().auto_shrink([false, false])
-                        .max_height(main_h - 170.0)
+                        .max_height(main_h - 162.0)
                         .show(ui, |ui| {
                             for idx in 0..self.cart.len() {
                                 let (sku, name, vendor, uom, list, unit) = {
@@ -1169,24 +1244,24 @@ impl App {
                                 if resp.clicked() { self.selected_line = Some(idx); }
                                 if self.selected_line == Some(idx) {
                                     ui.painter().rect_filled(rect, 4.0,
-                                        egui::Color32::from_rgb(0xdc, 0xe9, 0xf5));
+                                        theme.row_selected);
                                 } else if idx % 2 == 1 {
-                                    ui.painter().rect_filled(rect, 4.0, ROW_ALT);
+                                    ui.painter().rect_filled(rect, 4.0, theme.row_alt);
                                 }
                                 let mono = egui::FontId::new(13.0, egui::FontFamily::Monospace);
                                 let body = egui::FontId::new(14.0, egui::FontFamily::Proportional);
-                                col_text(ui, rect, 0.0, 110.0, &sku, mono, INK, false);
+                                col_text(ui, rect, 0.0, 110.0, &sku, mono, theme.ink, false);
                                 let dclip = egui::Rect::from_min_size(
                                     egui::pos2(rect.min.x + 118.0, rect.min.y),
                                     egui::vec2(desc_w, 42.0));
                                 let painter = ui.painter().with_clip_rect(dclip);
                                 painter.text(egui::pos2(dclip.min.x, rect.min.y + 12.0),
-                                    egui::Align2::LEFT_CENTER, &name, body.clone(), INK);
+                                    egui::Align2::LEFT_CENTER, &name, body.clone(), theme.ink);
                                 painter.text(egui::pos2(dclip.min.x, rect.min.y + 31.0),
                                     egui::Align2::LEFT_CENTER,
                                     note.as_deref().unwrap_or(&vendor),
                                     egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                                    MUTED);
+                                    theme.muted);
                                 let qy = rect.center().y - 13.0;
                                 if ui.put(egui::Rect::from_min_size(
                                     egui::pos2(rect.min.x + qty_x, qy), egui::vec2(26.0, 26.0)),
@@ -1195,7 +1270,7 @@ impl App {
                                     self.cart[idx].qty -= 1;
                                 }
                                 col_text_center(ui, rect, qty_x + 26.0, 30.0,
-                                    &format!("{qty:.2}"), body.clone(), INK);
+                                    &format!("{qty}.00"), body.clone(), theme.ink);
                                 if ui.put(egui::Rect::from_min_size(
                                     egui::pos2(rect.min.x + qty_x + 56.0, qy),
                                     egui::vec2(26.0, 26.0)),
@@ -1204,17 +1279,17 @@ impl App {
                                 }
                                 col_text(ui, rect, um_x, 42.0,
                                     if uom.is_empty() { "Each" } else { &uom },
-                                    body.clone(), MUTED, false);
+                                    body.clone(), theme.muted, false);
                                 col_text(ui, rect, list_x, 68.0, &money(list),
-                                    body.clone(), MUTED, true);
+                                    body.clone(), theme.muted, true);
                                 let disc = list - unit;
                                 col_text(ui, rect, disc_x, 50.0,
                                     &if disc > 0 { money(disc) } else { "—".into() },
-                                    body.clone(), MUTED, true);
+                                    body.clone(), theme.muted, true);
                                 col_text(ui, rect, unit_x, 68.0, &money(unit),
-                                    body.clone(), INK, true);
+                                    body.clone(), theme.ink, true);
                                 col_text(ui, rect, amt_x, 76.0, &money(unit * qty),
-                                    body, INK, true);
+                                    body, theme.ink, true);
                                 if ui.put(egui::Rect::from_min_size(
                                     egui::pos2(rect.min.x + x_x, qy), egui::vec2(26.0, 26.0)),
                                     egui::Button::new("x")).clicked() {
@@ -1227,7 +1302,7 @@ impl App {
                                 ui.vertical_centered(|ui| {
                                     ui.label(egui::RichText::new(
                                         "No lines — scan or search to start the order.")
-                                        .color(MUTED).size(15.0));
+                                        .color(theme.muted).size(15.0));
                                 });
                             }
                         });
@@ -1237,16 +1312,16 @@ impl App {
                     }
                     // Entry row (legacy grid foot)
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("*").strong().color(TEAL_DARK));
+                        ui.label(egui::RichText::new("*").strong().color(theme.accent_dark));
                         ui.label(egui::RichText::new(
                             "Next item: scan barcode or search above (F2)")
-                            .color(MUTED).small());
+                            .color(theme.muted).small());
                     });
                 });
                 ui.add_space(8.0);
                 // Stock panel for selected line
-                card(ui, |ui| {
-                    ui.set_min_height(52.0);
+                card(theme, ui, |ui| {
+                    ui.set_min_height(36.0);
                     let sel = self.selected_line
                         .and_then(|i| self.cart.get(i))
                         .map(|l| &self.products[l.product]);
@@ -1254,9 +1329,8 @@ impl App {
                         ui.label(egui::RichText::new(match sel {
                             Some(pr) => format!("Stock — {}", pr.sku),
                             None => "Stock".to_string(),
-                        }).strong().color(NAVY));
-                    });
-                    ui.horizontal(|ui| {
+                        }).strong().color(theme.nav_bg));
+                        ui.add_space(24.0);
                         for (label, val) in [
                             ("On Hand", sel.map(|p| p.on_hand.clone())
                                 .unwrap_or_else(|| "—".into())),
@@ -1265,11 +1339,9 @@ impl App {
                             ("Allocated", "—".to_string()),
                             ("On Order", "—".to_string()),
                         ] {
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(label).small().color(MUTED));
-                                ui.label(egui::RichText::new(val).strong().size(16.0));
-                            });
-                            ui.add_space(36.0);
+                            ui.label(egui::RichText::new(label).small().color(theme.muted));
+                            ui.label(egui::RichText::new(val).strong().size(16.0));
+                            ui.add_space(28.0);
                         }
                     });
                 });
@@ -1278,7 +1350,7 @@ impl App {
             // Totals + tender (bottom-right placement)
             ui.allocate_ui_with_layout(egui::vec2(252.0, main_h),
                 egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                card(ui, |ui| {
+                card(theme, ui, |ui| {
                     ui.set_min_height(main_h - 24.0);
                     let (subtotal, gst, pst, total) = self.totals();
                     let items: i64 = self.cart.iter().map(|l| l.qty).sum();
@@ -1299,27 +1371,27 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(money(total))
-                                .strong().size(24.0).color(NAVY));
+                                .strong().size(24.0).color(theme.nav_bg));
                         });
                     });
                     ui.label(egui::RichText::new(
                         "Estimate — edge totals at checkout are authoritative.")
-                        .small().color(MUTED));
+                        .small().color(theme.muted));
                     ui.add_space(10.0);
                     // Sign-in / session / read-only state
                     if self.edge_base.is_none() {
-                        egui::Frame::new().fill(AMBER_BG).corner_radius(6.0)
+                        egui::Frame::new().fill(theme.amber_bg).corner_radius(6.0)
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new(
                                     "Read-only: real DB. Checkout runs only in \
                                      COPY MODE (--checkout-db <copy>).")
-                                    .small().color(egui::Color32::from_rgb(0x7a, 0x5a, 0x00)));
+                                    .small().color(theme.amber_text));
                             });
                     } else if let Some(name) = self.session.as_ref().map(|(_, n)| n.clone()) {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("Signed in: {name}"))
-                                .small().color(GREEN).strong());
+                                .small().color(theme.success).strong());
                             if ui.small_button("Sign out").clicked() {
                                 self.session = None;
                             }
@@ -1327,32 +1399,32 @@ impl App {
                         ui.label(egui::RichText::new(format!(
                             "COPY MODE: {}", self.checkout_db_label.as_deref()
                                 .unwrap_or("")))
-                            .small().color(MUTED));
+                            .small().color(theme.muted));
                     } else {
                         ui.label(egui::RichText::new("Sign in to complete sales")
-                            .strong().color(NAVY));
-                        ui.add_sized([ui.available_width(), 32.0],
+                            .strong().color(theme.nav_bg));
+                        ui.add_sized([ui.available_width(), 28.0],
                             egui::TextEdit::singleline(&mut self.login_email)
                                 .hint_text("Email"));
-                        ui.add_sized([ui.available_width(), 32.0],
+                        ui.add_sized([ui.available_width(), 28.0],
                             egui::TextEdit::singleline(&mut self.login_password)
                                 .password(true).hint_text("Password"));
-                        if ui.add_sized([ui.available_width(), 36.0],
+                        if ui.add_sized([ui.available_width(), 32.0],
                             egui::Button::new("Sign In")).clicked() {
                             self.do_login();
                         }
                         ui.label(egui::RichText::new(format!(
                             "COPY MODE: {}", self.checkout_db_label.as_deref()
                                 .unwrap_or("")))
-                            .small().color(MUTED));
+                            .small().color(theme.muted));
                     }
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Payment").strong().color(NAVY));
+                    ui.label(egui::RichText::new("Payment").strong().color(theme.nav_bg));
                     ui.horizontal(|ui| {
                         for (i, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
                             let btn = egui::Button::new(*label)
-                                .fill(if self.tender_kind == i { TEAL } else { PANEL });
-                            if ui.add_sized([72.0, 38.0], btn).clicked() {
+                                .fill(if self.tender_kind == i { theme.accent } else { theme.panel });
+                            if ui.add_sized([72.0, 34.0], btn).clicked() {
                                 self.tender_kind = i;
                             }
                         }
@@ -1368,12 +1440,12 @@ impl App {
                         ui.horizontal(|ui| {
                             for (label, cents) in
                                 [("$20", 2000), ("$50", 5000), ("$100", 10000)] {
-                                if ui.add_sized([52.0, 34.0],
+                                if ui.add_sized([52.0, 30.0],
                                     egui::Button::new(label)).clicked() {
                                     self.cash_text = format!("{}.00", cents / 100);
                                 }
                             }
-                            if ui.add_sized([58.0, 34.0],
+                            if ui.add_sized([58.0, 30.0],
                                 egui::Button::new("Exact")).clicked() {
                                 self.cash_text =
                                     format!("{}.{:02}", total / 100, total % 100);
@@ -1383,7 +1455,7 @@ impl App {
                         if tendered > total {
                             ui.label(egui::RichText::new(format!(
                                 "Change due {}", money(tendered - total)))
-                                .strong().color(GREEN).size(16.0));
+                                .strong().color(theme.success).size(16.0));
                         }
                     }
                     ui.add_space(12.0);
@@ -1391,17 +1463,17 @@ impl App {
                         && self.session.is_some() && !self.cart.is_empty();
                     let complete = egui::Button::new(egui::RichText::new(
                         "Complete  (F4)").size(17.0).strong()
-                        .color(egui::Color32::WHITE))
-                        .fill(if can_complete { GREEN } else { MUTED })
-                        .min_size(egui::vec2(ui.available_width(), 52.0));
+                        .color(theme.on_accent))
+                        .fill(if can_complete { theme.success } else { theme.muted })
+                        .min_size(egui::vec2(ui.available_width(), 46.0));
                     if ui.add_enabled(can_complete, complete).clicked() {
                         complete_clicked = true;
                     }
                     if let Some((is_err, msg)) = &self.status_msg {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(msg).small().color(
-                            if *is_err { egui::Color32::from_rgb(0xb0, 0x23, 0x2a) }
-                            else { GREEN }));
+                            if *is_err { theme.error }
+                            else { theme.success }));
                     }
                 });
             });
@@ -1415,12 +1487,12 @@ impl App {
                     ("Packing Slip\nF7", 7), ("Print\nF8", 8),
                     ("Map\nF10", 10), ("Deposit\nF11", 11), ("Email\nF12", 12),
                 ] {
-                    let fill = if fkey_n == 4 { GREEN } else { PANEL };
-                    let color = if fkey_n == 4 { egui::Color32::WHITE } else { INK };
+                    let fill = if fkey_n == 4 { theme.success } else { theme.panel };
+                    let color = if fkey_n == 4 { theme.on_accent } else { theme.ink };
                     let btn = egui::Button::new(
                         egui::RichText::new(label).size(13.0).color(color))
                         .fill(fill)
-                        .min_size(egui::vec2(104.0, 40.0));
+                        .min_size(egui::vec2(104.0, 34.0));
                     if ui.add(btn).clicked() {
                         match fkey_n {
                             4 => complete_clicked = true,
@@ -1451,14 +1523,59 @@ impl App {
         }
     }
 
+    fn save_product_edit(&mut self, di: usize) {
+        let (Some(base), Some((token, _))) =
+            (self.edge_base.clone(), self.session.clone()) else { return };
+        let pr = self.products[di].clone();
+        let body = serde_json::json!({
+            "name": self.inv_edit_name.trim(),
+            "list_price": self.inv_edit_list.trim(),
+            "standard_cost": self.inv_edit_cost.trim(),
+            "msrp": if pr.msrp_cents > 0 {
+                serde_json::json!(format!("{}.{:02}",
+                    pr.msrp_cents / 100, pr.msrp_cents % 100))
+            } else { serde_json::Value::Null },
+            "map": null,
+            "upc": if self.inv_edit_upc.trim().is_empty() {
+                serde_json::Value::Null
+            } else { serde_json::json!(self.inv_edit_upc.trim()) },
+            "category": if self.inv_edit_category.trim().is_empty() {
+                serde_json::Value::Null
+            } else { serde_json::json!(self.inv_edit_category.trim()) },
+            "base_uom": self.inv_edit_uom.trim(),
+            "is_active": true,
+        });
+        let path = format!("/pos/inventory/products/{}", pr.id);
+        match http_post(&base, &path, &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let p = &mut self.products[di];
+                p.name = self.inv_edit_name.trim().to_string();
+                p.list_cents = parse_cents(&self.inv_edit_list);
+                p.cost_cents = parse_cents(&self.inv_edit_cost);
+                p.upc = self.inv_edit_upc.trim().to_string();
+                p.category = self.inv_edit_category.trim().to_string();
+                p.uom = self.inv_edit_uom.trim().to_string();
+                self.inv_dirty = true;
+                self.status_msg = Some((false, format!(
+                    "Saved {} — recorded in DB copy only.", pr.sku)));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Save failed: {}",
+                    edge_error(status, &v))));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Save failed: {e}"))),
+        }
+    }
+
     fn customers_screen(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
         if self.cust_dirty {
             self.refilter_customers();
         }
         self.header(ui, "Customers", "Customer records (read-only this slice)");
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Search").strong().color(NAVY));
+                ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
                 let resp = ui.add_sized([420.0, 38.0],
                     egui::TextEdit::singleline(&mut self.cust_search)
                         .hint_text("Account, name, phone, email, city…")
@@ -1468,41 +1585,41 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(format!(
-                        "{} customers", self.cust_filtered.len())).color(MUTED));
+                        "{} customers", self.cust_filtered.len())).color(theme.muted));
                 });
             });
         });
         ui.add_space(10.0);
         let detail_h = if self.cust_detail.is_some() { 238.0 } else { 0.0 };
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             let iw = ui.available_width();
-            let name_w = (iw - 760.0).max(220.0);
+            let name_w = (iw - 800.0).max(200.0);
             let type_x = 108.0 + name_w + 8.0;
             let phone_x = type_x + 118.0;
-            let email_x = phone_x + 148.0;
-            let city_x = email_x + 218.0;
-            let level_x = city_x + 138.0;
+            let email_x = phone_x + 140.0;
+            let city_x = email_x + 198.0;
+            let level_x = city_x + 118.0;
             let (hrect, _) = ui.allocate_exact_size(
                 egui::vec2(iw, 20.0), egui::Sense::hover());
-            let hf = egui::FontId::new(12.5, egui::FontFamily::Proportional);
+            let hf = egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
             for (x, w, t) in [
                 (0.0, 100.0, "ACCOUNT"), (108.0, name_w, "NAME"),
                 (type_x, 110.0, "TYPE"), (phone_x, 140.0, "PHONE"),
-                (email_x, 210.0, "EMAIL"), (city_x, 130.0, "CITY"),
+                (email_x, 190.0, "EMAIL"), (city_x, 110.0, "CITY"),
                 (level_x, 130.0, "PRICE LEVEL"),
             ] {
-                col_text(ui, hrect, x, w, t, hf.clone(), MUTED, false);
+                col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, false);
             }
             ui.separator();
             if self.customers.is_empty() {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(
-                        "No customers in this database yet.").size(17.0).color(MUTED));
+                        "No customers in this database yet.").size(17.0).color(theme.muted));
                     ui.label(egui::RichText::new(
                         "Create/edit lands with the Customers write slice; \
                          walk-in sales work without a customer record.")
-                        .color(MUTED));
+                        .color(theme.muted));
                 });
                 ui.set_min_height(ui.available_height() - detail_h - 40.0);
             } else {
@@ -1520,21 +1637,21 @@ impl App {
                             }
                             if self.cust_detail == Some(filtered[row]) {
                                 ui.painter().rect_filled(rect, 0.0,
-                                    egui::Color32::from_rgb(0xdc, 0xe9, 0xf5));
+                                    theme.row_selected);
                             } else if row % 2 == 1 {
-                                ui.painter().rect_filled(rect, 0.0, ROW_ALT);
+                                ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                             }
                             let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
-                            let body = egui::FontId::new(14.5, egui::FontFamily::Proportional);
-                            col_text(ui, rect, 0.0, 100.0, &c.account, mono, INK, false);
-                            col_text(ui, rect, 108.0, name_w, &c.name, body.clone(), INK, false);
-                            col_text(ui, rect, type_x, 110.0, &c.cust_type, body.clone(), MUTED, false);
-                            col_text(ui, rect, phone_x, 140.0, &c.phone, body.clone(), INK, false);
-                            col_text(ui, rect, email_x, 210.0, &c.email, body.clone(), MUTED, false);
-                            col_text(ui, rect, city_x, 130.0, &c.city, body.clone(), INK, false);
+                            let body = egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
+                            col_text(ui, rect, 0.0, 100.0, &c.account, mono, theme.ink, false);
+                            col_text(ui, rect, 108.0, name_w, &c.name, body.clone(), theme.ink, false);
+                            col_text(ui, rect, type_x, 110.0, &c.cust_type, body.clone(), theme.muted, false);
+                            col_text(ui, rect, phone_x, 140.0, &c.phone, body.clone(), theme.ink, false);
+                            col_text(ui, rect, email_x, 190.0, &c.email, body.clone(), theme.muted, false);
+                            col_text(ui, rect, city_x, 110.0, &c.city, body.clone(), theme.ink, false);
                             col_text(ui, rect, level_x, 130.0,
                                 if c.price_level.is_empty() { "Retail" } else { &c.price_level },
-                                body, INK, false);
+                                body, theme.ink, false);
                         }
                     });
             }
@@ -1542,11 +1659,11 @@ impl App {
         if let Some(di) = self.cust_detail {
             if let Some(c) = self.customers.get(di).cloned() {
                 ui.add_space(10.0);
-                card(ui, |ui| {
+                card(theme, ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!(
                             "Customer {} — {}", c.account, c.name))
-                            .strong().color(NAVY).size(17.0));
+                            .strong().color(theme.nav_bg).size(17.0));
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             if ui.button("Close").clicked() {
@@ -1554,7 +1671,7 @@ impl App {
                             }
                             if ui.add(egui::Button::new(
                                 egui::RichText::new("Use on Till")
-                                    .color(egui::Color32::WHITE)).fill(TEAL)).clicked() {
+                                    .color(theme.on_accent)).fill(theme.accent)).clicked() {
                                 self.till_customer = Some(di);
                                 self.screen = Screen::Till;
                             }
@@ -1566,7 +1683,7 @@ impl App {
                         let field = |ui: &mut egui::Ui, label: &str, val: &str| {
                             ui.horizontal(|ui| {
                                 ui.add_sized([118.0, 20.0], egui::Label::new(
-                                    egui::RichText::new(label).small().color(MUTED)));
+                                    egui::RichText::new(label).small().color(theme.muted)));
                                 ui.label(if val.is_empty() { "—" } else { val });
                             });
                         };
@@ -1604,7 +1721,7 @@ impl App {
                     if !c.notes.is_empty() {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(format!("Notes: {}", c.notes))
-                            .color(MUTED));
+                            .color(theme.muted));
                     }
                     ui.add_space(6.0);
                     // Kiel-approved tab structure. Properties is live
@@ -1614,7 +1731,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let _ = ui.add(egui::Button::new(
                             egui::RichText::new("Properties")
-                                .color(egui::Color32::WHITE)).fill(TEAL));
+                                .color(theme.on_accent)).fill(theme.accent));
                         for tab in ["Contacts", "Jobs", "History", "Aging",
                                     "Credit", "Special Pricing",
                                     "Sales Summary", "Sales Detail",
@@ -1629,13 +1746,14 @@ impl App {
     }
 
     fn inventory(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
         if self.inv_dirty {
             self.refilter_inventory();
         }
         self.header(ui, "Inventory Maintenance", "Live catalog from the store database");
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Search").strong().color(NAVY));
+                ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
                 let resp = ui.add_sized(
                     [420.0, 38.0],
                     egui::TextEdit::singleline(&mut self.inv_search)
@@ -1679,7 +1797,7 @@ impl App {
                             self.inv_filtered.len(),
                             self.inv_filter_ms
                         ))
-                        .color(MUTED),
+                        .color(theme.muted),
                     );
                 });
             });
@@ -1687,7 +1805,7 @@ impl App {
         ui.add_space(10.0);
 
         // columns at fixed positions — dropdowns/tables never clip or squeeze
-        card(ui, |ui| {
+        card(theme, ui, |ui| {
             let iw = ui.available_width();
             let extra = (iw - 1118.0).max(0.0);
             let desc_w = 350.0 + extra * 0.55;
@@ -1698,7 +1816,7 @@ impl App {
             let cost_x = list_x + 83.0;
             let upc_x = cost_x + 95.0;
             let (hrect, _) = ui.allocate_exact_size(egui::vec2(iw, 20.0), egui::Sense::hover());
-            let hf = egui::FontId::new(12.5, egui::FontFamily::Proportional);
+            let hf = egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
             for (x, w, t, right) in [
                 (0.0, 140.0, "SKU", false),
                 (148.0, desc_w, "DESCRIPTION", false),
@@ -1708,7 +1826,7 @@ impl App {
                 (cost_x, 75.0, "COST", true),
                 (upc_x, 120.0, "UPC", false),
             ] {
-                col_text(ui, hrect, x, w, t, hf.clone(), MUTED, right);
+                col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
             }
             ui.separator();
             let row_h = 30.0;
@@ -1722,19 +1840,19 @@ impl App {
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
                         if resp.double_clicked() { self.inv_detail = Some(filtered[row]); }
                         if self.inv_detail == Some(filtered[row]) {
-                            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(0xdc,0xe9,0xf5));
+                            ui.painter().rect_filled(rect, 0.0, theme.row_selected);
                         } else if row % 2 == 1 {
-                            ui.painter().rect_filled(rect, 0.0, ROW_ALT);
+                            ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                         }
                         let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
-                        let body = egui::FontId::new(14.5, egui::FontFamily::Proportional);
-                        col_text(ui, rect, 0.0, 140.0, &pr.sku, mono.clone(), INK, false);
-                        col_text(ui, rect, 148.0, desc_w, &pr.name, body.clone(), INK, false);
-                        col_text(ui, rect, vend_x, 130.0, &pr.vendor, body.clone(), INK, false);
-                        col_text(ui, rect, cat_x, cat_w, &pr.category, body.clone(), MUTED, false);
-                        col_text(ui, rect, list_x, 75.0, &money(pr.list_cents), body.clone(), INK, true);
-                        col_text(ui, rect, cost_x, 75.0, &money(pr.cost_cents), body.clone(), MUTED, true);
-                        col_text(ui, rect, upc_x, 120.0, &pr.upc, mono, MUTED, false);
+                        let body = egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
+                        col_text(ui, rect, 0.0, 140.0, &pr.sku, mono.clone(), theme.ink, false);
+                        col_text(ui, rect, 148.0, desc_w, &pr.name, body.clone(), theme.ink, false);
+                        col_text(ui, rect, vend_x, 130.0, &pr.vendor, body.clone(), theme.ink, false);
+                        col_text(ui, rect, cat_x, cat_w, &pr.category, body.clone(), theme.muted, false);
+                        col_text(ui, rect, list_x, 75.0, &money(pr.list_cents), body.clone(), theme.ink, true);
+                        col_text(ui, rect, cost_x, 75.0, &money(pr.cost_cents), body.clone(), theme.muted, true);
+                        col_text(ui, rect, upc_x, 120.0, &pr.upc, mono, theme.muted, false);
                     }
                 });
         });
@@ -1744,11 +1862,11 @@ impl App {
             // levels + costs tables; OK/Cancel footer. Read-only slice.
             let pr = self.products[di].clone();
             ui.add_space(10.0);
-            card(ui, |ui| {
+            card(theme, ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!(
                         "Item {} — {}", pr.sku, pr.name))
-                        .strong().color(NAVY).size(17.0));
+                        .strong().color(theme.nav_bg).size(17.0));
                     ui.with_layout(egui::Layout::right_to_left(
                         egui::Align::Center), |ui| {
                         if ui.button("Close").clicked() { self.inv_detail = None; }
@@ -1759,7 +1877,7 @@ impl App {
                     let field = |ui: &mut egui::Ui, label: &str, val: &str| {
                         ui.horizontal(|ui| {
                             ui.add_sized([104.0, 20.0], egui::Label::new(
-                                egui::RichText::new(label).small().color(MUTED)));
+                                egui::RichText::new(label).small().color(theme.muted)));
                             ui.label(if val.is_empty() { "—" } else { val });
                         });
                     };
@@ -1786,13 +1904,13 @@ impl App {
                         egui::Align::TOP), |ui| {
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(money(pr.list_cents))
-                                .size(26.0).strong().color(TEAL_DARK));
+                                .size(26.0).strong().color(theme.accent_dark));
                             ui.label(egui::RichText::new("List Price")
-                                .small().color(MUTED));
+                                .small().color(theme.muted));
                             ui.label(egui::RichText::new(money(pr.cost_cents))
-                                .size(20.0).strong().color(NAVY));
+                                .size(20.0).strong().color(theme.nav_bg));
                             ui.label(egui::RichText::new("Standard Cost")
-                                .small().color(MUTED));
+                                .small().color(theme.muted));
                         });
                     });
                 });
@@ -1800,7 +1918,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     let _ = ui.add(egui::Button::new(
                         egui::RichText::new("Pricing and Costs")
-                            .color(egui::Color32::WHITE)).fill(TEAL));
+                            .color(theme.on_accent)).fill(theme.accent));
                     for tab in ["Properties", "Purchasing And Stocking",
                                 "Store Availability", "Sales - Summary",
                                 "Sales - Detail", "History"] {
@@ -1812,7 +1930,7 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Price Levels")
-                            .strong().color(NAVY));
+                            .strong().color(theme.nav_bg));
                         for (name, off) in PRICE_LEVELS {
                             ui.horizontal(|ui| {
                                 ui.add_sized([150.0, 20.0],
@@ -1831,7 +1949,7 @@ impl App {
                     ui.add_space(48.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Costs")
-                            .strong().color(NAVY));
+                            .strong().color(theme.nav_bg));
                         for (label, val) in [
                             ("Standard", money(pr.cost_cents)),
                             ("PO Cost", "—".to_string()),
@@ -1848,17 +1966,66 @@ impl App {
                     ui.add_space(48.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Alternate Units Of Measure")
-                            .strong().color(NAVY));
+                            .strong().color(theme.nav_bg));
                         ui.label(egui::RichText::new(
                             "None loaded (pending inventory slice).")
-                            .color(MUTED));
+                            .color(theme.muted));
                     });
                 });
                 ui.add_space(8.0);
+                // Edit (name/list/cost/UPC/category/UOM) — save goes
+                // through the edge API, COPY MODE + sign-in only.
+                if self.inv_edit_for != Some(di) {
+                    self.inv_edit_for = Some(di);
+                    self.inv_edit_name = pr.name.clone();
+                    self.inv_edit_list = format!("{}.{:02}",
+                        pr.list_cents / 100, pr.list_cents % 100);
+                    self.inv_edit_cost = format!("{}.{:02}",
+                        pr.cost_cents / 100, pr.cost_cents % 100);
+                    self.inv_edit_upc = pr.upc.clone();
+                    self.inv_edit_category = pr.category.clone();
+                    self.inv_edit_uom = pr.uom.clone();
+                }
+                let can_edit = self.edge_base.is_some() && self.session.is_some();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Edit:").strong().color(theme.nav_bg));
+                    ui.label("Name");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_name).desired_width(260.0));
+                    ui.label("List $");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_list).desired_width(70.0));
+                    ui.label("Cost $");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_cost).desired_width(70.0));
+                    ui.label("UPC");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_upc).desired_width(120.0));
+                    ui.label("Category");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_category).desired_width(150.0));
+                    ui.label("UOM");
+                    ui.add_enabled(can_edit, egui::TextEdit::singleline(
+                        &mut self.inv_edit_uom).desired_width(56.0));
+                    if ui.add_enabled(can_edit, egui::Button::new(
+                        egui::RichText::new("Save").color(theme.on_accent))
+                        .fill(theme.success)).clicked() {
+                        self.save_product_edit(di);
+                    }
+                });
+                if !can_edit {
+                    ui.label(egui::RichText::new(
+                        "Editing needs COPY MODE (--checkout-db) and sign-in on the Till.")
+                        .small().color(theme.muted));
+                }
+                if let Some((is_err, msg)) = &self.status_msg {
+                    ui.label(egui::RichText::new(msg).small().color(
+                        if *is_err { theme.error } else { theme.success }));
+                }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(
-                        "Read-only detail — edit lands with Inventory slice.")
-                        .small().color(MUTED));
+                        "Detail layout: item-record structure, read-only tabs pending.")
+                        .small().color(theme.muted));
                     ui.with_layout(egui::Layout::right_to_left(
                         egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked() {
@@ -1866,7 +2033,7 @@ impl App {
                         }
                         if ui.add(egui::Button::new(
                             egui::RichText::new("OK")
-                                .color(egui::Color32::WHITE)).fill(TEAL)).clicked() {
+                                .color(theme.on_accent)).fill(theme.accent)).clicked() {
                             self.inv_detail = None;
                         }
                     });
@@ -1954,7 +2121,7 @@ fn main() -> eframe::Result {
         "Rust POS — egui",
         options,
         Box::new(move |cc| {
-            style(&cc.egui_ctx);
+            style(&cc.egui_ctx, CLEAN_THEME);
             Ok(Box::new(App::new(db_path, screen, screenshot_out, started, till_search_arg, inv_detail_arg, cust_detail_arg, checkout_db)))
         }),
     )

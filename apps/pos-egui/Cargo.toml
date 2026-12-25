@@ -1,6 +1,6 @@
 [package]
 name = "pos-egui"
-version = "0.3.0"
+version = "0.3.3"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 description = "Rust POS egui interface — Till (checkout via embedded rp-edge on a DB copy), Inventory, Customers"
