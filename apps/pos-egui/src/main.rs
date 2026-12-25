@@ -1,4 +1,7 @@
-//! Rust POS — egui interface, slice 1 (Till + Inventory + Customers).
+//! Rust POS — egui interface (Till, Inventory, Customers,
+//! Purchasing, Reports, Settings). Slice 4 adds Reports + Settings;
+//! day-end cash summary / GL ledger layouts await Kiel's screenshots
+//! and are labelled pending, never invented.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -72,9 +75,9 @@ const CLEAN_THEME: Theme = Theme {
     radius: 6.0,
     card_radius: 8.0,
     spacing: 8.0,
-    font_body: 15.5,
-    font_small: 14.0,
-    font_heading: 21.0,
+    font_body: 16.0,
+    font_small: 15.0,
+    font_heading: 22.0,
 };
 
 #[derive(Clone)]
@@ -136,6 +139,8 @@ enum Screen {
     Inventory,
     Customers,
     Purchasing,
+    Reports,
+    Settings,
 }
 
 struct App {
@@ -172,6 +177,9 @@ struct App {
     // embedded edge checkout (DB copy only)
     edge_base: Option<String>,
     checkout_db_label: Option<String>,
+    store_id: String,
+    org_id: String,
+    live_mode: bool,
     login_email: String,
     login_password: String,
     session: Option<(String, String)>, // (bearer token, display name)
@@ -190,14 +198,42 @@ struct App {
     cust_tab: usize,
     cust_tab_lines: Vec<String>,
     cust_form: Option<Option<usize>>, // Some(None)=new, Some(Some(i))=edit
-    cf_name: String, cf_contact: String, cf_type: String, cf_phone: String,
-    cf_email: String, cf_address: String, cf_city: String, cf_province: String,
-    cf_postal: String, cf_terms: String, cf_notes: String,
-    job_code: String, job_name_new: String,
+    cf_name: String,
+    cf_contact: String,
+    cf_type: String,
+    cf_phone: String,
+    cf_email: String,
+    cf_address: String,
+    cf_city: String,
+    cf_province: String,
+    cf_postal: String,
+    cf_terms: String,
+    cf_notes: String,
+    job_code: String,
+    job_name_new: String,
     // purchasing
-    po_vendor: String, po_search: String, po_lines: Vec<(usize,i64)>,
-    po_list: Vec<(String,String,String,String)>, // id, number, vendor/status, total
+    po_vendor: String,
+    po_search: String,
+    po_lines: Vec<(usize, i64)>,
+    po_list: Vec<(String, String, String, String)>, // id, number, vendor/status, total
     po_pick: usize,
+    // inventory stock filter: 0 all, 1 on hand, 2 zero, 3 negative, 4 no UPC, 5 no cost
+    inv_stock_filter: usize,
+    // reports
+    report_pick: usize,
+    report_from: String,
+    report_to: String,
+    report_title: String,
+    report_lines: Vec<String>,
+    // settings buffers (store row; saved via POST /admin/store in COPY MODE)
+    sf_code: String,
+    sf_name: String,
+    sf_country: String,
+    sf_region: String,
+    sf_postal: String,
+    sf_currency: String,
+    sf_timezone: String,
+    settings_tax_line: String,
     // inventory edit buffers (detail item index they belong to)
     inv_edit_for: Option<usize>,
     inv_edit_name: String,
@@ -263,6 +299,7 @@ fn load_db(
     String,
     String,
     f64,
+    [String; 6], // code, country, region, postal, currency, timezone
 ) {
     let t = Instant::now();
     let conn = rusqlite::Connection::open_with_flags(
@@ -270,11 +307,36 @@ fn load_db(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .unwrap_or_else(|e| panic!("cannot open DB read-only at {path}: {e}"));
-    let (store_id, org_id, store_name): (String, String, String) = conn
-        .query_row("SELECT id, org_id, name FROM stores LIMIT 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .unwrap_or_else(|_| (String::new(), String::new(), "Store".into()));
+    let (store_id, org_id, store_name, store_fields) = conn
+        .query_row(
+            "SELECT id, org_id, name, COALESCE(code,''), COALESCE(country_code,''), \
+             COALESCE(region_code,''), COALESCE(postal_code,''), \
+             COALESCE(currency,''), COALESCE(timezone,'') FROM stores LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    [
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ],
+                ))
+            },
+        )
+        .unwrap_or_else(|_| {
+            (
+                String::new(),
+                String::new(),
+                "Store".into(),
+                Default::default(),
+            )
+        });
     let mut stmt = conn
         .prepare(
             "SELECT id, sku, name, COALESCE(json_extract(source_metadata_json,'$.Vendor'),''), \
@@ -463,6 +525,7 @@ fn load_db(
         store_id,
         org_id,
         t.elapsed().as_secs_f64() * 1000.0,
+        store_fields,
     )
 }
 
@@ -478,7 +541,7 @@ impl App {
         cust_detail_arg: bool,
         checkout_db: Option<String>,
     ) -> Self {
-        let (products, customers, vendors, store_name, store_id, org_id, db_load_ms) =
+        let (products, customers, vendors, store_name, store_id, org_id, db_load_ms, sf) =
             load_db(&db_path);
         // Embedded edge ONLY on an explicit DB copy (Edge::open writes).
         let (edge_base, checkout_db_label) = match &checkout_db {
@@ -543,7 +606,7 @@ impl App {
             vendors,
             db_path,
             db_load_ms,
-            store_name,
+            store_name: store_name.clone(),
             screen,
             till_search: till_search_arg,
             cart,
@@ -566,6 +629,9 @@ impl App {
             reason_pick: 0,
             edge_base,
             checkout_db_label,
+            store_id,
+            org_id,
+            live_mode: false,
             login_email: String::new(),
             login_password: String::new(),
             session: None,
@@ -579,14 +645,41 @@ impl App {
             cust_filtered: Vec::new(),
             cust_dirty: true,
             cust_detail,
-            cust_tab: 0, cust_tab_lines: Vec::new(), cust_form: None,
-            cf_name: String::new(), cf_contact: String::new(), cf_type: "retail".into(),
-            cf_phone: String::new(), cf_email: String::new(), cf_address: String::new(),
-            cf_city: String::new(), cf_province: String::new(), cf_postal: String::new(),
-            cf_terms: "NET30".into(), cf_notes: String::new(),
-            job_code: String::new(), job_name_new: String::new(),
-            po_vendor: String::new(), po_search: String::new(), po_lines: Vec::new(),
-            po_list: Vec::new(), po_pick: 0,
+            cust_tab: 0,
+            cust_tab_lines: Vec::new(),
+            cust_form: None,
+            cf_name: String::new(),
+            cf_contact: String::new(),
+            cf_type: "retail".into(),
+            cf_phone: String::new(),
+            cf_email: String::new(),
+            cf_address: String::new(),
+            cf_city: String::new(),
+            cf_province: String::new(),
+            cf_postal: String::new(),
+            cf_terms: "NET30".into(),
+            cf_notes: String::new(),
+            job_code: String::new(),
+            job_name_new: String::new(),
+            po_vendor: String::new(),
+            po_search: String::new(),
+            po_lines: Vec::new(),
+            po_list: Vec::new(),
+            po_pick: 0,
+            inv_stock_filter: 0,
+            report_pick: 0,
+            report_from: String::new(),
+            report_to: String::new(),
+            report_title: String::new(),
+            report_lines: Vec::new(),
+            sf_code: sf[0].clone(),
+            sf_name: store_name.clone(),
+            sf_country: sf[1].clone(),
+            sf_region: sf[2].clone(),
+            sf_postal: sf[3].clone(),
+            sf_currency: sf[4].clone(),
+            sf_timezone: sf[5].clone(),
+            settings_tax_line: String::new(),
             inv_edit_for: None,
             inv_edit_name: String::new(),
             inv_edit_list: String::new(),
@@ -616,7 +709,17 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                (self.inv_vendor == "All vendors" || p.vendor == self.inv_vendor)
+                let on_hand: f64 = p.on_hand.parse().unwrap_or(0.0);
+                let stock_ok = match self.inv_stock_filter {
+                    1 => on_hand > 0.0,
+                    2 => on_hand == 0.0,
+                    3 => on_hand < 0.0,
+                    4 => p.upc.trim().is_empty(),
+                    5 => p.cost_cents == 0,
+                    _ => true,
+                };
+                stock_ok
+                    && (self.inv_vendor == "All vendors" || p.vendor == self.inv_vendor)
                     && (q.is_empty() || p.search_text.contains(&q))
             })
             .map(|(i, _)| i)
@@ -893,6 +996,47 @@ fn edge_error(status: u16, v: &serde_json::Value) -> String {
 /// Disposable-DB end-to-end checkout proof: fresh file, first-admin
 /// setup there (throwaway), one seeded product, cash sale through the
 /// same HTTP path the GUI uses. Never touches a real store DB.
+
+/// Flatten a report JSON value into readable lines for the Reports
+/// screen (generic ReportView/dashboard shapes; capped).
+fn flatten_json(v: &serde_json::Value, cap: usize) -> Vec<String> {
+    fn walk(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        match v {
+            serde_json::Value::Object(map) => {
+                if map.is_empty() {
+                    out.push(format!("{prefix}: {{}}"));
+                }
+                for (k, val) in map {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    walk(val, &key, out, cap);
+                }
+            }
+            serde_json::Value::Array(rows) => {
+                if rows.is_empty() {
+                    out.push(format!("{prefix}: (none)"));
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    walk(row, &format!("{prefix}[{i}]"), out, cap);
+                }
+            }
+            other => out.push(format!("{prefix}: {other}")),
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "", &mut out, cap);
+    if out.len() >= cap {
+        out.push(format!("… truncated at {cap} lines"));
+    }
+    out
+}
+
 fn selftest_checkout() -> i32 {
     let dir = std::env::temp_dir().join("rust-pos-egui-selftest");
     let _ = std::fs::create_dir_all(&dir);
@@ -1072,35 +1216,93 @@ fn selftest_checkout() -> i32 {
         return 1;
     }
     // Customer create + job + PO create/receive (slice 3).
-    let (status, cust) = http_post(&base, "/pos/customers",
+    let (status, cust) = http_post(
+        &base,
+        "/pos/customers",
         &serde_json::json!({"company_name":"Selftest Painters","customer_type":"contractor",
-            "email":"crew@example.invalid","payment_terms":"NET30"}), Some(&token)).expect("customer");
+            "email":"crew@example.invalid","payment_terms":"NET30"}),
+        Some(&token),
+    )
+    .expect("customer");
     let cust_id = cust["id"].as_str().unwrap_or("").to_string();
     if (status != 200 && status != 201) || cust_id.is_empty() {
-        eprintln!("SELFTEST FAIL customer: {}", edge_error(status, &cust)); return 1;
+        eprintln!("SELFTEST FAIL customer: {}", edge_error(status, &cust));
+        return 1;
     }
-    let (status, job) = http_post(&base, &format!("/pos/customers/{cust_id}/jobs"),
+    let (status, job) = http_post(
+        &base,
+        &format!("/pos/customers/{cust_id}/jobs"),
         &serde_json::json!({"job_code":"JOB-1","job_name":"Selftest Site","is_active":true}),
-        Some(&token)).expect("job");
+        Some(&token),
+    )
+    .expect("job");
     if status != 200 && status != 201 {
-        eprintln!("SELFTEST FAIL job: {}", edge_error(status, &job)); return 1;
+        eprintln!("SELFTEST FAIL job: {}", edge_error(status, &job));
+        return 1;
     }
-    let (status, po) = http_post(&base, "/purchasing/orders",
+    let (status, po) = http_post(
+        &base,
+        "/purchasing/orders",
         &serde_json::json!({"vendor_id":"Benjamin Moore","lines":[
             {"product_id":product_id,"qty":"2","uom":"gal","unit_cost":"50.00"}]}),
-        Some(&token)).expect("po");
+        Some(&token),
+    )
+    .expect("po");
     let po_id = po["id"].as_str().unwrap_or("").to_string();
     if (status != 200 && status != 201) || po_id.is_empty() {
-        eprintln!("SELFTEST FAIL po: {}", edge_error(status, &po)); return 1;
+        eprintln!("SELFTEST FAIL po: {}", edge_error(status, &po));
+        return 1;
     }
     let line_id = po["lines"][0]["id"].clone();
-    let (status, recv) = http_post(&base, &format!("/purchasing/orders/{po_id}/receive"),
+    let (status, recv) = http_post(
+        &base,
+        &format!("/purchasing/orders/{po_id}/receive"),
         &serde_json::json!({"lines":[{"line_id":line_id,"product_id":product_id,"qty":"2"}]}),
-        Some(&token)).expect("receive");
+        Some(&token),
+    )
+    .expect("receive");
     if status != 200 && status != 201 {
-        eprintln!("SELFTEST FAIL receive: {}", edge_error(status, &recv)); return 1;
+        eprintln!("SELFTEST FAIL receive: {}", edge_error(status, &recv));
+        return 1;
     }
-    eprintln!("SELFTEST slice3 customer={} po={} received", cust["account_number"], po["po_number"]);
+    eprintln!(
+        "SELFTEST slice3 customer={} po={} received",
+        cust["account_number"], po["po_number"]
+    );
+    // Slice 4: store settings save + report endpoints the Reports
+    // screen runs (same HTTP paths, disposable DB).
+    let (status, store) = http_get(&base, "/admin/store", Some(&token)).expect("store get");
+    if status != 200 || store["store"]["name"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL store get: {}", edge_error(status, &store));
+        return 1;
+    }
+    let (status, saved) = http_post(
+        &base,
+        "/admin/store",
+        &serde_json::json!({"name":"Selftest Store","country_code":"CA","region_code":"BC",
+            "currency":"CAD","timezone":"America/Vancouver"}),
+        Some(&token),
+    )
+    .expect("store save");
+    if status != 200 || saved["store"]["timezone"].as_str() != Some("America/Vancouver") {
+        eprintln!("SELFTEST FAIL store save: {}", edge_error(status, &saved));
+        return 1;
+    }
+    for path in [
+        "/pos/reports/daily-usage",
+        "/pos/reports/low-stock",
+        "/bi/inventory-valuation",
+        "/bi/sales-reports",
+        "/bi/tax-remittance",
+        "/bi/sales-breakdown?dimension=vendor",
+    ] {
+        let (status, v) = http_get(&base, path, Some(&token)).expect("report");
+        if status != 200 {
+            eprintln!("SELFTEST FAIL report {path}: {}", edge_error(status, &v));
+            return 1;
+        }
+    }
+    eprintln!("SELFTEST slice4 store settings + 6 reports ok");
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -1159,9 +1361,9 @@ fn style(ctx: &egui::Context, theme: Theme) {
     );
     s.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::new(14.5, egui::FontFamily::Monospace),
+        egui::FontId::new(15.0, egui::FontFamily::Monospace),
     );
-    s.spacing.item_spacing = egui::vec2(theme.spacing, 6.0);
+    s.spacing.item_spacing = egui::vec2(theme.spacing, 5.0);
     s.spacing.button_padding = egui::vec2(12.0, 7.0);
     s.spacing.interact_size.y = 34.0;
     ctx.set_style_of(egui::Theme::Light, s);
@@ -1308,8 +1510,8 @@ impl eframe::App for App {
             ("Inventory", Some(Screen::Inventory)),
             ("Customers", Some(Screen::Customers)),
             ("Purchasing", Some(Screen::Purchasing)),
-            ("Reports", None),
-            ("Settings", None),
+            ("Reports", Some(Screen::Reports)),
+            ("Settings", Some(Screen::Settings)),
         ];
         if self.nav_top {
             egui::Panel::top(egui::Id::new("nav_top"))
@@ -1359,7 +1561,7 @@ impl eframe::App for App {
                                     env!("CARGO_PKG_VERSION"),
                                     self.products.len()
                                 ))
-                                .small()
+                                .size(15.0)
                                 .color(theme.nav_text_muted),
                             );
                         });
@@ -1384,7 +1586,7 @@ impl eframe::App for App {
                     );
                     ui.label(
                         egui::RichText::new(format!("{} · MAIN · CAD", self.store_name))
-                            .small()
+                            .size(15.0)
                             .color(theme.nav_text_muted),
                     );
                     ui.add_space(18.0);
@@ -1409,13 +1611,15 @@ impl eframe::App for App {
                                 self.products.len(),
                                 self.customers.len(),
                                 self.db_load_ms,
-                                if self.edge_base.is_some() {
+                                if self.live_mode {
+                                    "\nLIVE mode"
+                                } else if self.edge_base.is_some() {
                                     "\nCOPY MODE checkout"
                                 } else {
                                     "\nread-only"
                                 }
                             ))
-                            .small()
+                            .size(15.0)
                             .color(theme.nav_text_muted),
                         );
                         if ui.button("Nav: Left").clicked() {
@@ -1438,6 +1642,8 @@ impl eframe::App for App {
                 Screen::Inventory => self.inventory(ui),
                 Screen::Customers => self.customers_screen(ui),
                 Screen::Purchasing => self.purchasing_screen(ui),
+                Screen::Reports => self.reports_screen(ui),
+                Screen::Settings => self.settings_screen(ui),
             });
     }
 }
@@ -1459,6 +1665,52 @@ impl App {
             });
         });
         ui.add_space(8.0);
+    }
+
+    /// Start the embedded edge on the REAL store DB after an explicit
+    /// click — same embedded-edge shape the Tauri app uses. Until this
+    /// is clicked the GUI is read-only and never writes the real DB.
+    fn enable_live_mode(&mut self) {
+        if self.edge_base.is_some() {
+            return;
+        }
+        match start_edge(
+            &self.db_path,
+            &self.store_id,
+            &self.org_id,
+            &self.store_name,
+        ) {
+            Ok(base) => {
+                self.edge_base = Some(base);
+                self.live_mode = true;
+                self.checkout_db_label = Some(format!("LIVE: {}", self.db_path));
+                self.status_msg = Some((
+                    false,
+                    "Live mode on. Sign in on Till, then saving writes to the real store database."
+                        .into(),
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some((true, format!("Could not enable live mode: {e}")));
+            }
+        }
+    }
+
+    /// Re-read catalog/customers after a save so lists show new rows.
+    fn reload_catalog(&mut self) {
+        let path = if self.live_mode || self.edge_base.is_none() {
+            self.db_path.clone()
+        } else {
+            self.checkout_db_label
+                .clone()
+                .unwrap_or_else(|| self.db_path.clone())
+        };
+        let (products, customers, vendors, _, _, _, _, _) = load_db(&path);
+        self.products = products;
+        self.customers = customers;
+        self.vendors = vendors;
+        self.inv_dirty = true;
+        self.cust_dirty = true;
     }
 
     fn do_login(&mut self) {
@@ -1594,7 +1846,9 @@ impl App {
             _ => {
                 self.status_msg = Some((
                     true,
-                    format!("{what} needs COPY MODE (--checkout-db) and sign-in."),
+                    format!(
+                        "{what} needs sign-in. Use \"Enable live mode\" on Customers                          (or COPY MODE) and sign in on Till first."
+                    ),
                 ));
                 None
             }
@@ -2159,12 +2413,20 @@ impl App {
         card(theme, ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Order Type").small().color(theme.muted));
+                    ui.label(
+                        egui::RichText::new("Order Type")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
                     ui.add_sized([110.0, 34.0], egui::Button::new("Sale"));
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Customer").small().color(theme.muted));
+                    ui.label(
+                        egui::RichText::new("Customer")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
                     ui.horizontal(|ui| {
                         let who = self
                             .till_customer
@@ -2184,7 +2446,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new("Job / Ship To")
-                            .small()
+                            .size(15.0)
                             .color(theme.muted),
                     );
                     ui.add_sized(
@@ -2197,7 +2459,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new("Purchase Order")
-                            .small()
+                            .size(15.0)
                             .color(theme.muted),
                     );
                     ui.add_sized(
@@ -2209,11 +2471,11 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new("Price Level")
-                            .small()
+                            .size(15.0)
                             .color(theme.muted),
                     );
                     egui::ComboBox::from_id_salt("price_level")
-                        .width(150.0)
+                        .width(140.0)
                         .height(34.0)
                         .selected_text(
                             egui::RichText::new(PRICE_LEVELS[self.price_level].0).size(15.0),
@@ -2263,7 +2525,7 @@ impl App {
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_height(40.0);
+                    ui.set_height(28.0);
                     if q.len() < 2 {
                         ui.label(
                             egui::RichText::new(
@@ -2296,7 +2558,7 @@ impl App {
                                     if resp.hovered() {
                                         ui.painter().rect_filled(rect, 4.0, theme.hover_bg);
                                     }
-                                    let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
+                                    let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                                     let body =
                                         egui::FontId::new(15.5, egui::FontFamily::Proportional);
                                     let rw = rect.width();
@@ -2479,7 +2741,7 @@ impl App {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     card(theme, ui, |ui| {
-                        ui.set_min_height(main_h - 84.0);
+                        ui.set_min_height(main_h - 76.0);
                         let cw = ui.available_width();
                         // Item | Description | Qty | UM | List | Disc | Unit | Total | x
                         let desc_w = (cw - 566.0).max(160.0);
@@ -2538,7 +2800,7 @@ impl App {
                                     } else if idx % 2 == 1 {
                                         ui.painter().rect_filled(rect, 4.0, theme.row_alt);
                                     }
-                                    let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
+                                    let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                                     let body =
                                         egui::FontId::new(15.5, egui::FontFamily::Proportional);
                                     col_text(ui, rect, 0.0, 124.0, &sku, mono, theme.ink, false);
@@ -2684,7 +2946,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new("Next item: scan barcode or search above (F2)")
                                     .color(theme.muted)
-                                    .small(),
+                                    .size(15.0),
                             );
                         });
                     });
@@ -2718,7 +2980,7 @@ impl App {
                                 ("Allocated", "—".to_string()),
                                 ("On Order", "—".to_string()),
                             ] {
-                                ui.label(egui::RichText::new(label).small().color(theme.muted));
+                                ui.label(egui::RichText::new(label).size(15.0).color(theme.muted));
                                 ui.label(egui::RichText::new(val).strong().size(16.0));
                                 ui.add_space(28.0);
                             }
@@ -2785,9 +3047,9 @@ impl App {
                             } else if self.preview.is_some() {
                                 "Totals from edge price-preview."
                             } else {
-                                "Estimate — sign in (COPY MODE) for edge totals."
+                                "Estimate only."
                             })
-                            .small()
+                            .size(15.0)
                             .color(theme.muted),
                         );
                         ui.add_space(10.0);
@@ -2800,18 +3062,19 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Read-only: real DB. Checkout runs only in \
-                                     COPY MODE (--checkout-db <copy>).",
+                                            "Read-only. Enable live mode (close Tauri first).",
                                         )
-                                        .small()
                                         .color(theme.amber_text),
                                     );
+                                    if ui.button("Enable live mode").clicked() {
+                                        self.enable_live_mode();
+                                    }
                                 });
                         } else if let Some(name) = self.session.as_ref().map(|(_, n)| n.clone()) {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!("Signed in: {name}"))
-                                        .small()
+                                        .size(15.0)
                                         .color(theme.success)
                                         .strong(),
                                 );
@@ -2821,10 +3084,10 @@ impl App {
                             });
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "COPY MODE: {}",
+                                    "{}",
                                     self.checkout_db_label.as_deref().unwrap_or("")
                                 ))
-                                .small()
+                                .size(15.0)
                                 .color(theme.muted),
                             );
                         } else {
@@ -2855,10 +3118,10 @@ impl App {
                             }
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "COPY MODE: {}",
+                                    "{}",
                                     self.checkout_db_label.as_deref().unwrap_or("")
                                 ))
-                                .small()
+                                .size(15.0)
                                 .color(theme.muted),
                             );
                         }
@@ -2872,7 +3135,7 @@ impl App {
                                     } else {
                                         theme.panel
                                     });
-                                if ui.add_sized([72.0, 34.0], btn).clicked() {
+                                if ui.add_sized([72.0, 32.0], btn).clicked() {
                                     self.tender_kind = i;
                                 }
                             }
@@ -2937,13 +3200,13 @@ impl App {
                         } else {
                             theme.muted
                         })
-                        .min_size(egui::vec2(ui.available_width(), 46.0));
+                        .min_size(egui::vec2(ui.available_width(), 42.0));
                         if ui.add_enabled(can_complete, complete).clicked() {
                             complete_clicked = true;
                         }
                         if let Some((is_err, msg)) = &self.status_msg {
                             ui.add_space(8.0);
-                            ui.label(egui::RichText::new(msg).small().color(if *is_err {
+                            ui.label(egui::RichText::new(msg).size(15.0).color(if *is_err {
                                 theme.error
                             } else {
                                 theme.success
@@ -3071,7 +3334,15 @@ impl App {
         let theme = self.theme;
         let editing = matches!(self.cust_form, Some(Some(_)));
         card(theme, ui, |ui| {
-            ui.label(egui::RichText::new(if editing { "Edit Customer" } else { "New Customer" }).strong().size(17.0));
+            ui.label(
+                egui::RichText::new(if editing {
+                    "Edit Customer"
+                } else {
+                    "New Customer"
+                })
+                .strong()
+                .size(17.0),
+            );
             let row = |ui: &mut egui::Ui, a: &str, av: &mut String, b: &str, bv: &mut String| {
                 ui.horizontal(|ui| {
                     ui.add_sized([90.0, 32.0], egui::Label::new(a));
@@ -3080,27 +3351,63 @@ impl App {
                     ui.add_sized([260.0, 34.0], egui::TextEdit::singleline(bv));
                 });
             };
-            row(ui, "Company", &mut self.cf_name, "Contact", &mut self.cf_contact);
+            row(
+                ui,
+                "Company",
+                &mut self.cf_name,
+                "Contact",
+                &mut self.cf_contact,
+            );
             row(ui, "Phone", &mut self.cf_phone, "Email", &mut self.cf_email);
-            row(ui, "Address", &mut self.cf_address, "City", &mut self.cf_city);
-            row(ui, "Province", &mut self.cf_province, "Postal", &mut self.cf_postal);
+            row(
+                ui,
+                "Address",
+                &mut self.cf_address,
+                "City",
+                &mut self.cf_city,
+            );
+            row(
+                ui,
+                "Province",
+                &mut self.cf_province,
+                "Postal",
+                &mut self.cf_postal,
+            );
             row(ui, "Type", &mut self.cf_type, "Terms", &mut self.cf_terms);
             ui.horizontal(|ui| {
                 ui.add_sized([90.0, 32.0], egui::Label::new("Notes"));
-                ui.add_sized([610.0, 34.0], egui::TextEdit::singleline(&mut self.cf_notes));
+                ui.add_sized(
+                    [610.0, 34.0],
+                    egui::TextEdit::singleline(&mut self.cf_notes),
+                );
             });
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("Save Customer").color(theme.on_accent)).fill(theme.accent)).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Save Customer").color(theme.on_accent),
+                        )
+                        .fill(theme.accent),
+                    )
+                    .clicked()
+                {
                     self.cust_save();
                 }
-                if ui.button("Cancel").clicked() { self.cust_form = None; }
-                ui.label(egui::RichText::new("retail / contractor / commercial · account auto-assigned").color(theme.muted));
+                if ui.button("Cancel").clicked() {
+                    self.cust_form = None;
+                }
+                ui.label(
+                    egui::RichText::new("retail / contractor / commercial · account auto-assigned")
+                        .color(theme.muted),
+                );
             });
         });
     }
 
     fn cust_save(&mut self) {
-        let Some((base, tok)) = self.edge_auth("Saving a customer") else { return };
+        let Some((base, tok)) = self.edge_auth("Saving a customer") else {
+            return;
+        };
         let (first, last) = match self.cf_contact.trim().split_once(' ') {
             Some((f, l)) => (f.to_string(), l.to_string()),
             None => (self.cf_contact.clone(), String::new()),
@@ -3119,9 +3426,15 @@ impl App {
         };
         match http_post(&base, &path, &body, Some(&tok)) {
             Ok((200 | 201, v)) => {
-                self.status_msg = Some((false, format!("Customer saved: {}",
-                    v["account_number"].as_str().unwrap_or("ok"))));
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Customer saved: {}",
+                        v["account_number"].as_str().unwrap_or("ok")
+                    ),
+                ));
                 self.cust_form = None;
+                self.reload_catalog();
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
@@ -3129,7 +3442,9 @@ impl App {
     }
 
     fn cust_fetch_tab(&mut self, c: &Customer) {
-        let Some((base, tok)) = self.edge_auth("Loading customer tab") else { return };
+        let Some((base, tok)) = self.edge_auth("Loading customer tab") else {
+            return;
+        };
         let path = match self.cust_tab {
             2 => format!("/pos/customers/{}/jobs", c.id),
             4 | 5 => format!("/ar/customers/{}/summary", c.id),
@@ -3137,22 +3452,42 @@ impl App {
         };
         match http_get(&base, &path, Some(&tok)) {
             Ok((200, v)) => {
-                let rows = v.as_array().cloned()
+                let rows = v
+                    .as_array()
+                    .cloned()
                     .or_else(|| v["rows"].as_array().cloned())
                     .or_else(|| v["jobs"].as_array().cloned())
                     .unwrap_or_else(|| vec![v.clone()]);
                 if self.cust_tab == 7 {
                     let total: i64 = rows.iter().map(|r| money_cents(&r["grand_total"])).sum();
-                    self.cust_tab_lines = vec![format!("{} transactions · total {}", rows.len(), money(total))];
+                    self.cust_tab_lines = vec![format!(
+                        "{} transactions · total {}",
+                        rows.len(),
+                        money(total)
+                    )];
                 } else {
-                    self.cust_tab_lines = rows.iter().take(20).map(|r| {
-                        let a = r["job_code"].as_str().or(r["doc_number"].as_str()).unwrap_or("");
-                        let b = r["job_name"].as_str().or(r["doc_type"].as_str()).unwrap_or("");
-                        let t = money_cents(&r["grand_total"]);
-                        if t != 0 { format!("{a} {b} {}", money(t)) }
-                        else if !a.is_empty() { format!("{a} {b}") }
-                        else { r.to_string().chars().take(140).collect() }
-                    }).collect();
+                    self.cust_tab_lines = rows
+                        .iter()
+                        .take(20)
+                        .map(|r| {
+                            let a = r["job_code"]
+                                .as_str()
+                                .or(r["doc_number"].as_str())
+                                .unwrap_or("");
+                            let b = r["job_name"]
+                                .as_str()
+                                .or(r["doc_type"].as_str())
+                                .unwrap_or("");
+                            let t = money_cents(&r["grand_total"]);
+                            if t != 0 {
+                                format!("{a} {b} {}", money(t))
+                            } else if !a.is_empty() {
+                                format!("{a} {b}")
+                            } else {
+                                r.to_string().chars().take(140).collect()
+                            }
+                        })
+                        .collect();
                 }
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
@@ -3161,12 +3496,20 @@ impl App {
     }
 
     fn cust_add_job(&mut self, c: &Customer) {
-        let Some((base, tok)) = self.edge_auth("Adding a job") else { return };
+        let Some((base, tok)) = self.edge_auth("Adding a job") else {
+            return;
+        };
         let body = serde_json::json!({"job_code": self.job_code, "job_name": self.job_name_new, "is_active": true});
-        match http_post(&base, &format!("/pos/customers/{}/jobs", c.id), &body, Some(&tok)) {
+        match http_post(
+            &base,
+            &format!("/pos/customers/{}/jobs", c.id),
+            &body,
+            Some(&tok),
+        ) {
             Ok((200 | 201, _)) => {
                 self.status_msg = Some((false, "Job added.".into()));
-                self.job_code.clear(); self.job_name_new.clear();
+                self.job_code.clear();
+                self.job_name_new.clear();
                 self.cust_fetch_tab(c);
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
@@ -3179,31 +3522,60 @@ impl App {
         if self.po_vendor.is_empty() {
             self.po_vendor = self.vendors.first().cloned().unwrap_or_default();
         }
-        self.header(ui, "Purchasing", "Purchase orders — create/receive in COPY MODE");
+        self.header(
+            ui,
+            "Purchasing",
+            "Purchase orders — create/receive in COPY MODE",
+        );
         card(theme, ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Vendor").strong());
-                egui::ComboBox::from_id_salt("po_vendor").width(240.0)
-                    .selected_text(&self.po_vendor).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("po_vendor")
+                    .width(240.0)
+                    .selected_text(&self.po_vendor)
+                    .show_ui(ui, |ui| {
                         for v in self.vendors.clone() {
                             ui.selectable_value(&mut self.po_vendor, v.clone(), v);
                         }
                     });
                 ui.label("Search item");
-                ui.add_sized([320.0, 38.0], egui::TextEdit::singleline(&mut self.po_search)
-                    .hint_text("SKU or name — click result to add line"));
-                if ui.button("Refresh POs").clicked() { self.po_refresh(); }
+                ui.add_sized(
+                    [320.0, 38.0],
+                    egui::TextEdit::singleline(&mut self.po_search)
+                        .hint_text("SKU or name — click result to add line"),
+                );
+                if ui.button("Refresh POs").clicked() {
+                    self.po_refresh();
+                }
             });
             let q = self.po_search.trim().to_lowercase();
             if !q.is_empty() {
-                let hits: Vec<usize> = self.products.iter().enumerate()
-                    .filter(|(_, p)| p.search_text.contains(&q)
-                        && (self.po_vendor.is_empty() || p.vendor == self.po_vendor || p.vendor.is_empty()))
-                    .take(6).map(|(i, _)| i).collect();
+                let hits: Vec<usize> = self
+                    .products
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.search_text.contains(&q)
+                            && (self.po_vendor.is_empty()
+                                || p.vendor == self.po_vendor
+                                || p.vendor.is_empty())
+                    })
+                    .take(6)
+                    .map(|(i, _)| i)
+                    .collect();
                 for i in hits {
                     let p = &self.products[i];
-                    if ui.button(format!("{}  {}  cost {}  on hand {}", p.sku, p.name, money(p.cost_cents), p.on_hand)).clicked() {
+                    if ui
+                        .button(format!(
+                            "{}  {}  cost {}  on hand {}",
+                            p.sku,
+                            p.name,
+                            money(p.cost_cents),
+                            p.on_hand
+                        ))
+                        .clicked()
+                    {
                         self.po_lines.push((i, 1));
                         self.po_search.clear();
                     }
@@ -3213,7 +3585,13 @@ impl App {
         ui.add_space(10.0);
         card(theme, ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("Order lines  ·  Item | Description | Qty | UM | Unit Cost | Extension").strong().color(theme.nav_bg));
+            ui.label(
+                egui::RichText::new(
+                    "Order lines  ·  Item | Description | Qty | UM | Unit Cost | Extension",
+                )
+                .strong()
+                .color(theme.nav_bg),
+            );
             let mut total: i64 = 0;
             let mut remove: Option<usize> = None;
             for (li, (pi, qty)) in self.po_lines.clone().iter().enumerate() {
@@ -3223,25 +3601,50 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_sized([150.0, 30.0], egui::Label::new(&p.sku));
                     ui.add_sized([420.0, 30.0], egui::Label::new(&p.name));
-                    if ui.button("−").clicked() && self.po_lines[li].1 > 1 { self.po_lines[li].1 -= 1; }
-                    ui.add_sized([44.0, 30.0], egui::Label::new(
-                        egui::RichText::new(qty.to_string()).strong()).selectable(false));
-                    if ui.button("+").clicked() { self.po_lines[li].1 += 1; }
+                    if ui.button("−").clicked() && self.po_lines[li].1 > 1 {
+                        self.po_lines[li].1 -= 1;
+                    }
+                    ui.add_sized(
+                        [44.0, 30.0],
+                        egui::Label::new(egui::RichText::new(qty.to_string()).strong())
+                            .selectable(false),
+                    );
+                    if ui.button("+").clicked() {
+                        self.po_lines[li].1 += 1;
+                    }
                     ui.add_sized([70.0, 30.0], egui::Label::new(&p.uom));
                     ui.add_sized([90.0, 30.0], egui::Label::new(money(p.cost_cents)));
                     ui.add_sized([100.0, 30.0], egui::Label::new(money(ext)));
-                    if ui.button("Remove").clicked() { remove = Some(li); }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(li);
+                    }
                 });
             }
-            if let Some(li) = remove { self.po_lines.remove(li); }
+            if let Some(li) = remove {
+                self.po_lines.remove(li);
+            }
             if self.po_lines.is_empty() {
-                ui.label(egui::RichText::new("No lines yet — search above to add.").color(theme.muted));
+                ui.label(
+                    egui::RichText::new("No lines yet — search above to add.").color(theme.muted),
+                );
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("PO total {}", money(total))).strong().size(17.0));
-                if ui.add_enabled(!self.po_lines.is_empty(),
-                    egui::Button::new(egui::RichText::new("Create Purchase Order").color(theme.on_accent)).fill(theme.accent)).clicked() {
+                ui.label(
+                    egui::RichText::new(format!("PO total {}", money(total)))
+                        .strong()
+                        .size(17.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.po_lines.is_empty(),
+                        egui::Button::new(
+                            egui::RichText::new("Create Purchase Order").color(theme.on_accent),
+                        )
+                        .fill(theme.accent),
+                    )
+                    .clicked()
+                {
                     self.po_create();
                 }
             });
@@ -3249,7 +3652,11 @@ impl App {
         ui.add_space(10.0);
         card(theme, ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("Existing purchase orders").strong().color(theme.nav_bg));
+            ui.label(
+                egui::RichText::new("Existing purchase orders")
+                    .strong()
+                    .color(theme.nav_bg),
+            );
             if self.po_list.is_empty() {
                 ui.label(egui::RichText::new("Refresh POs in COPY MODE to list; Receive posts full remaining quantities.").color(theme.muted));
             }
@@ -3258,28 +3665,52 @@ impl App {
                     ui.radio_value(&mut self.po_pick, i, format!("{num}  {vs}  {tot}"));
                 });
             }
-            if ui.add_enabled(!self.po_list.is_empty(), egui::Button::new("Receive Selected (F4)")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.po_list.is_empty(),
+                    egui::Button::new("Receive Selected (F4)"),
+                )
+                .clicked()
+            {
                 self.po_receive();
             }
         });
         if let Some((err, msg)) = &self.status_msg {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(msg).color(if *err { egui::Color32::from_rgb(0xb0,0x23,0x2a) } else { theme.accent_dark }));
+            ui.label(egui::RichText::new(msg).color(if *err {
+                egui::Color32::from_rgb(0xb0, 0x23, 0x2a)
+            } else {
+                theme.accent_dark
+            }));
         }
     }
 
     fn po_refresh(&mut self) {
-        let Some((base, tok)) = self.edge_auth("Listing POs") else { return };
+        let Some((base, tok)) = self.edge_auth("Listing POs") else {
+            return;
+        };
         match http_get(&base, "/purchasing/orders", Some(&tok)) {
             Ok((200, v)) => {
-                let rows = v["purchase_orders"].as_array().cloned()
-                    .or_else(|| v.as_array().cloned()).unwrap_or_default();
-                self.po_list = rows.iter().map(|r| (
-                    r["id"].as_str().unwrap_or("").into(),
-                    r["po_number"].as_str().unwrap_or("?").into(),
-                    format!("{} · {}", r["vendor_id"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or("")),
-                    money(money_cents(&r["total"])),
-                )).collect();
+                let rows = v["purchase_orders"]
+                    .as_array()
+                    .cloned()
+                    .or_else(|| v.as_array().cloned())
+                    .unwrap_or_default();
+                self.po_list = rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["id"].as_str().unwrap_or("").into(),
+                            r["po_number"].as_str().unwrap_or("?").into(),
+                            format!(
+                                "{} · {}",
+                                r["vendor_id"].as_str().unwrap_or(""),
+                                r["status"].as_str().unwrap_or("")
+                            ),
+                            money(money_cents(&r["total"])),
+                        )
+                    })
+                    .collect();
                 self.status_msg = Some((false, format!("{} purchase orders", self.po_list.len())));
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
@@ -3288,7 +3719,9 @@ impl App {
     }
 
     fn po_create(&mut self) {
-        let Some((base, tok)) = self.edge_auth("Creating a PO") else { return };
+        let Some((base, tok)) = self.edge_auth("Creating a PO") else {
+            return;
+        };
         let lines: Vec<_> = self.po_lines.iter().map(|(pi, qty)| {
             let p = &self.products[*pi];
             serde_json::json!({"product_id": p.id, "qty": qty.to_string(),
@@ -3297,8 +3730,10 @@ impl App {
         let body = serde_json::json!({"vendor_id": self.po_vendor, "lines": lines});
         match http_post(&base, "/purchasing/orders", &body, Some(&tok)) {
             Ok((200 | 201, v)) => {
-                self.status_msg = Some((false, format!("PO created: {}",
-                    v["po_number"].as_str().unwrap_or("ok"))));
+                self.status_msg = Some((
+                    false,
+                    format!("PO created: {}", v["po_number"].as_str().unwrap_or("ok")),
+                ));
                 self.po_lines.clear();
                 self.po_refresh();
             }
@@ -3308,30 +3743,484 @@ impl App {
     }
 
     fn po_receive(&mut self) {
-        let Some((base, tok)) = self.edge_auth("Receiving a PO") else { return };
-        let Some((id, num, _, _)) = self.po_list.get(self.po_pick).cloned() else { return };
+        let Some((base, tok)) = self.edge_auth("Receiving a PO") else {
+            return;
+        };
+        let Some((id, num, _, _)) = self.po_list.get(self.po_pick).cloned() else {
+            return;
+        };
         // Fetch lines, receive full remaining qty per line.
         let Ok((200, v)) = http_get(&base, "/purchasing/orders", Some(&tok)) else {
-            self.status_msg = Some((true, "Could not reload PO lines.".into())); return;
+            self.status_msg = Some((true, "Could not reload PO lines.".into()));
+            return;
         };
         let rows = v["purchase_orders"].as_array().cloned().unwrap_or_default();
-        let Some(po) = rows.iter().find(|r| r["id"].as_str() == Some(&id)) else { return };
-        let lines: Vec<_> = po["lines"].as_array().cloned().unwrap_or_default().iter()
+        let Some(po) = rows.iter().find(|r| r["id"].as_str() == Some(&id)) else {
+            return;
+        };
+        let lines: Vec<_> = po["lines"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
             .filter_map(|l| {
-                let ordered = l["qty"].as_str().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
-                let received = l["received_qty"].as_str().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+                let ordered = l["qty"]
+                    .as_str()
+                    .and_then(|x| x.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let received = l["received_qty"]
+                    .as_str()
+                    .and_then(|x| x.parse::<i64>().ok())
+                    .unwrap_or(0);
                 let rem = ordered - received;
-                (rem > 0).then(|| serde_json::json!({"line_id": l["id"],
-                    "product_id": l["product_id"], "qty": rem.to_string()}))
-            }).collect();
+                (rem > 0).then(|| {
+                    serde_json::json!({"line_id": l["id"],
+                    "product_id": l["product_id"], "qty": rem.to_string()})
+                })
+            })
+            .collect();
         if lines.is_empty() {
-            self.status_msg = Some((true, format!("{num}: nothing left to receive."))); return;
+            self.status_msg = Some((true, format!("{num}: nothing left to receive.")));
+            return;
         }
-        match http_post(&base, &format!("/purchasing/orders/{id}/receive"),
-                        &serde_json::json!({"lines": lines}), Some(&tok)) {
+        match http_post(
+            &base,
+            &format!("/purchasing/orders/{id}/receive"),
+            &serde_json::json!({"lines": lines}),
+            Some(&tok),
+        ) {
             Ok((200 | 201, _)) => {
                 self.status_msg = Some((false, format!("{num} received.")));
                 self.po_refresh();
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn reports_screen(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        self.header(
+            ui,
+            "Reports",
+            "Standard reports from the edge — run in COPY MODE",
+        );
+        // (label, path template; {from}/{to} filled when set)
+        const REPORTS: [(&str, &str); 16] = [
+            ("Daily usage", "/pos/reports/daily-usage"),
+            ("Low stock", "/pos/reports/low-stock"),
+            (
+                "Sales reports (rep / hour / top customers)",
+                "/bi/sales-reports",
+            ),
+            (
+                "Sales by department",
+                "/bi/sales-breakdown?dimension=department",
+            ),
+            ("Sales by vendor", "/bi/sales-breakdown?dimension=vendor"),
+            ("Sales by clerk", "/bi/sales-breakdown?dimension=clerk"),
+            (
+                "Gross margin by vendor",
+                "/bi/gross-margin?dimension=vendor",
+            ),
+            ("Tax remittance", "/bi/tax-remittance"),
+            ("Eco-fee remittance", "/bi/eco"),
+            ("Inventory valuation", "/bi/inventory-valuation"),
+            ("Slow / dead stock", "/bi/slow-stock"),
+            ("Credit hold", "/bi/credit-hold"),
+            ("Price exceptions", "/bi/price-exceptions"),
+            ("Returns by reason", "/bi/returns-by-reason"),
+            ("Open documents aging", "/bi/open-documents"),
+            ("Shrinkage", "/bi/shrinkage"),
+        ];
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(400.0);
+                card(theme, ui, |ui| {
+                    ui.label(egui::RichText::new("Report").strong().color(theme.nav_bg));
+                    for (i, (label, _)) in REPORTS.iter().enumerate() {
+                        if ui.selectable_label(self.report_pick == i, *label).clicked() {
+                            self.report_pick = i;
+                        }
+                    }
+                    ui.separator();
+                    // Kiel will supply screenshots for these two; layout
+                    // is NOT invented in the meantime.
+                    ui.label(
+                        egui::RichText::new("Day-end cash summary — pending Kiel's screenshot")
+                            .color(theme.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new("GL ledger — pending Kiel's screenshot")
+                            .color(theme.muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 420.0).max(320.0));
+                card(theme, ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("From");
+                        ui.add_sized(
+                            [120.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.report_from)
+                                .hint_text("YYYY-MM-DD"),
+                        );
+                        ui.label("To");
+                        ui.add_sized(
+                            [120.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.report_to).hint_text("YYYY-MM-DD"),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Run report").color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.run_report(
+                                REPORTS[self.report_pick].0,
+                                REPORTS[self.report_pick].1,
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new("blank dates = backend default range")
+                                .size(15.0)
+                                .color(theme.muted),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                card(theme, ui, |ui| {
+                    if self.report_lines.is_empty() {
+                        // Read-only default: honest local catalog summary,
+                        // no fabricated sales numbers.
+                        ui.label(
+                            egui::RichText::new("Catalog summary (read-only local DB)")
+                                .strong()
+                                .color(theme.nav_bg),
+                        );
+                        for v in &self.vendors {
+                            let rows: Vec<&Product> =
+                                self.products.iter().filter(|p| &p.vendor == v).collect();
+                            let list: i64 = rows.iter().map(|p| p.list_cents).sum();
+                            let cost: i64 = rows.iter().map(|p| p.cost_cents).sum();
+                            ui.label(format!(
+                                "{v}: {} items · list {} · cost {}",
+                                rows.len(),
+                                money(list),
+                                money(cost)
+                            ));
+                        }
+                        ui.label(format!(
+                            "{} products · {} customers",
+                            self.products.len(),
+                            self.customers.len()
+                        ));
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Live reports need COPY MODE + sign-in (same rule as checkout): \
+                             launch with --checkout-db <copy>, sign in on Till, then Run report.",
+                            )
+                            .color(theme.muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&self.report_title)
+                                .strong()
+                                .color(theme.nav_bg),
+                        );
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(ui.available_height() - 30.0)
+                            .show(ui, |ui| {
+                                for line in &self.report_lines {
+                                    ui.label(egui::RichText::new(line).font(egui::FontId::new(
+                                        14.5,
+                                        egui::FontFamily::Monospace,
+                                    )));
+                                }
+                            });
+                    }
+                });
+            });
+        });
+        if let Some((err, msg)) = &self.status_msg {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(msg).color(if *err {
+                theme.error
+            } else {
+                theme.accent_dark
+            }));
+        }
+    }
+
+    fn run_report(&mut self, label: &str, path: &str) {
+        let Some((base, tok)) = self.edge_auth("Running a report") else {
+            return;
+        };
+        let mut full = path.to_string();
+        let mut sep = if full.contains('?') { '&' } else { '?' };
+        // Date params differ per family: /bi tax+eco use start/end,
+        // the rest from/to. Daily-usage/low-stock take a single date.
+        let (from_key, to_key) = if path.starts_with("/bi/tax") || path.starts_with("/bi/eco") {
+            ("start", "end")
+        } else {
+            ("from", "to")
+        };
+        if !self.report_from.trim().is_empty() {
+            if path.starts_with("/pos/reports/") {
+                full.push_str(&format!("{sep}date={}", self.report_from.trim()));
+            } else {
+                full.push_str(&format!("{sep}{from_key}={}", self.report_from.trim()));
+                sep = '&';
+                if !self.report_to.trim().is_empty() {
+                    full.push_str(&format!("{sep}{to_key}={}", self.report_to.trim()));
+                }
+            }
+        }
+        match http_get(&base, &full, Some(&tok)) {
+            Ok((200, v)) => {
+                self.report_title = format!("{label}  ·  {full}");
+                self.report_lines = flatten_json(&v, 400);
+                self.status_msg =
+                    Some((false, format!("{label}: {} lines", self.report_lines.len())));
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        self.header(
+            ui,
+            "Settings",
+            "Store setup, appearance, about — dead easy, all GUI",
+        );
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(520.0);
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Store")
+                            .strong()
+                            .color(theme.nav_bg)
+                            .size(17.0),
+                    );
+                    let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([130.0, 34.0], egui::Label::new(label));
+                            ui.add_sized([300.0, 34.0], egui::TextEdit::singleline(buf));
+                        });
+                    };
+                    field(ui, "Store name", &mut self.sf_name);
+                    field(ui, "Store code", &mut self.sf_code);
+                    field(ui, "Country (CA/US)", &mut self.sf_country);
+                    field(ui, "Province/Region", &mut self.sf_region);
+                    field(ui, "Postal code", &mut self.sf_postal);
+                    field(ui, "Currency", &mut self.sf_currency);
+                    field(ui, "Timezone", &mut self.sf_timezone);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Load from edge").clicked() {
+                            self.fetch_store_settings();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Save store setup").color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.save_store_settings();
+                        }
+                    });
+                    if !self.settings_tax_line.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.settings_tax_line)
+                                .size(15.0)
+                                .color(theme.muted),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Save goes through the edge (POST /admin/store, Admin) and needs \
+                         COPY MODE + sign-in in this build; the real DB is never written here.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                });
+                ui.add_space(10.0);
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Tax & eco fees")
+                            .strong()
+                            .color(theme.nav_bg)
+                            .size(17.0),
+                    );
+                    ui.label(format!(
+                        "Jurisdiction {} / {} · currency {} · timezone {}",
+                        self.sf_country, self.sf_region, self.sf_currency, self.sf_timezone
+                    ));
+                    ui.label(
+                        egui::RichText::new(
+                            "Active tax preset + eco-fee rules come from the edge with \
+                         Load from edge. Preset rates are labelled unverified in the backend.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 540.0).max(320.0));
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Appearance")
+                            .strong()
+                            .color(theme.nav_bg)
+                            .size(17.0),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Navigation");
+                        if ui.selectable_label(!self.nav_top, "Left").clicked() {
+                            self.nav_top = false;
+                            save_nav_top(false);
+                        }
+                        if ui.selectable_label(self.nav_top, "Top").clicked() {
+                            self.nav_top = true;
+                            save_nav_top(true);
+                        }
+                    });
+                    ui.label(format!(
+                        "Theme: {} (token-based; LCARS / Expanse later)",
+                        theme.name
+                    ));
+                    ui.label(format!(
+                        "Fonts: body {} · small {} · heading {}",
+                        theme.font_body, theme.font_small, theme.font_heading
+                    ));
+                });
+                ui.add_space(10.0);
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("About")
+                            .strong()
+                            .color(theme.nav_bg)
+                            .size(17.0),
+                    );
+                    ui.label(format!("Rust POS egui v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!(
+                        "Store: {} · {} products · {} customers",
+                        self.store_name,
+                        self.products.len(),
+                        self.customers.len()
+                    ));
+                    ui.label(format!("Database: {}", self.db_path));
+                    ui.label(if self.live_mode {
+                        format!("Mode: LIVE ({})", self.db_path)
+                    } else if self.edge_base.is_some() {
+                        format!(
+                            "Mode: COPY MODE ({})",
+                            self.checkout_db_label.clone().unwrap_or_default()
+                        )
+                    } else {
+                        "Mode: read-only (Enable live mode on Customers/Till to write)".to_string()
+                    });
+                    ui.label(match &self.session {
+                        Some((_, who)) => format!("Signed in: {who}"),
+                        None => "Signed in: no (sign in on Till in COPY MODE)".to_string(),
+                    });
+                    ui.label(format!("DB load {:.1} ms", self.db_load_ms));
+                });
+                ui.add_space(10.0);
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("More sections")
+                            .strong()
+                            .color(theme.nav_bg)
+                            .size(17.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Payments, Hardware, Users & roles, Pricing rules, Sync & HQ, \
+                         Email, Data — backend endpoints exist (/admin/hardware, \
+                         /admin/users, /pricing/*, /pos/sync/*); screens land in later slices.",
+                        )
+                        .color(theme.muted),
+                    );
+                });
+            });
+        });
+        if let Some((err, msg)) = &self.status_msg {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(msg).color(if *err {
+                theme.error
+            } else {
+                theme.accent_dark
+            }));
+        }
+    }
+
+    fn fetch_store_settings(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading store settings") else {
+            return;
+        };
+        match http_get(&base, "/admin/store", Some(&tok)) {
+            Ok((200, v)) => {
+                let st = &v["store"];
+                let get = |k: &str| st[k].as_str().unwrap_or("").to_string();
+                self.sf_name = get("name");
+                self.sf_code = get("code");
+                self.sf_country = get("country_code");
+                self.sf_region = get("region_code");
+                self.sf_postal = get("postal_code");
+                self.sf_currency = get("currency");
+                self.sf_timezone = get("timezone");
+                self.settings_tax_line = match v["active_tax_preset"].as_object() {
+                    Some(t) => format!(
+                        "Active tax preset {} / {}: total {} · eco-fee rules {}",
+                        t["country_code"].as_str().unwrap_or(""),
+                        t["region_code"].as_str().unwrap_or(""),
+                        t["total_rate"].as_str().unwrap_or(""),
+                        v["active_eco_fee_rule_count"]
+                    ),
+                    None => "No built-in tax preset for this jurisdiction (tax = 0).".into(),
+                };
+                self.status_msg = Some((false, "Store settings loaded from edge.".into()));
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn save_store_settings(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Saving store setup") else {
+            return;
+        };
+        let body = serde_json::json!({
+            "name": self.sf_name, "code": self.sf_code,
+            "country_code": self.sf_country, "region_code": self.sf_region,
+            "postal_code": self.sf_postal, "currency": self.sf_currency,
+            "timezone": self.sf_timezone,
+        });
+        match http_post(&base, "/admin/store", &body, Some(&tok)) {
+            Ok((200, v)) => {
+                self.store_name = v["store"]["name"]
+                    .as_str()
+                    .unwrap_or(&self.sf_name)
+                    .to_string();
+                self.status_msg = Some((false, "Store setup saved.".into()));
+                self.fetch_store_settings();
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
@@ -3343,7 +4232,11 @@ impl App {
         if self.cust_dirty {
             self.refilter_customers();
         }
-        self.header(ui, "Customers", "Customer records — create/edit in COPY MODE");
+        self.header(
+            ui,
+            "Customers",
+            "Customer records — New Customer adds a record",
+        );
         card(theme, ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
@@ -3357,13 +4250,30 @@ impl App {
                     self.cust_dirty = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("New Customer").clicked() {
+                    if ui
+                        .add_sized(
+                            [190.0, 44.0],
+                            egui::Button::new(
+                                egui::RichText::new("+ New Customer")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(theme.on_accent),
+                            )
+                            .fill(theme.accent),
+                        )
+                        .clicked()
+                    {
                         self.cust_form = Some(None);
-                        self.cf_name.clear(); self.cf_contact.clear();
-                        self.cf_phone.clear(); self.cf_email.clear();
-                        self.cf_address.clear(); self.cf_city.clear();
-                        self.cf_province.clear(); self.cf_postal.clear();
-                        self.cf_notes.clear(); self.cf_type = "retail".into();
+                        self.cf_name.clear();
+                        self.cf_contact.clear();
+                        self.cf_phone.clear();
+                        self.cf_email.clear();
+                        self.cf_address.clear();
+                        self.cf_city.clear();
+                        self.cf_province.clear();
+                        self.cf_postal.clear();
+                        self.cf_notes.clear();
+                        self.cf_type = "retail".into();
                         self.cf_terms = "NET30".into();
                     }
                     ui.label(
@@ -3373,7 +4283,63 @@ impl App {
                 });
             });
         });
-        if self.cust_form.is_some() { self.customer_form(ui); ui.add_space(10.0); }
+        if self.edge_base.is_none() {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(theme.amber_bg)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [ui.available_width() - 190.0, 44.0],
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Read-only right now, so Save is off. Enable live mode to add customers to the real store database (close the Tauri app first), then sign in on Till.",
+                                )
+                                .color(theme.amber_text),
+                            )
+                            .wrap(),
+                        );
+                        if ui
+                            .add_sized(
+                                [170.0, 40.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Enable live mode")
+                                        .strong()
+                                        .color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.enable_live_mode();
+                        }
+                    });
+                });
+        } else if self.session.is_none() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(if self.live_mode {
+                    "Live mode on — sign in on Till, then + New Customer → Save Customer writes to the real database."
+                } else {
+                    "COPY MODE — sign in on Till, then + New Customer → Save Customer writes to the DB copy."
+                })
+                .color(theme.muted),
+            );
+        }
+        if let Some((err, msg)) = &self.status_msg {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(msg).strong().color(if *err {
+                theme.error
+            } else {
+                theme.accent_dark
+            }));
+        }
+        if self.cust_form.is_some() {
+            self.customer_form(ui);
+            ui.add_space(10.0);
+        }
         ui.add_space(10.0);
         let detail_h = if self.cust_detail.is_some() {
             238.0
@@ -3382,7 +4348,7 @@ impl App {
         };
         card(theme, ui, |ui| {
             let iw = ui.available_width();
-            let name_w = (iw - 800.0).max(200.0);
+            let name_w = (iw - 870.0).max(180.0);
             let type_x = 108.0 + name_w + 8.0;
             let phone_x = type_x + 118.0;
             let email_x = phone_x + 140.0;
@@ -3412,8 +4378,8 @@ impl App {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "Create/edit lands with the Customers write slice; \
-                         walk-in sales work without a customer record.",
+                            "Click + New Customer (top right) to add the first one. \
+                             Walk-in sales work without a customer record.",
                         )
                         .color(theme.muted),
                     );
@@ -3439,7 +4405,7 @@ impl App {
                             } else if row % 2 == 1 {
                                 ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                             }
-                            let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
+                            let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                             let body =
                                 egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
                             col_text(ui, rect, 0.0, 100.0, &c.account, mono, theme.ink, false);
@@ -3528,12 +4494,21 @@ impl App {
                             }
                             if ui.button("Edit").clicked() {
                                 self.cust_form = Some(Some(di));
-                                self.cf_name = c.name.clone(); self.cf_contact = c.contact.clone();
-                                self.cf_type = if c.cust_type.is_empty() { "retail".into() } else { c.cust_type.clone() };
-                                self.cf_phone = c.phone.clone(); self.cf_email = c.email.clone();
-                                self.cf_address = c.address.clone(); self.cf_city = c.city.clone();
-                                self.cf_province = c.province.clone(); self.cf_postal = c.postal.clone();
-                                self.cf_terms = c.terms.clone(); self.cf_notes = c.notes.clone();
+                                self.cf_name = c.name.clone();
+                                self.cf_contact = c.contact.clone();
+                                self.cf_type = if c.cust_type.is_empty() {
+                                    "retail".into()
+                                } else {
+                                    c.cust_type.clone()
+                                };
+                                self.cf_phone = c.phone.clone();
+                                self.cf_email = c.email.clone();
+                                self.cf_address = c.address.clone();
+                                self.cf_city = c.city.clone();
+                                self.cf_province = c.province.clone();
+                                self.cf_postal = c.postal.clone();
+                                self.cf_terms = c.terms.clone();
+                                self.cf_notes = c.notes.clone();
                             }
                             if ui
                                 .add(
@@ -3557,7 +4532,7 @@ impl App {
                                 ui.add_sized(
                                     [118.0, 20.0],
                                     egui::Label::new(
-                                        egui::RichText::new(label).small().color(theme.muted),
+                                        egui::RichText::new(label).size(15.0).color(theme.muted),
                                     ),
                                 );
                                 ui.label(if val.is_empty() { "—" } else { val });
@@ -3614,40 +4589,85 @@ impl App {
                     // (above); the rest are pending their data slice —
                     // labelled, never faked. Backend support is mapped
                     // in PLAN.md.
-                    let tabs = ["Properties","Contacts","Jobs","History","Aging","Credit","Special Pricing","Sales Summary","Sales Detail","Email History"];
+                    let tabs = [
+                        "Properties",
+                        "Contacts",
+                        "Jobs",
+                        "History",
+                        "Aging",
+                        "Credit",
+                        "Special Pricing",
+                        "Sales Summary",
+                        "Sales Detail",
+                        "Email History",
+                    ];
                     ui.horizontal_wrapped(|ui| {
                         for (ti, tab) in tabs.iter().enumerate() {
                             let sel = self.cust_tab == ti;
-                            let btn = egui::Button::new(egui::RichText::new(*tab)
-                                .color(if sel { theme.on_accent } else { theme.ink }))
-                                .fill(if sel { theme.accent } else { theme.panel });
+                            let btn = egui::Button::new(egui::RichText::new(*tab).color(if sel {
+                                theme.on_accent
+                            } else {
+                                theme.ink
+                            }))
+                            .fill(if sel {
+                                theme.accent
+                            } else {
+                                theme.panel
+                            });
                             if ui.add(btn).clicked() && !sel {
                                 self.cust_tab = ti;
                                 self.cust_tab_lines.clear();
-                                if ti > 0 { self.cust_fetch_tab(&c); }
+                                if ti > 0 {
+                                    self.cust_fetch_tab(&c);
+                                }
                             }
                         }
                     });
                     if self.cust_tab == 1 {
-                        ui.label(format!("Contact: {} · {} · {}", c.contact, c.phone, c.email));
+                        ui.label(format!(
+                            "Contact: {} · {} · {}",
+                            c.contact, c.phone, c.email
+                        ));
                         ui.label(egui::RichText::new("Multi-contact table is a backend gap — single contact shown, not faked.").color(theme.muted));
                     } else if self.cust_tab == 6 {
-                        ui.label(format!("Price level: {}", if c.price_level.is_empty() {"Retail"} else {&c.price_level}));
+                        ui.label(format!(
+                            "Price level: {}",
+                            if c.price_level.is_empty() {
+                                "Retail"
+                            } else {
+                                &c.price_level
+                            }
+                        ));
                         ui.label(egui::RichText::new("Per-customer contract prices are a backend gap; price levels + discount cards apply.").color(theme.muted));
                     } else if self.cust_tab == 9 {
                         ui.label(egui::RichText::new("Email History: no per-customer route in backend yet — gap mapped, nothing faked.").color(theme.muted));
                     } else if self.cust_tab > 0 {
                         if self.cust_tab == 2 {
                             ui.horizontal(|ui| {
-                                ui.label("Job code"); ui.add_sized([110.0,32.0], egui::TextEdit::singleline(&mut self.job_code));
-                                ui.label("Job name"); ui.add_sized([220.0,32.0], egui::TextEdit::singleline(&mut self.job_name_new));
-                                if ui.button("Add Job").clicked() { self.cust_add_job(&c); }
+                                ui.label("Job code");
+                                ui.add_sized(
+                                    [110.0, 32.0],
+                                    egui::TextEdit::singleline(&mut self.job_code),
+                                );
+                                ui.label("Job name");
+                                ui.add_sized(
+                                    [220.0, 32.0],
+                                    egui::TextEdit::singleline(&mut self.job_name_new),
+                                );
+                                if ui.button("Add Job").clicked() {
+                                    self.cust_add_job(&c);
+                                }
                             });
                         }
                         if self.cust_tab_lines.is_empty() {
-                            ui.label(egui::RichText::new("No rows (or sign in in COPY MODE to load).").color(theme.muted));
+                            ui.label(
+                                egui::RichText::new("No rows (or sign in in COPY MODE to load).")
+                                    .color(theme.muted),
+                            );
                         }
-                        for line in self.cust_tab_lines.iter().take(6) { ui.label(line); }
+                        for line in self.cust_tab_lines.iter().take(6) {
+                            ui.label(line);
+                        }
                     }
                 });
             }
@@ -3668,7 +4688,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
                 let resp = ui.add_sized(
-                    [420.0, 38.0],
+                    [330.0, 38.0],
                     egui::TextEdit::singleline(&mut self.inv_search)
                         .hint_text("SKU, UPC, name, category…")
                         .font(egui::FontId::new(16.0, egui::FontFamily::Proportional)),
@@ -3679,7 +4699,7 @@ impl App {
                 ui.label("Vendor");
                 let before = self.inv_vendor.clone();
                 egui::ComboBox::from_id_salt("vendor_filter")
-                    .width(220.0)
+                    .width(195.0)
                     .height(38.0)
                     .selected_text(
                         egui::RichText::new(format!(
@@ -3714,6 +4734,34 @@ impl App {
                 if self.inv_vendor != before {
                     self.inv_dirty = true;
                 }
+                ui.label("Stock");
+                const STOCK_FILTERS: [&str; 6] = [
+                    "All stock",
+                    "On hand > 0",
+                    "Zero on hand",
+                    "Negative",
+                    "Missing UPC",
+                    "No cost",
+                ];
+                let stock_before = self.inv_stock_filter;
+                egui::ComboBox::from_id_salt("stock_filter")
+                    .width(150.0)
+                    .height(38.0)
+                    .selected_text(STOCK_FILTERS[self.inv_stock_filter])
+                    .show_ui(ui, |ui| {
+                        for (i, label) in STOCK_FILTERS.iter().enumerate() {
+                            ui.selectable_value(&mut self.inv_stock_filter, i, *label);
+                        }
+                    });
+                if self.inv_stock_filter != stock_before {
+                    self.inv_dirty = true;
+                }
+                if ui.button("Clear").clicked() {
+                    self.inv_search.clear();
+                    self.inv_vendor = "All vendors".into();
+                    self.inv_stock_filter = 0;
+                    self.inv_dirty = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -3725,6 +4773,31 @@ impl App {
                     );
                 });
             });
+            // Vendor summary + data-quality counts, from the live catalog.
+            let no_upc = self
+                .products
+                .iter()
+                .filter(|p| p.upc.trim().is_empty())
+                .count();
+            let no_cost = self.products.iter().filter(|p| p.cost_cents == 0).count();
+            let summary: Vec<String> = self
+                .vendors
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{v} {}",
+                        self.products.iter().filter(|p| &p.vendor == v).count()
+                    )
+                })
+                .collect();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · missing UPC {no_upc} · no cost {no_cost} · double-click a row for item detail",
+                    summary.join(" · ")
+                ))
+                .size(15.0)
+                .color(theme.muted),
+            );
         });
         ui.add_space(10.0);
 
@@ -3732,13 +4805,14 @@ impl App {
         card(theme, ui, |ui| {
             let iw = ui.available_width();
             let extra = (iw - 1118.0).max(0.0);
-            let desc_w = 350.0 + extra * 0.55;
-            let cat_w = 180.0 + extra * 0.2;
+            let desc_w = 300.0 + extra * 0.55;
+            let cat_w = 150.0 + extra * 0.2;
             let vend_x = 148.0 + desc_w + 8.0;
             let cat_x = vend_x + 138.0;
             let list_x = cat_x + cat_w + 8.0;
             let cost_x = list_x + 83.0;
-            let upc_x = cost_x + 95.0;
+            let oh_x = cost_x + 83.0;
+            let upc_x = oh_x + 83.0;
             let (hrect, _) = ui.allocate_exact_size(egui::vec2(iw, 20.0), egui::Sense::hover());
             let hf = egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
             for (x, w, t, right) in [
@@ -3748,6 +4822,7 @@ impl App {
                 (cat_x, cat_w, "CATEGORY", false),
                 (list_x, 75.0, "LIST", true),
                 (cost_x, 75.0, "COST", true),
+                (oh_x, 75.0, "ON HAND", true),
                 (upc_x, 120.0, "UPC", false),
             ] {
                 col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
@@ -3777,7 +4852,7 @@ impl App {
                         } else if row % 2 == 1 {
                             ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                         }
-                        let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
+                        let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                         let body =
                             egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
                         col_text(
@@ -3840,6 +4915,16 @@ impl App {
                             theme.muted,
                             true,
                         );
+                        col_text(
+                            ui,
+                            rect,
+                            oh_x,
+                            75.0,
+                            &pr.on_hand,
+                            body.clone(),
+                            theme.ink,
+                            true,
+                        );
                         col_text(ui, rect, upc_x, 120.0, &pr.upc, mono, theme.muted, false);
                     }
                 });
@@ -3871,7 +4956,7 @@ impl App {
                             ui.add_sized(
                                 [104.0, 20.0],
                                 egui::Label::new(
-                                    egui::RichText::new(label).small().color(theme.muted),
+                                    egui::RichText::new(label).size(15.0).color(theme.muted),
                                 ),
                             );
                             ui.label(if val.is_empty() { "—" } else { val });
@@ -3913,7 +4998,11 @@ impl App {
                                     .strong()
                                     .color(theme.accent_dark),
                             );
-                            ui.label(egui::RichText::new("List Price").small().color(theme.muted));
+                            ui.label(
+                                egui::RichText::new("List Price")
+                                    .size(15.0)
+                                    .color(theme.muted),
+                            );
                             ui.label(
                                 egui::RichText::new(money(pr.cost_cents))
                                     .size(20.0)
@@ -3922,7 +5011,7 @@ impl App {
                             );
                             ui.label(
                                 egui::RichText::new("Standard Cost")
-                                    .small()
+                                    .size(15.0)
                                     .color(theme.muted),
                             );
                         });
@@ -4061,12 +5150,12 @@ impl App {
                         egui::RichText::new(
                             "Editing needs COPY MODE (--checkout-db) and sign-in on the Till.",
                         )
-                        .small()
+                        .size(15.0)
                         .color(theme.muted),
                     );
                 }
                 if let Some((is_err, msg)) = &self.status_msg {
-                    ui.label(egui::RichText::new(msg).small().color(if *is_err {
+                    ui.label(egui::RichText::new(msg).size(15.0).color(if *is_err {
                         theme.error
                     } else {
                         theme.success
@@ -4077,7 +5166,7 @@ impl App {
                         egui::RichText::new(
                             "Detail layout: item-record structure, read-only tabs pending.",
                         )
-                        .small()
+                        .size(15.0)
                         .color(theme.muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4128,6 +5217,8 @@ fn main() -> eframe::Result {
                     Some("inventory") => screen = Screen::Inventory,
                     Some("customers") => screen = Screen::Customers,
                     Some("purchasing") => screen = Screen::Purchasing,
+                    Some("reports") => screen = Screen::Reports,
+                    Some("settings") => screen = Screen::Settings,
                     _ => {}
                 }
             }
