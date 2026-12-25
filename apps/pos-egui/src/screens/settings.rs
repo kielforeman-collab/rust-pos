@@ -429,20 +429,42 @@ impl App {
                                 }
                             });
                             need_signin(ui, "Pricing");
-                            if self.price_level_lines.is_empty() {
+                            if self.price_level_edits.is_empty() {
                                 ui.label(
                                     egui::RichText::new("No levels loaded yet.")
                                         .size(15.0)
                                         .color(theme.muted),
                                 );
                             }
-                            for line in &self.price_level_lines {
-                                ui.label(egui::RichText::new(line).size(15.0));
+                            let mut save_level = None;
+                            for (i, row) in self.price_level_edits.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [250.0, 30.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(&row.1).size(15.0),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [90.0, 30.0],
+                                        egui::TextEdit::singleline(&mut row.2)
+                                            .hint_text("20 or 20.5"),
+                                    );
+                                    ui.label(egui::RichText::new("% off list").size(15.0));
+                                    if ui.button("Save").clicked() {
+                                        save_level = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = save_level {
+                                self.save_price_level(i);
                             }
                             ui.label(
                                 egui::RichText::new(
-                                    "Level percentages have no edit endpoint yet (GET only) — \
-                                     labelled, not faked. Rule values below are editable.",
+                                    "Enter percent off list (0 to 90), e.g. 20 or 20.5. \
+                                     Save posts the decimal fraction (20% = 0.20) to \
+                                     POST /pricing/levels/{id} (PricingManage); \
+                                     levels reload after save.",
                                 )
                                 .size(15.0)
                                 .color(theme.muted),
@@ -1190,7 +1212,7 @@ impl App {
         };
         match http_get(&base, "/pricing/levels", Some(&tok)) {
             Ok((200, v)) => {
-                self.price_level_lines = v
+                self.price_level_edits = v
                     .as_array()
                     .map(|a| {
                         a.iter()
@@ -1207,16 +1229,24 @@ impl App {
                                             .to_string()
                                     })
                                     .unwrap_or_else(|_| "?".into());
-                                format!(
-                                    "{} ({}) — {}% off list",
-                                    l["name"].as_str().unwrap_or("?"),
-                                    l["code"].as_str().unwrap_or("?"),
-                                    pct
+                                (
+                                    l["id"].as_str().unwrap_or("").to_string(),
+                                    format!(
+                                        "{} ({})",
+                                        l["name"].as_str().unwrap_or("?"),
+                                        l["code"].as_str().unwrap_or("?")
+                                    ),
+                                    pct,
                                 )
                             })
                             .collect()
                     })
                     .unwrap_or_default();
+                self.price_level_lines = self
+                    .price_level_edits
+                    .iter()
+                    .map(|(_, label, pct)| format!("{label} — {pct}% off list"))
+                    .collect();
             }
             Ok((st, v)) => {
                 self.status_msg = Some((true, format!("Pricing: {}", plain_edge_error(st, &v))));
@@ -1344,6 +1374,60 @@ impl App {
             }
             Ok((st, v)) => {
                 self.status_msg = Some((true, format!("Rule: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    pub(crate) fn save_price_level(&mut self, idx: usize) {
+        let Some((base, tok)) = self.edge_auth("Saving a price level") else {
+            return;
+        };
+        let Some((id, label, pct_text)) = self.price_level_edits.get(idx).cloned() else {
+            self.status_msg = Some((true, "Pick a price level first.".into()));
+            return;
+        };
+        if id.is_empty() {
+            self.status_msg = Some((true, "That price level has no id — reload pricing.".into()));
+            return;
+        }
+        let pct = match pct_text.trim().parse::<rust_decimal::Decimal>() {
+            Ok(d) => d,
+            Err(_) => {
+                self.status_msg = Some((
+                    true,
+                    format!("{label}: enter a percent number, e.g. 20 or 20.5."),
+                ));
+                return;
+            }
+        };
+        if pct < rust_decimal::Decimal::ZERO || pct > rust_decimal::Decimal::from(90) {
+            self.status_msg = Some((true, format!("{label}: percent must be between 0 and 90.")));
+            return;
+        }
+        let fraction = pct / rust_decimal::Decimal::from(100);
+        let body = serde_json::json!({"discount_pct": fraction.to_string()});
+        match http_post(&base, &format!("/pricing/levels/{id}"), &body, Some(&tok)) {
+            Ok((200, v)) => {
+                let saved_pct = match &v["discount_pct"] {
+                    serde_json::Value::String(t) => t
+                        .parse::<rust_decimal::Decimal>()
+                        .map(|d| {
+                            (d * rust_decimal::Decimal::from(100))
+                                .normalize()
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| pct.normalize().to_string()),
+                    _ => pct.normalize().to_string(),
+                };
+                let msg = format!("{label} saved: {saved_pct}% off list.");
+                self.fetch_pricing();
+                if matches!(self.status_msg, Some((false, _))) {
+                    self.status_msg = Some((false, msg));
+                }
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Level: {}", plain_edge_error(st, &v))));
             }
             Err(e) => self.status_msg = Some((true, e)),
         }
@@ -1837,10 +1921,32 @@ impl App {
             "DEMO diagnostics: printer FAIL (no printer on seed), terminal PASS".into(),
         ];
         self.price_level_lines = vec![
-            "Retail (RETAIL) — 0% off list".into(),
-            "Gold (GOLD) — 20% off list".into(),
-            "WS (WS) — 25% off list".into(),
-            "Platinum (PLATINUM) — 30% off list".into(),
+            "Retail (retail) — 0% off list".into(),
+            "Gold (gold) — 20% off list".into(),
+            "WS (ws) — 25% off list".into(),
+            "Platinum (platinum) — 30% off list".into(),
+        ];
+        self.price_level_edits = vec![
+            (
+                "01a21a4d-4000-7000-8000-000000000001".into(),
+                "Retail (retail)".into(),
+                "0".into(),
+            ),
+            (
+                "01a21a4d-4000-7000-8000-000000000002".into(),
+                "Gold (gold)".into(),
+                "20".into(),
+            ),
+            (
+                "01a21a4d-4000-7000-8000-000000000003".into(),
+                "WS (ws)".into(),
+                "25".into(),
+            ),
+            (
+                "01a21a4d-4000-7000-8000-000000000004".into(),
+                "Platinum (platinum)".into(),
+                "30".into(),
+            ),
         ];
         self.pricing_rules = vec![PricingRuleLite {
             id: "demo-rule".into(),

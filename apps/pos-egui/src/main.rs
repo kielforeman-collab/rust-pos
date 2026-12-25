@@ -45,7 +45,8 @@
 //! the right edge), Tauri + mobile send manual_discount_reason /
 //! manual_unit_price with below-cost approver parity, and
 //! migration 0046 verified upgrading a pre-0046 DB with data.
-//! Also integrated from parallel OpenCode worktrees (reviewed):
+//! Slice 23 v0.25.0 integrates the parallel OpenCode
+//! worktrees (reviewed/fixed in integration):
 //! price-level % editing (Settings > Pricing over
 //! POST /pricing/levels/{id}, matrix rule synced in the same
 //! transaction so pricing moves) and format.rs unit tests.

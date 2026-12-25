@@ -6,8 +6,8 @@
 
 use chrono::{NaiveDate, Utc};
 use rp_db::models::{
-    ArLedgerEntry, ColorCatalogEntry, Customer, Organization, PricingRuleRow, Product, Store,
-    TintFormula,
+    ArLedgerEntry, ColorCatalogEntry, Customer, Organization, PriceLevel, PricingRuleRow, Product,
+    Store, TintFormula,
 };
 use rp_db::{Dialect, connect, migrate};
 use rp_domain::pricing::evaluate_price;
@@ -264,6 +264,98 @@ async fn pricing_rule_persists_and_evaluates() {
         rp_domain::Money::from_units(80, rp_domain::Currency::Usd)
     );
     assert!(!outcome.floor_applied);
+}
+
+#[tokio::test]
+async fn price_level_discount_update_is_org_scoped() {
+    let pool = test_pool().await;
+    let org = org();
+    rp_db::insert_organization(&pool, &org).await.unwrap();
+    let level = PriceLevel {
+        id: Uuid::now_v7(),
+        org_id: org.id,
+        code: "gold".to_string(),
+        name: "Gold".to_string(),
+        discount_pct: dec("0.20"),
+    };
+    rp_db::insert_price_level(&pool, &level).await.unwrap();
+
+    let updated = rp_db::update_price_level_discount_pct(&pool, org.id, level.id, dec("0.35"))
+        .await
+        .unwrap()
+        .expect("row in org updates");
+    assert_eq!(updated.discount_pct, dec("0.35"));
+    let back = rp_db::get_price_level(&pool, level.id).await.unwrap();
+    assert_eq!(back.discount_pct, dec("0.35"));
+
+    // Slice 22 catch: pricing evaluates the unscoped matrix
+    // rule, so the update must create/sync it (35 percent
+    // points) — a fraction-only edit would price at the old %.
+    let rules = rp_db::list_pricing_rules(&pool, org.id).await.unwrap();
+    let level_rules: Vec<_> = rules
+        .iter()
+        .filter(|r| r.price_level_id == Some(level.id))
+        .collect();
+    assert_eq!(level_rules.len(), 1);
+    assert_eq!(level_rules[0].calc_method, "pct_off_list");
+    assert_eq!(level_rules[0].calc_value, dec("35.00"));
+    assert!(level_rules[0].product_id.is_none());
+
+    // A scoped rule for the same level is an operator override
+    // and must not be rewritten by the next level edit; the
+    // unscoped rule syncs to 0 instead of being deleted.
+    let scoped = PricingRuleRow {
+        id: Uuid::now_v7(),
+        org_id: org.id,
+        priority: 50,
+        customer_id: None,
+        job_id: None,
+        price_level_id: Some(level.id),
+        product_id: None,
+        product_line_id: None,
+        class_id: None,
+        department_id: Some(Uuid::now_v7()),
+        vendor_id: None,
+        min_qty: dec("1"),
+        calc_method: "pct_off_list".to_string(),
+        calc_value: dec("5"),
+        min_margin_floor: None,
+        effective_from: None,
+        effective_to: None,
+    };
+    rp_db::insert_pricing_rule(&pool, &scoped).await.unwrap();
+    rp_db::update_price_level_discount_pct(&pool, org.id, level.id, dec("0"))
+        .await
+        .unwrap()
+        .expect("zero update applies");
+    let rules = rp_db::list_pricing_rules(&pool, org.id).await.unwrap();
+    let unscoped = rules
+        .iter()
+        .find(|r| r.price_level_id == Some(level.id) && r.department_id.is_none())
+        .unwrap();
+    assert_eq!(unscoped.calc_value, dec("0"));
+    let scoped_back = rules.iter().find(|r| r.id == scoped.id).unwrap();
+    assert_eq!(scoped_back.calc_value, dec("5"));
+    // Restore 0.35 for the org-scope assertions below.
+    rp_db::update_price_level_discount_pct(&pool, org.id, level.id, dec("0.35"))
+        .await
+        .unwrap()
+        .expect("restore applies");
+
+    // Another org's id reads as missing and leaves the row alone.
+    let other_org = Uuid::now_v7();
+    let none = rp_db::update_price_level_discount_pct(&pool, other_org, level.id, dec("0.40"))
+        .await
+        .unwrap();
+    assert!(none.is_none());
+    let back = rp_db::get_price_level(&pool, level.id).await.unwrap();
+    assert_eq!(back.discount_pct, dec("0.35"));
+
+    // Unknown id in the owning org also returns None.
+    let none = rp_db::update_price_level_discount_pct(&pool, org.id, Uuid::now_v7(), dec("0.40"))
+        .await
+        .unwrap();
+    assert!(none.is_none());
 }
 
 #[tokio::test]

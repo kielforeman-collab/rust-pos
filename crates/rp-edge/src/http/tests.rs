@@ -1867,6 +1867,146 @@ async fn counter_price_levels_preview_applies_gold() {
 }
 
 #[tokio::test]
+async fn counter_price_level_update_persists_and_validates() {
+    let edge = test_edge().await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let manager = Some(users.manager.token.as_str());
+    let cashier = Some(users.cashier.token.as_str());
+    let gold = rp_db::PRICE_LEVEL_GOLD_ID;
+
+    // Cashier lacks PricingManage: 403, not a silent success.
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{gold}"),
+        serde_json::json!({"discount_pct": "0.35"}),
+        cashier,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Manager updates Gold to 35% off (fraction 0.35).
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{gold}"),
+        serde_json::json!({"discount_pct": "0.35"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], gold.to_string());
+    assert_eq!(body["code"], "gold");
+    assert_eq!(body["discount_pct"], "0.35");
+
+    // GET confirms the update persisted.
+    let (status, body) = get_json(router.clone(), "/pricing/levels", cashier).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gold_row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["id"].as_str() == Some(gold.to_string().as_str()))
+        .unwrap();
+    assert_eq!(gold_row["discount_pct"], "0.35");
+
+    // Slice 22 catch: the edit must move actual pricing, not
+    // just the stored fraction — preview at Gold is now
+    // 2 x $100 x 0.65 = $130 (matrix rule synced to 35).
+    let product_id = seed_product(&edge).await;
+    let mut preview = sale_body(product_id, "Cash");
+    preview["price_level_id"] = serde_json::json!(gold.to_string());
+    let (status, body) =
+        post_json(router.clone(), "/pos/carts/price-preview", preview, cashier).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["subtotal"]["amount"], "130.0000");
+
+    // Above 0.90 and negative are 400s with the ErrorResponse shape.
+    for bad in ["0.91", "-0.01"] {
+        let (status, body) = post_json(
+            router.clone(),
+            &format!("/pricing/levels/{gold}"),
+            serde_json::json!({"discount_pct": bad}),
+            manager,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("discount_pct"),
+            "{bad}: {body}"
+        );
+    }
+    // Refused updates left the stored value untouched.
+    let (_, body) = get_json(router.clone(), "/pricing/levels", cashier).await;
+    let gold_row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["id"].as_str() == Some(gold.to_string().as_str()))
+        .unwrap();
+    assert_eq!(gold_row["discount_pct"], "0.35");
+
+    // Inclusive bounds are accepted: 0 and 0.90.
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{}", rp_db::PRICE_LEVEL_RETAIL_ID),
+        serde_json::json!({"discount_pct": "0"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discount_pct"], "0");
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{}", rp_db::PRICE_LEVEL_PLATINUM_ID),
+        serde_json::json!({"discount_pct": "0.90"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discount_pct"], "0.90");
+
+    // Unknown id is 404.
+    let unknown = Uuid::now_v7();
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{unknown}"),
+        serde_json::json!({"discount_pct": "0.10"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Another org's level is 404 and is never modified.
+    let other_org = Uuid::from_u128(0x9000);
+    let other_id = Uuid::now_v7();
+    rp_db::insert_price_level(
+        edge.pool(),
+        &rp_db::PriceLevel {
+            id: other_id,
+            org_id: other_org,
+            code: "other".to_string(),
+            name: "Other Org".to_string(),
+            discount_pct: "0.10".parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/pricing/levels/{other_id}"),
+        serde_json::json!({"discount_pct": "0.40"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let untouched = rp_db::get_price_level(edge.pool(), other_id).await.unwrap();
+    assert_eq!(untouched.discount_pct, "0.10".parse().unwrap());
+}
+
+#[tokio::test]
 async fn counter_visa_tender_records_brand_and_etransfer_has_no_surcharge() {
     let edge = test_edge().await;
     let product_id = seed_product(&edge).await;

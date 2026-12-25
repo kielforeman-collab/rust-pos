@@ -49,6 +49,9 @@
 //!   HQ sync-conflict triage, proxied to the remote HQ (Manager /
 //!   Admin; `SyncIngest`; 503 with no remote HQ configured)
 //! * `GET /pricing/levels` — the four seeded price levels
+//! * `POST /pricing/levels/{id}` — update a level's discount
+//!   fraction (`{discount_pct: "0.20"}`, 0 to 0.90; Manager /
+//!   Admin; `PricingManage`)
 //! * `POST /pos/transactions/{id}/void`
 //! * `POST /pos/transactions/{id}/return` — `{reason_code_id, lines}`
 //!   (Wave 7 #27: the reason pick is required; a bare
@@ -409,6 +412,7 @@ mod merge;
 mod order_deposits;
 mod portal;
 mod pos;
+mod pricing_levels;
 mod promotions;
 mod return_reason_codes;
 mod scheduling;
@@ -542,6 +546,7 @@ use pos::{
     search_customers, search_invoices, search_products, set_customer_price_level, set_thresholds,
     sync_run, sync_state, update_customer, void_transaction,
 };
+use pricing_levels::update_price_level;
 use promotions::{create_promotion, end_promotion, list_promotions, update_promotion};
 use return_reason_codes::{
     bi_duplicate_invoices, bi_voided_orders, create_return_reason_code, list_return_reason_codes,
@@ -1091,6 +1096,12 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/admin/discount-cards/{id}", post(update_discount_card))
         .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
 
+    // Price level discount editing: Manager / Admin (`PricingManage`).
+    // The read-only GET list stays in `checkout_routes` (`PosCheckout`).
+    let pricing_level_routes = Router::new()
+        .route("/pricing/levels/{id}", post(update_price_level))
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
     // Item prompt management (Wave 8 #28): Manager / Admin
     // (`PricingManage`). The till modal lookup is
     // `PosCheckout` (in `checkout_routes`).
@@ -1495,6 +1506,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(return_reason_code_routes)
         .merge(tax_exempt_group_routes)
         .merge(discount_card_routes)
+        .merge(pricing_level_routes)
         .merge(item_prompt_routes)
         .merge(email_routes)
         .merge(merge_routes)
