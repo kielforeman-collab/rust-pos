@@ -9,10 +9,7 @@ fn fix_icon_modes() {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(entries) = std::fs::read_dir("icons") {
             for e in entries.flatten() {
-                let _ = std::fs::set_permissions(
-                    e.path(),
-                    std::fs::Permissions::from_mode(0o644),
-                );
+                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o644));
             }
         }
     }

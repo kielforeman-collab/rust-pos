@@ -1267,6 +1267,76 @@ pub async fn get_price_level(pool: &AnyPool, id: Uuid) -> Result<PriceLevel, DbE
     price_level_from_row(&row)
 }
 
+/// Update a price level's discount fraction (`0.20` = 20% off list)
+/// when the row belongs to `org_id`. Returns the updated row, or
+/// `None` when the id is unknown or belongs to another org. The
+/// edge validates the range before calling this.
+///
+/// Slice 22 catch: checkout pricing evaluates the level's
+/// unscoped matrix rule (`pct_off_list`, percent points), not
+/// this fraction — updating the fraction alone would make the
+/// Settings edit a display-only fake. So the same transaction
+/// syncs every unscoped rule for the level to the new percent
+/// (scoped product/customer/job rules keep overriding), and
+/// creates the canonical seeded-shape rule when none exists
+/// and the discount is above zero (e.g. Retail gaining one).
+pub async fn update_price_level_discount_pct(
+    pool: &AnyPool,
+    org_id: Uuid,
+    id: Uuid,
+    discount_pct: Decimal,
+) -> Result<Option<PriceLevel>, DbError> {
+    let mut tx = pool.begin().await?;
+    let result =
+        sqlx::query("UPDATE price_levels SET discount_pct = $1 WHERE id = $2 AND org_id = $3")
+            .bind(dec_str(discount_pct))
+            .bind(uuid_str(id))
+            .bind(uuid_str(org_id))
+            .execute(&mut *tx)
+            .await?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let rule_pct = discount_pct * Decimal::from(100);
+    let synced = sqlx::query(
+        "UPDATE pricing_rules SET calc_method = 'pct_off_list', calc_value = $1 \
+         WHERE org_id = $2 AND price_level_id = $3 \
+         AND customer_id IS NULL AND job_id IS NULL AND product_id IS NULL \
+         AND product_line_id IS NULL AND class_id IS NULL \
+         AND department_id IS NULL AND vendor_id IS NULL",
+    )
+    .bind(dec_str(rule_pct))
+    .bind(uuid_str(org_id))
+    .bind(uuid_str(id))
+    .execute(&mut *tx)
+    .await?;
+    if synced.rows_affected() == 0 && discount_pct > Decimal::ZERO {
+        sqlx::query(
+            "INSERT INTO pricing_rules (id, org_id, priority, customer_id, job_id, \
+             price_level_id, product_id, product_line_id, class_id, department_id, \
+             vendor_id, min_qty, calc_method, calc_value, min_margin_floor, \
+             effective_from, effective_to) \
+             VALUES ($1, $2, 100, NULL, NULL, $3, NULL, NULL, NULL, NULL, NULL, \
+             '1', 'pct_off_list', $4, NULL, NULL, NULL)",
+        )
+        .bind(uuid_str(Uuid::now_v7()))
+        .bind(uuid_str(org_id))
+        .bind(uuid_str(id))
+        .bind(dec_str(rule_pct))
+        .execute(&mut *tx)
+        .await?;
+    }
+    let row = sqlx::query("SELECT * FROM price_levels WHERE id = $1 AND org_id = $2")
+        .bind(uuid_str(id))
+        .bind(uuid_str(org_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    let level = price_level_from_row(&row)?;
+    tx.commit().await?;
+    Ok(Some(level))
+}
+
 /// Seed the four price levels (fixed ids above) plus the matching
 /// matrix rules, idempotently — safe to run on every
 /// [`crate::migrate`] / edge open. `discount_pct` is a fraction

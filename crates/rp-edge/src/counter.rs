@@ -281,4 +281,28 @@ impl Edge {
     pub async fn list_price_levels(&self) -> Result<Vec<PriceLevel>, EdgeError> {
         Ok(rp_db::list_price_levels(self.pool(), self.config().org_id).await?)
     }
+
+    /// Update one price level's discount fraction (`0.20` = 20%
+    /// off list), `0 <= discount_pct <= 0.90`. Returns 400 when the
+    /// fraction is out of range, 404 when the id is unknown or
+    /// belongs to another org.
+    pub async fn update_price_level_discount_pct(
+        &self,
+        id: Uuid,
+        discount_pct: Decimal,
+    ) -> Result<PriceLevel, EdgeError> {
+        if !(Decimal::ZERO..=Decimal::new(90, 2)).contains(&discount_pct) {
+            return Err(EdgeError::InvalidInput(format!(
+                "discount_pct must be between 0 and 0.90 as a fraction (e.g. 0.20 for 20% off), got {discount_pct}"
+            )));
+        }
+        let updated = rp_db::update_price_level_discount_pct(
+            self.pool(),
+            self.config().org_id,
+            id,
+            discount_pct,
+        )
+        .await?;
+        updated.ok_or_else(|| EdgeError::NotFound(format!("price level {id} not found")))
+    }
 }

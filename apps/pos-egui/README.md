@@ -190,7 +190,10 @@ exception); holds restore reason (and derive % for set-price
 holds). Migration 0046 is verified upgrading a pre-0046
 database with existing price-exception data
 (`crates/rp-db/tests/sqlite_migration_0046_upgrade.rs`), not
-just a fresh DB. Price-level percentages are now editable
+just a fresh DB.
+Slice 23 (v0.25.0, stacked on slice 22) integrates the
+parallel OpenCode worktrees, reviewed and fixed in
+integration: price-level percentages are now editable
 (Settings > Pricing, `POST /pricing/levels/{id}`,
 PricingManage, 0-90%): the save syncs the level's unscoped
 matrix rule in the same transaction, so preview/checkout
