@@ -1359,7 +1359,7 @@ impl App {
         };
         let body = serde_json::to_value(&input).unwrap_or_default();
         match http_post(&base, "/pos/transactions", &body, Some(&token)) {
-            Ok((status, _v)) if status == 200 || status == 201 => {
+            Ok((status, v)) if status == 200 || status == 201 => {
                 let doc = v["doc_number"].as_str().unwrap_or("?").to_string();
                 let grand = v["grand_total"]["amount"]
                     .as_str()
@@ -2178,7 +2178,7 @@ impl App {
         });
         let path = format!("/pos/inventory/products/{}", pr.id);
         match http_post(&base, &path, &body, Some(&token)) {
-            Ok((status, v)) if status == 200 || status == 201 => {
+            Ok((status, _v)) if status == 200 || status == 201 => {
                 let p = &mut self.products[di];
                 p.name = self.inv_edit_name.trim().to_string();
                 p.list_cents = parse_cents(&self.inv_edit_list);
