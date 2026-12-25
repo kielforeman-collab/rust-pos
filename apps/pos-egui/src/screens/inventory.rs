@@ -311,6 +311,21 @@ impl App {
             "Inventory Maintenance",
             "Live catalog from the store database",
         );
+        ui.horizontal(|ui| {
+            for (i, label) in ["Catalog", "Cycle count"].iter().enumerate() {
+                if ui
+                    .selectable_label(self.inv_mode == i, egui::RichText::new(*label).size(16.0))
+                    .clicked()
+                {
+                    self.inv_mode = i;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.inv_mode == 1 {
+            self.count_screen(ui);
+            return;
+        }
         card(theme, ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Search").strong().color(theme.accent));

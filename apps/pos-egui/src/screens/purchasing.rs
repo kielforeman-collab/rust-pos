@@ -15,6 +15,15 @@ impl App {
             "Purchasing",
             "Purchase orders — create/receive in COPY MODE",
         );
+        self.purchasing_tabs(ui);
+        if self.po_tab == 1 {
+            self.suggested_screen(ui);
+            return;
+        }
+        if self.po_tab == 2 {
+            self.vendors_screen(ui);
+            return;
+        }
         card(theme, ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {

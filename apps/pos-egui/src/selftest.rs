@@ -1818,6 +1818,159 @@ pub(crate) fn selftest_checkout() -> i32 {
             "SELFTEST slice17 contacts+primary+crm-note+statement-email-queued+ccp-capture ok"
         );
     }
+
+    // Slice 18: suggested orders, min/max, vendors, cycle count.
+    {
+        let (status, v) = http_post(&base, "/inventory/reorder-points",
+            &serde_json::json!({"product_id":product_id,"min_qty":"9999","max_qty":"10000","reorder_qty":"5"}),
+            Some(&token)).expect("reorder18");
+        if status != 200 && status != 201 {
+            eprintln!("SELFTEST FAIL slice18 reorder: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/purchasing/replenishment/suggest",
+            &serde_json::json!({"days":30,"lead_time_days":7}),
+            Some(&token),
+        )
+        .expect("suggest18");
+        let found = v
+            .as_array()
+            .map(|gs| {
+                gs.iter().any(|g| {
+                    g["lines"]
+                        .as_array()
+                        .map(|ls| {
+                            ls.iter()
+                                .any(|l| l["product_id"].as_str() == Some(product_id.as_str()))
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if status != 200 || !found {
+            eprintln!("SELFTEST FAIL slice18 suggest: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/inventory/min-max-levels", Some(&token)).expect("minmax18");
+        if status != 200
+            || !v
+                .as_array()
+                .map(|a| a.iter().any(|r| r["needs_reorder"].as_bool() == Some(true)))
+                .unwrap_or(false)
+        {
+            eprintln!("SELFTEST FAIL slice18 minmax: {}", edge_error(status, &v));
+            return 1;
+        }
+        // Restore sane reorder point.
+        let _ = http_post(
+            &base,
+            "/inventory/reorder-points",
+            &serde_json::json!({"product_id":product_id,"min_qty":"2","max_qty":"12","reorder_qty":"6"}),
+            Some(&token),
+        );
+        let (status, v) = http_post(&base, "/vendors",
+            &serde_json::json!({"name":"Selftest Vendor 18","display_name":null,"contact_name":"Sam","email":"sam@example.invalid","phone":"555-0100","edi_enabled":null}),
+            Some(&token)).expect("vendor18 create");
+        let vendor_id = v["id"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || vendor_id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice18 vendor create: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(&base, &format!("/vendors/{vendor_id}"),
+            &serde_json::json!({"display_name":null,"contact_name":"Sam Updated","email":null,"phone":null,"edi_enabled":null}),
+            Some(&token)).expect("vendor18 update");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice18 vendor update: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/vendors", Some(&token)).expect("vendors18");
+        if status != 200
+            || !v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|r| r["name"].as_str() == Some("Selftest Vendor 18"))
+                })
+                .unwrap_or(false)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice18 vendor list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/inventory/counts",
+            &serde_json::json!({"name":"Selftest cycle count"}),
+            Some(&token),
+        )
+        .expect("count18 start");
+        let count_id = v["id"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || count_id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice18 count start: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let snapshot = v["snapshot_lines"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|l| l["product_id"].as_str() == Some(product_id.as_str()))
+            })
+            .map(|l| cell_text(&l["snapshot_qty"]))
+            .unwrap_or_else(|| "0".into());
+        let (status, v) = http_post(
+            &base,
+            &format!("/inventory/counts/{count_id}/scan"),
+            &serde_json::json!({"product_id":product_id,"counted_qty":snapshot}),
+            Some(&token),
+        )
+        .expect("count18 scan");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice18 count scan: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/inventory/counts/{count_id}/variance"),
+            Some(&token),
+        )
+        .expect("count18 variance");
+        if status != 200 || v["summary"]["counted_lines"].as_i64().unwrap_or(0) < 1 {
+            eprintln!("SELFTEST FAIL slice18 variance: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/inventory/counts/{count_id}/reconcile"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("count18 reconcile");
+        if (status != 200 && status != 201) || v["status"].as_str() != Some("reconciled") {
+            eprintln!(
+                "SELFTEST FAIL slice18 reconcile: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice18 suggested+minmax+vendors+cycle-count ok");
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
