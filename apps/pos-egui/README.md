@@ -79,3 +79,20 @@ one-shot for this ticket and bypasses the require-PO/job /
 credit-hold guardrail block; edge audit-logs it). Payment now
 sits above sign-in in the tender card so split rows are visible
 at 1366x768 with Complete pinned.
+Slice 11 (v0.13.0) "Daily Work actions act on the row": every
+Daily Work row carries its id and acts on that item — Resume
+that hold into the Till cart (customer/job/PO loaded), Convert
+that quote via `POST /pos/quotes/{id}/convert` (edge closes it
+`converted`, returns lines/customer/job/PO; abandoning the
+ticket loses the quote, like a resumed hold), Pay that layaway
+via `POST /pos/layaways/{id}/payment` (dialog prefilled with
+the balance owing, Cash/Card/Charge; overpay and gift-card
+refused, payoff completes the layaway and posts the stock
+movement creation held back), Will-Call/Pickup and Deliveries
+split queues with Picked up / Delivered
+(`POST /pos/orders/{id}/mark-fulfilled`), Receive opens
+Purchasing with that PO preselected (never auto-receives).
+Actions need edge + sign-in like every write; read-only clicks
+say so plainly. F1 Help overlay (F-keys + screens; F3/F10
+labelled not wired) and a cart-line BACKORDER warning when qty
+exceeds available fold in.

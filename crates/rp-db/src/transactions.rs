@@ -347,13 +347,86 @@ pub async fn list_transaction_lines(
     pool: &AnyPool,
     transaction_id: Uuid,
 ) -> Result<Vec<TransactionLine>, DbError> {
+    list_transaction_lines_exec(pool, transaction_id).await
+}
+
+/// Executor-generic `list_transaction_lines`, so a caller that
+/// completes a document (layaway payoff posting stock, quote
+/// conversion) reads the lines inside its own transaction.
+pub async fn list_transaction_lines_exec<'e, E>(
+    executor: E,
+    transaction_id: Uuid,
+) -> Result<Vec<TransactionLine>, DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
     let rows = sqlx::query(
         "SELECT * FROM transaction_lines WHERE transaction_id = $1 ORDER BY line_no ASC",
     )
     .bind(uuid_str(transaction_id))
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     rows.iter().map(transaction_line_from_row).collect()
+}
+
+/// Layaway payment totals update (slice 11): one executor-generic
+/// write of the three columns a further layaway payment moves —
+/// `deposit_paid` (tendered amounts only, surcharge excluded),
+/// `pos_fee_total` (accumulated card surcharge) and `grand_total`
+/// (pre-surcharge total + accumulated surcharge). The caller
+/// computes the new absolute values from the row it validated
+/// inside the same transaction; balance owing is always
+/// `grand_total - deposit_paid - pos_fee_total`.
+pub async fn update_layaway_totals_exec<'e, E>(
+    executor: E,
+    id: Uuid,
+    deposit_paid: Decimal,
+    pos_fee_total: Decimal,
+    grand_total: Decimal,
+) -> Result<(), DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query(
+        "UPDATE transactions SET deposit_paid = $1, pos_fee_total = $2, grand_total = $3 WHERE id = $4",
+    )
+    .bind(dec_str(deposit_paid))
+    .bind(dec_str(pos_fee_total))
+    .bind(dec_str(grand_total))
+    .bind(uuid_str(id))
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Conditional status flip (slice 11 quote conversion): sets
+/// `status = $new` only while the row is still `$expected` with
+/// the given `doc_type` at the given store, returning rows
+/// affected. Zero means the document was already converted /
+/// closed by a racing caller — the caller refuses instead of
+/// handing the same quote out twice.
+pub async fn set_transaction_status_if_exec<'e, E>(
+    executor: E,
+    id: Uuid,
+    store_id: Uuid,
+    doc_type: &str,
+    expected_status: &str,
+    new_status: &str,
+) -> Result<u64, DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
+    let done = sqlx::query(
+        "UPDATE transactions SET status = $1 WHERE id = $2 AND store_id = $3 AND doc_type = $4 AND status = $5",
+    )
+    .bind(new_status)
+    .bind(uuid_str(id))
+    .bind(uuid_str(store_id))
+    .bind(doc_type)
+    .bind(expected_status)
+    .execute(executor)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// AR entry insert that runs inside a caller's transaction (the

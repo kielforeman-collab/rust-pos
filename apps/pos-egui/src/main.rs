@@ -32,6 +32,18 @@
 //! Manager/Admin users loaded read-only, PIN never stored, approval
 //! is one-shot and bypasses the slice-9 guardrail block for this
 //! ticket only — the edge audit-logs it).
+//! Slice 11 (v0.13.0) "Daily Work actions act on the row": every
+//! Daily Work row carries its id and acts on THAT item — Resume
+//! that hold into the Till cart, Convert that quote (closes it;
+//! abandoning the ticket loses it, like a resumed hold), Pay
+//! that layaway (further payment dialog; payoff completes it
+//! and posts stock), Picked up / Delivered on the split
+//! Will-Call/Pickup and Deliveries queues, Receive opens
+//! Purchasing with that PO preselected (never auto-receives).
+//! Actions need edge + sign-in like every other write; clicking
+//! while read-only says so plainly. F1 Help overlay (F-keys +
+//! screens) and a cart-line backorder warning when qty exceeds
+//! available fold in.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -267,20 +279,28 @@ struct Colour {
 
 #[derive(Clone)]
 struct QueueRow {
+    /// Hold id / transaction id / PO id — the row action acts on
+    /// THIS item (slice 11), never just switches screen.
+    id: String,
     doc: String,
     detail: String,
     amount_cents: i64,
     when: String,
+    /// Layaways only: grand_total - deposit_paid - pos_fee_total.
+    balance_cents: i64,
 }
 
 /// Daily Work queues, read-only from the store DB (Decor Daily Work
 /// takeaway: pending work is always visible, never buried).
+/// Fulfilment is split (slice 11): will-call/pickup at the
+/// counter vs deliveries out the door.
 #[derive(Clone, Default)]
 struct DailyWork {
     holds: Vec<QueueRow>,
     quotes: Vec<QueueRow>,
     layaways: Vec<QueueRow>,
-    fulfilment: Vec<QueueRow>, // will-call / delivery / pickup, open
+    will_call: Vec<QueueRow>,  // will-call / pickup, open
+    deliveries: Vec<QueueRow>, // delivery, open
     purchase_orders: Vec<QueueRow>,
 }
 
@@ -289,7 +309,8 @@ impl DailyWork {
         self.holds.len()
             + self.quotes.len()
             + self.layaways.len()
-            + self.fulfilment.len()
+            + self.will_call.len()
+            + self.deliveries.len()
             + self.purchase_orders.len()
     }
 }
@@ -468,6 +489,12 @@ struct App {
     override_reason: String,
     override_approved: Option<String>, // approver label, one-shot
     guardrail_blocked: Option<String>,
+    // slice 11: Daily Work row actions, F1 help
+    help_open: bool,
+    layaway_pay: Option<QueueRow>, // layaway being paid (dialog)
+    layaway_pay_text: String,
+    layaway_pay_kind: usize, // 0 cash, 1 card, 2 charge
+    layaway_pay_error: Option<String>,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -1913,15 +1940,17 @@ fn load_colours(path: &str) -> Vec<Colour> {
     out
 }
 
-/// Daily Work queues (slice 5), read-only. Every queue is a real
-/// table: pos_holds, open quote/layaway transactions, open
-/// will-call/delivery/pickup fulfilment, open purchase orders.
+/// Daily Work queues (slice 5; slice 11 adds row ids, layaway
+/// balances, and the will-call/deliveries split), read-only.
+/// Every queue is a real table: pos_holds, open quote/layaway
+/// transactions, open will-call/pickup and delivery fulfilment,
+/// open purchase orders.
 fn load_daily_work(path: &str) -> DailyWork {
     let mut dw = DailyWork::default();
     let Some(conn) = open_ro(path) else {
         return dw;
     };
-    let cust_name = "COALESCE(NULLIF(c.company_name,''),         TRIM(COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')),         'Walk-in')";
+    let cust_name = "COALESCE(NULLIF(c.company_name,''), NULLIF(TRIM(COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')),''), 'Walk-in')";
     // Holds: payload_json is the parked SaleInput cart.
     if let Ok(mut stmt) =
         conn.prepare("SELECT id, payload_json, created_at FROM pos_holds ORDER BY created_at")
@@ -1942,13 +1971,18 @@ fn load_daily_work(path: &str) -> DailyWork {
                     detail: format!("{lines} lines parked"),
                     amount_cents: 0,
                     when: created.chars().take(16).collect(),
+                    balance_cents: 0,
+                    id,
                 });
             }
         }
     }
+    // Quotes + layaways share the shape; layaways also carry the
+    // balance owing (grand - deposit_paid - pos_fee_total: the
+    // deposit column excludes card surcharge, grand includes it).
     let tx_queue = |doc_type: &str| -> Vec<QueueRow> {
         let sql = format!(
-            "SELECT t.doc_number, {cust_name}, COALESCE(t.job_name,''),              t.grand_total, t.created_at FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.doc_type = '{doc_type}' AND t.status = 'open'              ORDER BY t.created_at"
+            "SELECT t.id, t.doc_number, {cust_name}, COALESCE(t.job_name,''),              t.grand_total, t.deposit_paid, t.pos_fee_total, t.created_at              FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.doc_type = '{doc_type}' AND t.status = 'open'              ORDER BY t.created_at"
         );
         let mut rows_out = Vec::new();
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -1959,18 +1993,24 @@ fn load_daily_work(path: &str) -> DailyWork {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             }) {
-                for (doc, who, job, total, created) in rows.flatten() {
+                for (id, doc, who, job, total, deposit, fees, created) in rows.flatten() {
+                    let amount_cents = parse_cents(&total);
                     rows_out.push(QueueRow {
+                        id,
                         doc,
                         detail: if job.is_empty() {
                             who
                         } else {
                             format!("{who} · {job}")
                         },
-                        amount_cents: parse_cents(&total),
+                        amount_cents,
                         when: created.chars().take(10).collect(),
+                        balance_cents: amount_cents - parse_cents(&deposit) - parse_cents(&fees),
                     });
                 }
             }
@@ -1979,11 +2019,12 @@ fn load_daily_work(path: &str) -> DailyWork {
     };
     dw.quotes = tx_queue("quote");
     dw.layaways = tx_queue("layaway");
-    // Fulfilment: will-call / delivery / pickup still open,
-    // dated orders first (required_by), undated after.
+    // Fulfilment, split by mode (slice 11): deliveries out the
+    // door vs will-call/pickup at the counter. Dated orders
+    // first (required_by), undated after.
     {
         let sql = format!(
-            "SELECT t.doc_number, {cust_name}, t.fulfillment_mode,              COALESCE(t.required_by,''), t.grand_total FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.fulfilment_state = 'open'                AND t.fulfillment_mode IN ('will_call','delivery','pickup')                AND t.doc_type IN ('sale','order') AND t.status != 'voided'              ORDER BY (t.required_by IS NULL), t.required_by, t.created_at"
+            "SELECT t.id, t.doc_number, {cust_name}, t.fulfillment_mode,              COALESCE(t.required_by,''), t.grand_total FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.fulfilment_state = 'open'                AND t.fulfillment_mode IN ('will_call','delivery','pickup')                AND t.doc_type IN ('sale','order') AND t.status != 'voided'              ORDER BY (t.required_by IS NULL), t.required_by, t.created_at"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -1993,10 +2034,12 @@ fn load_daily_work(path: &str) -> DailyWork {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             }) {
-                for (doc, who, mode, required_by, total) in rows.flatten() {
-                    dw.fulfilment.push(QueueRow {
+                for (id, doc, who, mode, required_by, total) in rows.flatten() {
+                    let row = QueueRow {
+                        id,
                         doc,
                         detail: format!("{who} · {}", mode.replace('_', "-")),
                         amount_cents: parse_cents(&total),
@@ -2005,13 +2048,19 @@ fn load_daily_work(path: &str) -> DailyWork {
                         } else {
                             format!("by {required_by}")
                         },
-                    });
+                        balance_cents: 0,
+                    };
+                    if mode == "delivery" {
+                        dw.deliveries.push(row);
+                    } else {
+                        dw.will_call.push(row);
+                    }
                 }
             }
         }
     }
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT po.po_number, COALESCE(v.name, po.vendor_id), po.status,          po.total, po.created_at FROM purchase_orders po          LEFT JOIN vendors v ON v.id = po.vendor_id          WHERE po.status NOT IN ('received','cancelled')          ORDER BY po.created_at",
+        "SELECT po.id, po.po_number, COALESCE(v.name, po.vendor_id), po.status,          po.total, po.created_at FROM purchase_orders po          LEFT JOIN vendors v ON v.id = po.vendor_id          WHERE po.status NOT IN ('received','cancelled')          ORDER BY po.created_at",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -2020,14 +2069,17 @@ fn load_daily_work(path: &str) -> DailyWork {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         }) {
-            for (doc, vendor, status, total, created) in rows.flatten() {
+            for (id, doc, vendor, status, total, created) in rows.flatten() {
                 dw.purchase_orders.push(QueueRow {
+                    id,
                     doc,
                     detail: format!("{vendor} · {}", status.replace('_', " ")),
                     amount_cents: parse_cents(&total),
                     when: created.chars().take(10).collect(),
+                    balance_cents: 0,
                 });
             }
         }
@@ -2223,6 +2275,11 @@ impl App {
             override_reason: String::new(),
             override_approved: None,
             guardrail_blocked: None,
+            help_open: false,
+            layaway_pay: None,
+            layaway_pay_text: String::new(),
+            layaway_pay_kind: 0,
+            layaway_pay_error: None,
             screenshot_out,
             frames: 0,
             started,
@@ -2262,6 +2319,28 @@ impl App {
         }
         if args.iter().any(|a| a == "--demo-override") {
             app.open_override();
+        }
+        if args.iter().any(|a| a == "--demo-help") {
+            app.help_open = true;
+        }
+        if args.iter().any(|a| a == "--demo-layaway-pay") {
+            // Screenshot harness: open the pay dialog on the first
+            // real layaway row from the (seed) DB; labelled demo
+            // row only when the DB has none.
+            let row = app.daily.layaways.first().cloned().unwrap_or(QueueRow {
+                id: String::new(),
+                doc: "TX-DEMO".into(),
+                detail: "Demo customer (seed data)".into(),
+                amount_cents: 11200,
+                when: String::new(),
+                balance_cents: 9200,
+            });
+            app.layaway_pay_text = format!(
+                "{}.{:02}",
+                row.balance_cents / 100,
+                (row.balance_cents % 100).abs()
+            );
+            app.layaway_pay = Some(row);
         }
         app
     }
@@ -2565,6 +2644,26 @@ fn edge_error(status: u16, v: &serde_json::Value) -> String {
         .and_then(|e| e.as_str())
         .map(|e| format!("HTTP {status}: {e}"))
         .unwrap_or_else(|| format!("HTTP {status}: {v}"))
+}
+
+/// Counter-plain version of an edge refusal (slice 11): the
+/// edge's own message without the HTTP / "invalid input:"
+/// plumbing, for dialogs and Daily Work actions.
+fn plain_edge_error(status: u16, v: &serde_json::Value) -> String {
+    let raw = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .unwrap_or("the edge refused that");
+    let msg = raw
+        .strip_prefix("invalid input: ")
+        .or_else(|| raw.strip_prefix("not found: "))
+        .or_else(|| raw.strip_prefix("payment declined: "))
+        .unwrap_or(raw);
+    let mut chars = msg.chars();
+    match chars.next() {
+        Some(first) => format!("{}{} (HTTP {status})", first.to_uppercase(), chars.as_str()),
+        None => format!("The edge refused that (HTTP {status})"),
+    }
 }
 
 /// Disposable-DB end-to-end checkout proof: fresh file, first-admin
@@ -2964,11 +3063,12 @@ fn selftest_checkout() -> i32 {
         || dw.purchase_orders.len() != 1
     {
         eprintln!(
-            "SELFTEST FAIL daily queues holds={} quotes={} layaways={} fulfilment={} pos={}",
+            "SELFTEST FAIL daily queues holds={} quotes={} layaways={} will_call={} deliveries={} pos={}",
             dw.holds.len(),
             dw.quotes.len(),
             dw.layaways.len(),
-            dw.fulfilment.len(),
+            dw.will_call.len(),
+            dw.deliveries.len(),
             dw.purchase_orders.len()
         );
         return 1;
@@ -3377,6 +3477,208 @@ fn selftest_checkout() -> i32 {
         }
         eprintln!("SELFTEST slice10 split-tender+deposit(layaway above)+override-pin ok");
     }
+    // Slice 11: Daily Work row actions — layaway further
+    // payment (partial / overpay refused / gift card refused /
+    // payoff completes + stock ledger), quote convert (lines
+    // back, leaves queue, second convert refused), will-call +
+    // delivery split queues and mark-fulfilled, row ids present.
+    // State here: quote + layaway from slice 5 (customer's $88
+    // contract rule prices it: $98.56 total, $20 deposit,
+    // $78.56 owing), hold, one open PO.
+    {
+        let quote_id = quote["transaction_id"].as_str().unwrap_or("").to_string();
+        let layaway_id = lay["transaction_id"].as_str().unwrap_or("").to_string();
+        let dw = load_daily_work(&db.to_string_lossy());
+        let ids_ok = [&dw.holds, &dw.quotes, &dw.layaways, &dw.purchase_orders]
+            .iter()
+            .all(|q| q.iter().all(|r| !r.id.is_empty()));
+        if !ids_ok
+            || dw.quotes.first().map(|r| r.id.as_str()) != Some(quote_id.as_str())
+            || dw.layaways.first().map(|r| r.id.as_str()) != Some(layaway_id.as_str())
+            || dw.layaways.first().map(|r| r.balance_cents) != Some(7856)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice11 row ids/balance quote={:?} layaway={:?}",
+                dw.quotes.first().map(|r| (&r.id, r.balance_cents)),
+                dw.layaways.first().map(|r| (&r.id, r.balance_cents))
+            );
+            return 1;
+        }
+        let pay = |kind: &str, amount: &str| {
+            http_post(
+                &base,
+                &format!("/pos/layaways/{layaway_id}/payment"),
+                &serde_json::json!({"tender": {"kind": kind,
+                    "amount": {"amount": amount, "currency": "Cad"},
+                    "reference": null}}),
+                Some(&token),
+            )
+            .expect("layaway payment request")
+        };
+        // Overpay and gift-card refused before any money moves.
+        let (status, v) = pay("Cash", "78.57");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL layaway overpay accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = pay("GiftCard", "10.00");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL layaway gift card accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Partial payment: $32 of $78.56, still open, $46.56 left.
+        let (status, v) = pay("Cash", "32.00");
+        if status != 200
+            || v["completed"].as_bool() != Some(false)
+            || parse_cents(v["balance_owing"].as_str().unwrap_or("")) != 4656
+        {
+            eprintln!("SELFTEST FAIL layaway partial: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if dw.layaways.len() != 1 || dw.layaways[0].balance_cents != 4656 {
+            eprintln!("SELFTEST FAIL layaway queue after partial");
+            return 1;
+        }
+        // Payoff: completes, leaves the queue, stock ledger posts.
+        let (status, v) = pay("Cash", "46.56");
+        if status != 200
+            || v["completed"].as_bool() != Some(true)
+            || parse_cents(v["balance_owing"].as_str().unwrap_or("")) != 0
+        {
+            eprintln!("SELFTEST FAIL layaway payoff: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.layaways.is_empty() {
+            eprintln!("SELFTEST FAIL completed layaway still queued");
+            return 1;
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db slice11");
+            let (status_col, deposit, completed_at): (String, String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, deposit_paid, completed_at FROM transactions WHERE id = ?1",
+                    rusqlite::params![layaway_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("layaway row");
+            let ledger: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inventory_ledger WHERE reference_id = ?1 \
+                     AND reason_type = 'sale' AND CAST(delta_on_hand AS REAL) = -1",
+                    rusqlite::params![layaway_id],
+                    |r| r.get(0),
+                )
+                .expect("layaway ledger count");
+            let payments: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM payments WHERE transaction_id = ?1",
+                    rusqlite::params![layaway_id],
+                    |r| r.get(0),
+                )
+                .expect("layaway payments count");
+            if status_col != "completed"
+                || parse_cents(&deposit) != 9856
+                || completed_at.is_none()
+                || ledger != 1
+                || payments != 3
+            {
+                eprintln!(
+                    "SELFTEST FAIL layaway completion status={status_col} deposit={deposit} \
+                     completed_at={completed_at:?} ledger={ledger} payments={payments}"
+                );
+                return 1;
+            }
+        }
+        // Quote convert: lines back, leaves open queue, second refused.
+        let (status, v) = http_post(
+            &base,
+            &format!("/pos/quotes/{quote_id}/convert"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("quote convert request");
+        if status != 200
+            || v["lines"].as_array().map(|a| a.len()) != Some(1)
+            || v["lines"][0]["product_id"].as_str() != Some(product_id.as_str())
+            || v["doc_number"].as_str().is_none()
+        {
+            eprintln!("SELFTEST FAIL quote convert: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.quotes.is_empty() {
+            eprintln!("SELFTEST FAIL converted quote still queued");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/pos/quotes/{quote_id}/convert"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("quote re-convert request");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL second convert accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Will-call + delivery sales land in split queues;
+        // mark-fulfilled removes each row.
+        let mut fulfil_ids = Vec::new();
+        for mode in ["will_call", "delivery"] {
+            let mut sale = body.clone();
+            sale["fulfilment_mode"] = serde_json::json!(mode);
+            let (status, v) = http_post(&base, "/pos/transactions", &sale, Some(&token))
+                .expect("fulfilment sale request");
+            if (status != 200 && status != 201) || v["transaction_id"].as_str().is_none() {
+                eprintln!("SELFTEST FAIL {mode} sale: {}", edge_error(status, &v));
+                return 1;
+            }
+            fulfil_ids.push(v["transaction_id"].as_str().unwrap_or("").to_string());
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if dw.will_call.len() != 1
+            || dw.deliveries.len() != 1
+            || dw.will_call[0].id != fulfil_ids[0]
+            || dw.deliveries[0].id != fulfil_ids[1]
+        {
+            eprintln!(
+                "SELFTEST FAIL fulfilment split will_call={} deliveries={}",
+                dw.will_call.len(),
+                dw.deliveries.len()
+            );
+            return 1;
+        }
+        for id in &fulfil_ids {
+            let (status, v) = http_post(
+                &base,
+                &format!("/pos/orders/{id}/mark-fulfilled"),
+                &serde_json::json!({}),
+                Some(&token),
+            )
+            .expect("mark fulfilled request");
+            if status != 200 {
+                eprintln!("SELFTEST FAIL mark-fulfilled: {}", edge_error(status, &v));
+                return 1;
+            }
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.will_call.is_empty() || !dw.deliveries.is_empty() {
+            eprintln!("SELFTEST FAIL fulfilled rows still queued");
+            return 1;
+        }
+        eprintln!("SELFTEST slice11 layaway-pay+quote-convert+fulfilment-split+row-ids ok");
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -3588,6 +3890,10 @@ impl eframe::App for App {
             }
         }
 
+        // F1 Help from any screen (slice 11).
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.help_open = !self.help_open;
+        }
         // ---- nav: left rail (default) or top bar; toggle persisted ----
         let daily_total = self.daily.total();
         let nav_items: [(String, Option<Screen>); 7] = [
@@ -3742,6 +4048,7 @@ impl eframe::App for App {
             });
         self.modals(&ctx);
         self.slice10_modals(&ctx);
+        self.slice11_modals(&ctx);
     }
 }
 
@@ -3793,15 +4100,27 @@ impl App {
         }
     }
 
-    /// Re-read catalog/customers after a save so lists show new rows.
-    fn reload_catalog(&mut self) {
-        let path = if self.live_mode || self.edge_base.is_none() {
+    /// Which DB file the read-only views should read: the real
+    /// DB in live/read-only mode, the copy in COPY MODE.
+    fn view_db_path(&self) -> String {
+        if self.live_mode || self.edge_base.is_none() {
             self.db_path.clone()
         } else {
             self.checkout_db_label
                 .clone()
                 .unwrap_or_else(|| self.db_path.clone())
-        };
+        }
+    }
+
+    /// Re-read the Daily Work queues after a row action.
+    fn refresh_daily(&mut self) {
+        let path = self.view_db_path();
+        self.daily = load_daily_work(&path);
+    }
+
+    /// Re-read catalog/customers after a save so lists show new rows.
+    fn reload_catalog(&mut self) {
+        let path = self.view_db_path();
         let (products, customers, vendors, _, _, _, _, _) = load_db(&path);
         self.products = products;
         self.customers = customers;
@@ -4600,6 +4919,174 @@ impl App {
         }
     }
 
+    /// Slice 11 modals: layaway payment dialog + F1 Help.
+    fn slice11_modals(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
+        if let Some(row) = self.layaway_pay.clone() {
+            let mut take = false;
+            let mut cancel = false;
+            egui::Window::new(format!("Layaway payment — {}", row.doc))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!(
+                        "{} · total {} · balance owing {}",
+                        row.detail,
+                        money(row.amount_cents),
+                        money(row.balance_cents)
+                    ));
+                    ui.label(
+                        egui::RichText::new(
+                            "Paying the full balance completes the layaway and posts the stock — hand over the goods then.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Payment $");
+                        ui.add_sized(
+                            [120.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.layaway_pay_text)
+                                .hint_text("0.00"),
+                        );
+                        if ui.small_button("Full balance").clicked() {
+                            self.layaway_pay_text = format!(
+                                "{}.{:02}",
+                                row.balance_cents / 100,
+                                (row.balance_cents % 100).abs()
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for (k, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                            let b = egui::Button::new(*label).fill(if self.layaway_pay_kind == k {
+                                theme.accent
+                            } else {
+                                theme.panel
+                            });
+                            if ui.add_sized([90.0, 32.0], b).clicked() {
+                                self.layaway_pay_kind = k;
+                            }
+                        }
+                    });
+                    if self.layaway_pay_kind == 1 {
+                        ui.label(
+                            egui::RichText::new(
+                                "Card: standalone terminal — key the payment amount there. A card surcharge may apply.",
+                            )
+                            .size(15.0)
+                            .color(theme.muted),
+                        );
+                    }
+                    let cents = parse_cents(&self.layaway_pay_text);
+                    if cents > 0 && cents < row.balance_cents {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Balance owing after this payment: {}",
+                                money(row.balance_cents - cents)
+                            ))
+                            .color(theme.success)
+                            .strong(),
+                        );
+                    } else if cents == row.balance_cents && cents > 0 {
+                        ui.label(
+                            egui::RichText::new("This pays it off — layaway completes.")
+                                .color(theme.success)
+                                .strong(),
+                        );
+                    }
+                    if let Some(err) = &self.layaway_pay_error {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .color(theme.error)
+                                .strong()
+                                .size(15.0),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Take payment").color(theme.on_accent),
+                                )
+                                .fill(theme.success),
+                            )
+                            .clicked()
+                        {
+                            take = true;
+                        }
+                        if ui.add_sized([200.0, 38.0], egui::Button::new("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if take {
+                self.take_layaway_payment();
+            } else if cancel {
+                self.layaway_pay = None;
+                self.layaway_pay_error = None;
+            }
+        }
+        if self.help_open {
+            let mut open = true;
+            egui::Window::new("Help — F1")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    ui.label(
+                        egui::RichText::new("Till F-keys")
+                            .strong()
+                            .color(theme.accent),
+                    );
+                    for line in [
+                        "F1 Help (this overlay) · F2 Search field",
+                        "F4 Complete sale · F5 Save (hold) · F6 Void ticket",
+                        "F7 Packing slip · F8 Print invoice · F12 Email invoice",
+                        "F11 Deposit — layaway deposit on the current ticket",
+                        "F3 Misc and F10 Map are not wired yet.",
+                    ] {
+                        ui.label(line);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Screens")
+                            .strong()
+                            .color(theme.accent),
+                    );
+                    for line in [
+                        "Daily Work — holds, quotes, layaways, will-call/pickup, deliveries, POs. Row buttons act on that item.",
+                        "Point of Sale — till: search/scan, colours, tender, split tender, returns.",
+                        "Inventory — stock states, item record, pricing/costs.",
+                        "Customers — records, jobs, statements, charge accounts.",
+                        "Purchasing — create POs, receive selected PO.",
+                        "Reports — standard edge reports (day-end/GL pending).",
+                        "Settings — store, tax display, appearance, about.",
+                    ] {
+                        ui.label(line);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Writes need sign-in: Enable live mode (Customers) or COPY MODE, then sign in on Till. Default launch is read-only. Converting a quote or resuming a hold closes it — abandoning the ticket loses it.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                });
+            if !open {
+                self.help_open = false;
+            }
+        }
+    }
+
     fn edge_auth(&mut self, what: &str) -> Option<(String, String)> {
         match (self.edge_base.clone(), self.session.clone()) {
             (Some(b), Some((t, _))) => Some((b, t)),
@@ -4739,11 +5226,24 @@ impl App {
     }
 
     fn resume_hold(&mut self) {
-        let Some((base, token)) = self.edge_auth("Resume hold") else {
+        let Some(id) = self.hold_ids.get(self.hold_pick).cloned() else {
+            // Still route through edge_auth so a signed-out click
+            // explains itself instead of silently doing nothing.
+            if self.edge_auth("Resume hold").is_some() {
+                self.status_msg = Some((true, "No parked holds.".into()));
+            }
             return;
         };
-        let Some(id) = self.hold_ids.get(self.hold_pick).cloned() else {
-            self.status_msg = Some((true, "No parked holds.".into()));
+        self.resume_hold_id(&id);
+    }
+
+    /// Resume THAT hold (slice 11: Daily Work row action; the
+    /// Till holds dropdown calls this too) into the Till cart,
+    /// with its customer / job / PO, and switch to Till.
+    /// Resuming removes the hold — abandoning the ticket loses
+    /// it, same as quote convert.
+    fn resume_hold_id(&mut self, id: &str) {
+        let Some((base, token)) = self.edge_auth("Resume hold") else {
             return;
         };
         match http_post(
@@ -4760,9 +5260,12 @@ impl App {
                         let pid = l["product_id"].as_str().unwrap_or("");
                         let qty: i64 = l["qty"]
                             .as_str()
-                            .and_then(|q| q.parse::<f64>().ok())
-                            .or_else(|| l["qty"].as_f64())
-                            .map(|q| q.round() as i64)
+                            .and_then(|q| q.parse::<rust_decimal::Decimal>().ok())
+                            .map(|q| {
+                                use rust_decimal::prelude::ToPrimitive;
+                                q.round().to_i64().unwrap_or(1)
+                            })
+                            .or_else(|| l["qty"].as_i64())
                             .unwrap_or(1);
                         match self.products.iter().position(|p| p.id == pid) {
                             Some(i) => cart.push(CartLine {
@@ -4777,11 +5280,18 @@ impl App {
                 self.cart = cart;
                 self.selected_line = if self.cart.is_empty() { None } else { Some(0) };
                 self.return_tx = None;
+                self.apply_ticket_customer(
+                    v["customer_id"].as_str(),
+                    v["job_name"].as_str(),
+                    v["po_number"].as_str(),
+                );
                 self.refresh_holds();
+                self.refresh_daily();
+                self.screen = Screen::Till;
                 self.status_msg = Some((
                     missing > 0,
                     format!(
-                        "Hold resumed — {} lines{}.",
+                        "Hold resumed — {} lines{} on Till. The hold is closed; complete or re-hold it.",
                         self.cart.len(),
                         if missing > 0 {
                             format!(", {missing} unknown products skipped")
@@ -4792,9 +5302,268 @@ impl App {
                 ));
             }
             Ok((status, v)) => {
-                self.status_msg = Some((true, format!("Resume failed: {}", edge_error(status, &v))))
+                self.status_msg = Some((
+                    true,
+                    format!("Resume failed: {}", plain_edge_error(status, &v)),
+                ))
             }
             Err(e) => self.status_msg = Some((true, format!("Resume failed: {e}"))),
+        }
+    }
+
+    /// Attach a ticket's customer (by id, applying their price
+    /// level like a manual attach) plus job / PO text. Shared by
+    /// hold resume and quote convert (slice 11). Returns false
+    /// when a customer id was given but is not in the loaded
+    /// customer list (ticket loads as walk-in, caller warns).
+    fn apply_ticket_customer(
+        &mut self,
+        customer_id: Option<&str>,
+        job_name: Option<&str>,
+        po_number: Option<&str>,
+    ) -> bool {
+        self.job_name = job_name.unwrap_or_default().to_string();
+        self.po_number = po_number.unwrap_or_default().to_string();
+        match customer_id {
+            Some(cid) if !cid.is_empty() => match self.customers.iter().position(|c| c.id == cid) {
+                Some(i) => {
+                    self.till_customer = Some(i);
+                    self.price_level = level_index_for_customer(&self.customers[i]);
+                    true
+                }
+                None => {
+                    self.till_customer = None;
+                    self.price_level = 0;
+                    false
+                }
+            },
+            _ => {
+                self.till_customer = None;
+                self.price_level = 0;
+                true
+            }
+        }
+    }
+
+    /// Convert THAT quote (slice 11): the edge closes it
+    /// (`converted`) and returns lines + customer/job/PO, which
+    /// load into the Till cart. Abandoning the ticket loses the
+    /// quote — the status line says so.
+    fn convert_quote_id(&mut self, id: &str) {
+        let Some((base, token)) = self.edge_auth("Convert quote") else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/pos/quotes/{id}/convert"),
+            &serde_json::json!({}),
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                let doc = v["doc_number"].as_str().unwrap_or("Quote").to_string();
+                let mut cart = Vec::new();
+                let mut missing = 0;
+                if let Some(lines) = v["lines"].as_array() {
+                    for l in lines {
+                        let pid = l["product_id"].as_str().unwrap_or("");
+                        let qty: i64 = l["qty"]
+                            .as_str()
+                            .and_then(|q| q.parse::<rust_decimal::Decimal>().ok())
+                            .map(|q| {
+                                use rust_decimal::prelude::ToPrimitive;
+                                q.round().to_i64().unwrap_or(1)
+                            })
+                            .unwrap_or(1);
+                        match self.products.iter().position(|p| p.id == pid) {
+                            Some(i) => cart.push(CartLine {
+                                product: i,
+                                qty: qty.max(1),
+                                note: None,
+                            }),
+                            None => missing += 1,
+                        }
+                    }
+                }
+                self.cart = cart;
+                self.selected_line = if self.cart.is_empty() { None } else { Some(0) };
+                self.return_tx = None;
+                let cust_ok = self.apply_ticket_customer(
+                    v["customer_id"].as_str(),
+                    v["job_name"].as_str(),
+                    v["po_number"].as_str(),
+                );
+                self.refresh_daily();
+                self.screen = Screen::Till;
+                let mut msg = format!(
+                    "Quote {doc} converted and closed — {} lines on Till. Complete or Hold it; abandoning the ticket loses the quote.",
+                    self.cart.len()
+                );
+                if missing > 0 {
+                    msg.push_str(&format!(" {missing} unknown products skipped."));
+                }
+                if !cust_ok {
+                    msg.push_str(" Customer not in the loaded list — loaded as walk-in.");
+                }
+                self.status_msg = Some((missing > 0 || !cust_ok, msg));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Convert failed: {}", plain_edge_error(status, &v)),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Convert failed: {e}"))),
+        }
+    }
+
+    /// Open the pay dialog for THAT layaway (slice 11). Needs
+    /// edge + sign-in first, like every other write — a
+    /// read-only click explains itself, never silently no-ops.
+    fn open_layaway_pay(&mut self, row: QueueRow) {
+        if self.edge_auth("Layaway payment").is_none() {
+            return;
+        }
+        self.layaway_pay_text = format!(
+            "{}.{:02}",
+            row.balance_cents / 100,
+            (row.balance_cents % 100).abs()
+        );
+        self.layaway_pay_kind = 0;
+        self.layaway_pay_error = None;
+        self.layaway_pay = Some(row);
+    }
+
+    /// Take the layaway payment from the dialog (slice 11).
+    /// Errors stay in the dialog in plain language; success
+    /// refreshes the queues and reports the new balance (or
+    /// completion, with stock posted by the edge).
+    fn take_layaway_payment(&mut self) {
+        let Some(row) = self.layaway_pay.clone() else {
+            return;
+        };
+        let cents = parse_cents(&self.layaway_pay_text);
+        if cents <= 0 {
+            self.layaway_pay_error = Some("Enter a payment over $0.".into());
+            return;
+        }
+        if cents > row.balance_cents {
+            self.layaway_pay_error = Some(format!(
+                "That is more than the balance owing {} — no change due on a layaway.",
+                money(row.balance_cents)
+            ));
+            return;
+        }
+        let Some((base, token)) = self.edge_auth("Layaway payment") else {
+            self.layaway_pay = None;
+            return;
+        };
+        let kind = ["Cash", "Card", "ChargeAccount"][self.layaway_pay_kind.min(2)];
+        let body = serde_json::json!({"tender": {
+            "kind": kind,
+            "amount": {"amount": format!("{}.{:02}", cents / 100, cents % 100),
+                       "currency": "Cad"},
+            "reference": null,
+        }});
+        match http_post(
+            &base,
+            &format!("/pos/layaways/{}/payment", row.id),
+            &body,
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                let completed = v["completed"].as_bool().unwrap_or(false);
+                let balance = parse_cents(v["balance_owing"].as_str().unwrap_or("0"));
+                self.layaway_pay = None;
+                self.layaway_pay_error = None;
+                if completed {
+                    // Stock posted — reload catalog + queues.
+                    self.reload_catalog();
+                } else {
+                    self.refresh_daily();
+                }
+                self.status_msg = Some((
+                    false,
+                    if completed {
+                        format!(
+                            "Layaway {} paid in full and completed — stock posted. Hand over the goods.",
+                            row.doc
+                        )
+                    } else {
+                        format!(
+                            "Payment {} taken on layaway {} — {} still owing.",
+                            money(cents),
+                            row.doc,
+                            money(balance)
+                        )
+                    },
+                ));
+            }
+            Ok((status, v)) => {
+                self.layaway_pay_error = Some(plain_edge_error(status, &v));
+            }
+            Err(e) => {
+                self.layaway_pay_error = Some(format!("Payment failed: {e}"));
+            }
+        }
+    }
+
+    /// Mark THAT will-call/pickup or delivery fulfilled
+    /// (slice 11) via the existing edge route; money untouched.
+    fn mark_fulfilled_id(&mut self, id: &str, doc: &str, done_label: &str) {
+        let Some((base, token)) = self.edge_auth("Marking fulfilled") else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/pos/orders/{id}/mark-fulfilled"),
+            &serde_json::json!({}),
+            Some(&token),
+        ) {
+            Ok((200, _)) => {
+                self.refresh_daily();
+                self.status_msg =
+                    Some((false, format!("{doc} marked {done_label} — off the queue.")));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "Could not mark {doc} {done_label}: {}",
+                        plain_edge_error(status, &v)
+                    ),
+                ))
+            }
+            Err(e) => {
+                self.status_msg = Some((true, format!("Could not mark {doc} {done_label}: {e}")))
+            }
+        }
+    }
+
+    /// Open Purchasing with THAT PO preselected (slice 11).
+    /// Never auto-receives — Receive Selected stays the
+    /// operator's explicit click.
+    fn receive_po_from_daily(&mut self, id: &str, doc: &str) {
+        if self.edge_auth("Receiving a PO").is_none() {
+            return;
+        }
+        self.screen = Screen::Purchasing;
+        self.po_refresh();
+        match self.po_list.iter().position(|(pid, _, _, _)| pid == id) {
+            Some(i) => {
+                self.po_pick = i;
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "{doc} selected — check it, then Receive Selected. Nothing received yet."
+                    ),
+                ));
+            }
+            None => {
+                self.status_msg = Some((
+                    true,
+                    format!("{doc} is not in the PO list anymore — refresh and check its status."),
+                ));
+            }
         }
     }
 
@@ -5260,52 +6029,56 @@ impl App {
         }
     }
 
-    /// Daily Work (slice 5): pending queues pinned in the nav with
-    /// a count badge. Read-only view of real tables; acting on a
-    /// queue goes through its own screen (Till resume, Purchasing
-    /// receive), so nothing here can write behind the edge's back.
+    /// Daily Work (slice 5; slice 11 actions act on the row):
+    /// pending queues pinned in the nav with a count badge.
+    /// Every row button acts on THAT hold / quote / layaway /
+    /// will-call / delivery / PO through the edge — nothing
+    /// writes behind the edge's back, and a read-only click
+    /// explains the sign-in requirement instead of no-oping.
     fn daily_work_screen(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
         self.header(ui, "Daily Work", "Pending queues — nothing buried");
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!(
-                    "{} open items across holds, quotes, layaways,                      will-call/delivery/pickup and purchase orders.",
+                    "{} open items. Row buttons act on that item; converting a quote closes it for good.",
                     self.daily.total()
                 ))
                 .color(theme.muted),
             );
             if ui.button("Refresh queues").clicked() {
-                let path = if self.live_mode || self.edge_base.is_none() {
-                    self.db_path.clone()
-                } else {
-                    self.checkout_db_label
-                        .clone()
-                        .unwrap_or_else(|| self.db_path.clone())
-                };
-                self.daily = load_daily_work(&path);
+                self.refresh_daily();
                 self.status_msg = Some((false, "Daily Work queues refreshed.".into()));
             }
         });
         ui.add_space(8.0);
-        let queues: [(&str, &Vec<QueueRow>, Screen, &str); 5] = [
-            ("Holds", &self.daily.holds, Screen::Till, "Resume on Till"),
-            ("Quotes", &self.daily.quotes, Screen::Till, "Open Till"),
-            ("Layaways", &self.daily.layaways, Screen::Till, "Open Till"),
+        // (title, rows, row button label, amount is balance-owing)
+        let queues: [(&str, &Vec<QueueRow>, &str, bool); 6] = [
+            ("Holds", &self.daily.holds, "Resume", false),
+            ("Quotes", &self.daily.quotes, "Convert", false),
+            ("Layaways", &self.daily.layaways, "Pay", true),
             (
-                "Will-Call / Delivery / Pickup",
-                &self.daily.fulfilment,
-                Screen::Till,
-                "Open Till",
+                "Will-Call / Pickup",
+                &self.daily.will_call,
+                "Picked up",
+                false,
             ),
+            ("Deliveries", &self.daily.deliveries, "Delivered", false),
             (
                 "Purchase Orders",
                 &self.daily.purchase_orders,
-                Screen::Purchasing,
-                "Open Purchasing",
+                "Receive",
+                false,
             ),
         ];
-        let mut go: Option<Screen> = None;
+        enum DailyAction {
+            Resume(String),
+            Convert(String),
+            Pay(QueueRow),
+            Fulfilled(String, String, &'static str),
+            ReceivePo(String, String),
+        }
+        let mut action: Option<DailyAction> = None;
         // Two columns of queue cards; lists scroll internally only.
         ui.horizontal_top(|ui| {
             let col_w = (ui.available_width() - 12.0) / 2.0;
@@ -5314,27 +6087,17 @@ impl App {
                     egui::vec2(col_w, ui.available_height()),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        for (qi, (title, rows, target, action)) in queues.iter().enumerate() {
+                        for (qi, (title, rows, verb, balance_amount)) in queues.iter().enumerate() {
                             if qi % 2 != col {
                                 continue;
                             }
                             card(theme, ui, |ui| {
                                 ui.set_width(col_w - 24.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{title} ({})", rows.len()))
-                                            .strong()
-                                            .color(theme.accent),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button(*action).clicked() {
-                                                go = Some(*target);
-                                            }
-                                        },
-                                    );
-                                });
+                                ui.label(
+                                    egui::RichText::new(format!("{title} ({})", rows.len()))
+                                        .strong()
+                                        .color(theme.accent),
+                                );
                                 if rows.is_empty() {
                                     ui.label(
                                         egui::RichText::new("Nothing pending.").color(theme.muted),
@@ -5348,24 +6111,63 @@ impl App {
                                         for r in rows.iter() {
                                             ui.horizontal(|ui| {
                                                 ui.add_sized(
-                                                    [118.0, 20.0],
+                                                    [96.0, 30.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&r.doc).strong(),
-                                                    ),
+                                                    )
+                                                    .truncate(),
                                                 );
+                                                let detail = if r.when.is_empty() {
+                                                    r.detail.clone()
+                                                } else {
+                                                    format!("{} · {}", r.detail, r.when)
+                                                };
                                                 ui.add_sized(
-                                                    [col_w - 330.0, 20.0],
-                                                    egui::Label::new(&r.detail),
+                                                    [col_w - 366.0, 30.0],
+                                                    egui::Label::new(detail).truncate(),
                                                 );
+                                                let amount = if *balance_amount {
+                                                    format!("owes {}", money(r.balance_cents))
+                                                } else if r.amount_cents != 0 {
+                                                    money(r.amount_cents)
+                                                } else {
+                                                    String::new()
+                                                };
                                                 ui.add_sized(
-                                                    [86.0, 20.0],
+                                                    [104.0, 30.0],
                                                     egui::Label::new(
-                                                        egui::RichText::new(&r.when)
-                                                            .color(theme.muted),
-                                                    ),
+                                                        egui::RichText::new(amount).strong(),
+                                                    )
+                                                    .truncate(),
                                                 );
-                                                if r.amount_cents != 0 {
-                                                    ui.label(money(r.amount_cents));
+                                                if ui
+                                                    .add_sized(
+                                                        [104.0, 30.0],
+                                                        egui::Button::new(
+                                                            egui::RichText::new(*verb).size(15.0),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = Some(match qi {
+                                                        0 => DailyAction::Resume(r.id.clone()),
+                                                        1 => DailyAction::Convert(r.id.clone()),
+                                                        2 => DailyAction::Pay(r.clone()),
+                                                        3 => DailyAction::Fulfilled(
+                                                            r.id.clone(),
+                                                            r.doc.clone(),
+                                                            "picked up",
+                                                        ),
+                                                        4 => DailyAction::Fulfilled(
+                                                            r.id.clone(),
+                                                            r.doc.clone(),
+                                                            "delivered",
+                                                        ),
+                                                        _ => DailyAction::ReceivePo(
+                                                            r.id.clone(),
+                                                            r.doc.clone(),
+                                                        ),
+                                                    });
                                                 }
                                             });
                                         }
@@ -5380,8 +6182,15 @@ impl App {
                 }
             }
         });
-        if let Some(t) = go {
-            self.screen = t;
+        match action {
+            Some(DailyAction::Resume(id)) => self.resume_hold_id(&id),
+            Some(DailyAction::Convert(id)) => self.convert_quote_id(&id),
+            Some(DailyAction::Pay(row)) => self.open_layaway_pay(row),
+            Some(DailyAction::Fulfilled(id, doc, label)) => {
+                self.mark_fulfilled_id(&id, &doc, label)
+            }
+            Some(DailyAction::ReceivePo(id, doc)) => self.receive_po_from_daily(&id, &doc),
+            None => {}
         }
         if let Some((is_err, msg)) = &self.status_msg {
             ui.label(egui::RichText::new(msg).size(15.0).color(if *is_err {
@@ -5668,6 +6477,15 @@ impl App {
             .map(|n| n + 1)
         });
         match fkey {
+            Some(1) => {} // F1 Help toggles globally in App::ui
+            Some(11) => {
+                if self.cart.is_empty() {
+                    self.status_msg =
+                        Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+                } else {
+                    self.deposit_open = true;
+                }
+            }
             Some(4) => self.complete_sale(),
             Some(5) => self.park_hold(),
             Some(6) => self.open_void(),
@@ -6153,7 +6971,7 @@ impl App {
                             .max_height(main_h - 162.0)
                             .show(ui, |ui| {
                                 for idx in 0..self.cart.len() {
-                                    let (sku, name, vendor, uom, list, unit) = {
+                                    let (sku, name, vendor, uom, list, unit, available) = {
                                         let pr = &self.products[self.cart[idx].product];
                                         (
                                             pr.sku.clone(),
@@ -6162,6 +6980,7 @@ impl App {
                                             pr.uom.clone(),
                                             pr.list_cents,
                                             self.unit_cents(pr),
+                                            pr.available.clone(),
                                         )
                                     };
                                     let qty = self.cart[idx].qty;
@@ -6194,12 +7013,37 @@ impl App {
                                         body.clone(),
                                         theme.ink,
                                     );
+                                    // Backorder warning (slice 11): qty
+                                    // past available stock, from the
+                                    // real stock states already loaded.
+                                    let avail_qty: i64 = available
+                                        .parse::<rust_decimal::Decimal>()
+                                        .ok()
+                                        .map(|q| {
+                                            use rust_decimal::prelude::ToPrimitive;
+                                            q.to_i64().unwrap_or(0)
+                                        })
+                                        .unwrap_or(0);
+                                    let (sub_line, sub_color) = if qty > avail_qty {
+                                        (
+                                            format!(
+                                                "{} · BACKORDER — only {available} available",
+                                                note.as_deref().unwrap_or(&vendor)
+                                            ),
+                                            theme.error,
+                                        )
+                                    } else {
+                                        (
+                                            note.clone().unwrap_or_else(|| vendor.clone()),
+                                            theme.muted,
+                                        )
+                                    };
                                     painter.text(
                                         egui::pos2(dclip.min.x, rect.min.y + 31.0),
                                         egui::Align2::LEFT_CENTER,
-                                        note.as_deref().unwrap_or(&vendor),
+                                        sub_line,
                                         egui::FontId::new(14.0, egui::FontFamily::Proportional),
-                                        theme.muted,
+                                        sub_color,
                                     );
                                     let qy = rect.center().y - 13.0;
                                     if ui
@@ -6733,6 +7577,7 @@ impl App {
                                 8 => rail_msg = Some("invoice".into()),
                                 11 => rail_msg = Some("deposit".into()),
                                 12 => rail_msg = Some("email".into()),
+                                1 => rail_msg = Some("help".into()),
                                 2 => rail_msg = Some("search".into()),
                                 n => {
                                     rail_msg = Some(format!("F{n} is not wired in this slice yet."))
@@ -6764,6 +7609,8 @@ impl App {
                 } else {
                     self.deposit_open = true;
                 }
+            } else if msg == "help" {
+                self.help_open = true;
             } else if msg == "email" {
                 self.email_last();
             } else if msg == "search" {
@@ -9024,7 +9871,8 @@ fn main() -> eframe::Result {
             "--demo-doc" => {
                 i += 1; // value read by App::new
             }
-            "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override" => {}
+            "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
+            | "--demo-help" | "--demo-layaway-pay" => {}
             "--nav" | "--theme" => {
                 i += 1; // value read by load_nav_top / load_theme
             }

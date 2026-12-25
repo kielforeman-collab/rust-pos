@@ -124,6 +124,45 @@ pub struct TenderInput {
     pub reference: Option<String>,
 }
 
+/// Result of a further layaway payment (slice 11,
+/// `POST /pos/layaways/{id}/payment`). Amounts are `Decimal`
+/// (serialized as decimal strings, never floats).
+/// `balance_owing = grand_total - deposit_paid - pos_fee_total`
+/// after the payment; `completed` is true when the balance
+/// reached zero and the layaway completed (stock posted).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayawayPaymentResult {
+    pub transaction_id: Uuid,
+    pub doc_number: String,
+    pub balance_owing: Decimal,
+    pub completed: bool,
+}
+
+/// One line of a converted quote (slice 11): what the till needs
+/// to load the cart. Pricing is NOT carried — the till re-prices
+/// through the normal sale path at completion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConvertedQuoteLine {
+    pub product_id: Uuid,
+    pub qty: Decimal,
+    pub description: String,
+}
+
+/// Result of converting an open quote (slice 11,
+/// `POST /pos/quotes/{id}/convert`): the quote is closed
+/// (`status = 'converted'`) and its customer / job / PO / lines
+/// are handed to the till. Abandoning the ticket after convert
+/// loses the quote — same semantics as resuming a hold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConvertedQuote {
+    pub transaction_id: Uuid,
+    pub doc_number: String,
+    pub customer_id: Option<Uuid>,
+    pub job_name: Option<String>,
+    pub po_number: Option<String>,
+    pub lines: Vec<ConvertedQuoteLine>,
+}
+
 /// A customer signature captured at the till for a sale (feature
 /// #6, decompile `frmSignature`): the PNG bytes from the till
 /// canvas as standard base64 plus the printed name. Validated in

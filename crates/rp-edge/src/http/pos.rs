@@ -26,7 +26,10 @@ use crate::edge::Edge;
 use crate::invoice::{InvoiceNoteView, InvoiceSearchPage, InvoiceView};
 use crate::till_closeout::{DenominationCount, TillCloseoutView};
 use crate::tinting::{ColorantView, CreateTintFormulaRequest};
-use crate::types::{CompletedSale, PricePreview, ReturnLineInput, SaleInput, TenderInput};
+use crate::types::{
+    CompletedSale, ConvertedQuote, LayawayPaymentResult, PricePreview, ReturnLineInput, SaleInput,
+    TenderInput,
+};
 use rp_db::audit::action;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +78,14 @@ pub struct TransactionIdResponse {
 pub struct LayawayRequest {
     pub sale: SaleInput,
     pub deposit: TenderInput,
+}
+
+/// Further payment on an open layaway (slice 11):
+/// `{tender: {kind, amount, reference?}}`; `amount = null` pays
+/// the whole balance owing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayawayPaymentRequest {
+    pub tender: TenderInput,
 }
 
 /// Audit summary of a customer row: identity + the commercial
@@ -342,6 +353,29 @@ pub(super) async fn record_layaway(
         .await
         .map(|transaction_id| Json(TransactionIdResponse { transaction_id }))
         .map_err(err_response)
+}
+
+/// Take a further payment on an open layaway (slice 11); payoff
+/// completes it and posts the stock movement.
+pub(super) async fn pay_layaway(
+    State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<LayawayPaymentRequest>,
+) -> HandlerResult<LayawayPaymentResult> {
+    edge.pay_layaway_with_default_provider_as(id, body.tender, Some(auth.user_id))
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+
+/// Convert an open quote to a till ticket (slice 11): closes the
+/// quote (`converted`) and returns customer / job / PO / lines.
+pub(super) async fn convert_quote(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+) -> HandlerResult<ConvertedQuote> {
+    edge.convert_quote(id).await.map(Json).map_err(err_response)
 }
 
 pub(super) async fn sync_state(State(edge): State<Arc<Edge>>) -> HandlerResult<SyncState> {
