@@ -136,3 +136,10 @@ using the backend `?format=csv` for X/Z/deposit. Day-end cash
 summary + GL ledger still await Kiel's screenshots (labelled,
 not invented); period close/lock has no endpoint yet.
 Modular split step 2: `src/format.rs` extracted verbatim.
+Slice 14 (v0.16.0) "Inventory tabs depth + partial receive":
+item-record tabs are real (Properties, Purchasing & Stocking
+with editable min/max reorder point, Store Availability,
+Sales Summary/Detail from local transaction lines, History
+ledger movements). Purchasing receive loads PO lines and posts
+entered quantities only — partial receives leave the remainder
+on backorder. Modular split step 3: `src/mcp.rs` verbatim.
