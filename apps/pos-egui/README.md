@@ -234,3 +234,27 @@ Settings > Hardware gains a labelled test print
 a fake success); editing a price level's unscoped pct_off_list
 matrix rule now syncs back to the level fraction (scoped rules do
 not); parked draft.rs unit tests integrated against draft v2.
+
+Slice 26 (v0.28.0, draft slice — not merged): Settings > Tax & eco
+becomes an editable rate editor over `GET /admin/tax-rates`
+with per-row `POST /admin/tax-rates/{id}` /
+`POST /admin/eco-fee-rates/{id}` for changed rows only — tax components as exact Decimal fraction
+strings (0.05 = 5%, QST 0.09975 preserved) and eco-fee bands as
+exact Decimal amounts, validated client-side (no float, no
+percent/exponent input), Tab through tax fields then eco fields
+then Save, eco list scrolls internally so the tab fits 1366 with
+no page scroll. The BC EHF (eco handling fee) table stays
+labelled **UNVERIFIED** prominently, including any backend-sent
+label; editing a rate does not verify it against an official
+schedule. Settings > Data / backup gains an Email / SMTP editor
+beside sync/email status (audit list shortened, scrolls
+internally) over GET+POST `/admin/smtp-settings`: host, port
+(blank = TLS-mode default), TLS Off/STARTTLS/TLS, username,
+password, from address, in that Tab order. The password is
+write-only — masked, blank = keep the saved one, never displayed
+back or logged; only `password_set`/`configured` status is shown.
+Queued mail is labelled queued, never claimed sent, and saving
+SMTP settings does not mark anything sent — the sent-log status
+is the truth. Strict validation and queued-honest wording follow
+the desktop Hy audit (opencode-slice26), adapted to Decimal
+strings. F1 help mentions both editors.

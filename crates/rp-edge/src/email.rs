@@ -267,7 +267,7 @@ impl Edge {
 
         // Immediate attempt when SMTP is configured; the
         // row carries the real outcome either way.
-        let Some(config) = self.smtp_config()? else {
+        let Some(config) = self.smtp_config().await? else {
             return Ok(rp_db::note_email_log_queued(
                 self.pool(),
                 entry.id,
@@ -327,7 +327,7 @@ impl Edge {
     /// same contract as the file-outbox send.
     pub async fn send_queued_email_log(&self) -> Result<EmailLogSendSummary, EdgeError> {
         let org_id = self.config().org_id;
-        let Some(config) = self.smtp_config()? else {
+        let Some(config) = self.smtp_config().await? else {
             let deliverable = rp_db::list_deliverable_email_log(
                 self.pool(),
                 org_id,

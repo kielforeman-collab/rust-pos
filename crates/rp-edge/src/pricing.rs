@@ -20,9 +20,11 @@
 //! pays zero tax; an expired cert taxes and carries a
 //! warning on the priced sale for the till. Eco fees still
 //! apply to exempt sales (the exemption is from tax, not
-//! the eco levy). Tax comes from the
-//! `rp-domain` presets for the store's country/region,
-//! and eco fees from the product's category + container volume. Tax
+//! the eco levy). Tax comes from the store's edited rate rows
+//! (slice 26, migration `0048`) when present, else the
+//! `rp-domain` sample presets for the store's country/region
+//! (UNVERIFIED — including the BC EHF table); eco fees likewise
+//! from edited rows or presets, by product category + volume. Tax
 //! is computed per line on `line_total + eco_fee` (eco fees are
 //! taxable in the shipped presets) and summed, so the tax total is
 //! exactly the sum of the line taxes. All money is `Decimal`.
@@ -37,7 +39,8 @@ use rp_db::AnyPool;
 use rp_db::models::Product;
 use rp_domain::pricing::{PricingInput, evaluate_price};
 use rp_domain::tax::{
-    Country, EcoFeeCategory, compute_tax, eco_fee_for, eco_fee_presets, find_tax_rule, tax_presets,
+    Country, EcoFeeCategory, EcoFeeRule, TaxComponent, TaxRule, compute_tax, eco_fee_presets,
+    find_tax_rule, tax_presets,
 };
 use rp_domain::{Currency, Money};
 use rust_decimal::Decimal;
@@ -50,6 +53,13 @@ use crate::types::SaleLineInput;
 #[derive(Debug, Clone)]
 pub struct PricingContext {
     pub org_id: Uuid,
+    pub store_id: Uuid,
+    /// Edited tax components for the store's jurisdiction
+    /// (slice 26); empty means "use the shipped sample presets".
+    pub tax_rate_overrides: Vec<rp_db::StoreTaxRate>,
+    /// Edited eco-fee bands for the store's jurisdiction
+    /// (slice 26); empty means "use the shipped sample presets".
+    pub eco_fee_overrides: Vec<rp_db::StoreEcoFeeRate>,
     pub currency: Currency,
     pub country: Option<Country>,
     pub region: Option<String>,
@@ -65,16 +75,31 @@ impl PricingContext {
     /// than a failed sale — the edge must keep selling offline with
     /// whatever data it has.
     pub async fn load(pool: &AnyPool, org_id: Uuid, store_id: Uuid, currency: Currency) -> Self {
-        let (country, region) = match rp_db::get_store(pool, store_id).await {
+        let (country, region, country_code) = match rp_db::get_store(pool, store_id).await {
             Ok(store) => (
-                match store.country_code.as_str() {
+                match store.country_code.trim().to_ascii_uppercase().as_str() {
                     "US" => Some(Country::Us),
                     "CA" => Some(Country::Ca),
                     _ => None,
                 },
-                Some(store.region_code),
+                Some(store.region_code.clone()),
+                store.country_code,
             ),
-            Err(_) => (None, None),
+            Err(_) => (None, None, String::new()),
+        };
+        // Edited rates (slice 26) override the sample presets.
+        // Same offline-tolerant posture as rules/promotions: a
+        // failed lookup prices on presets rather than failing.
+        let (tax_rate_overrides, eco_fee_overrides) = match &region {
+            Some(region) => (
+                rp_db::list_store_tax_rates(pool, org_id, store_id, &country_code, region)
+                    .await
+                    .unwrap_or_default(),
+                rp_db::list_store_eco_fee_rates(pool, org_id, store_id, &country_code, region)
+                    .await
+                    .unwrap_or_default(),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
         let rules = rp_db::list_pricing_rules(pool, org_id)
             .await
@@ -90,6 +115,9 @@ impl PricingContext {
             .unwrap_or_default();
         Self {
             org_id,
+            store_id,
+            tax_rate_overrides,
+            eco_fee_overrides,
             currency,
             country,
             region,
@@ -182,33 +210,91 @@ fn tax_and_eco_with_product(
 ) -> Result<(Money, Money), EdgeError> {
     let currency = ctx.currency;
     let today = Utc::now().date_naive();
-    let eco_fee = match (&ctx.country, &ctx.region, product) {
-        (Some(country), Some(region), Some(product)) => eco_fee_for(
-            &eco_fee_presets(),
-            *country,
-            region,
-            eco_category(product.eco_fee_category.as_deref()),
-            product.container_volume_ml.unwrap_or(0) as u32,
-            qty,
-            today,
-        )
-        // A preset priced in another currency than the sale's is not
-        // convertible here — treat it as no fee rather than failing
-        // the sale. The store row's jurisdiction and the till's
-        // currency can disagree (e.g. a store row seeded with a US
-        // jurisdiction while the till runs CAD): the US PaintCare
-        // fee is USD, so no CAD fee applies and the sale completes
-        // with a zero eco fee.
-        .filter(|fee| fee.currency() == currency)
-        .unwrap_or_else(|| Money::zero(currency)),
-        _ => Money::zero(currency),
+    // Effective eco rules: edited store rows when present, else
+    // the shipped sample presets (UNVERIFIED, incl. BC EHF).
+    let eco_rules: Vec<EcoFeeRule> = if ctx.eco_fee_overrides.is_empty() {
+        eco_fee_presets()
+    } else {
+        ctx.eco_fee_overrides
+            .iter()
+            .filter_map(|row| {
+                let country = match row.country_code.trim().to_ascii_uppercase().as_str() {
+                    "US" => Country::Us,
+                    "CA" => Country::Ca,
+                    _ => return None,
+                };
+                let fee_currency = match country {
+                    Country::Us => Currency::Usd,
+                    Country::Ca => Currency::Cad,
+                };
+                Some(EcoFeeRule {
+                    country,
+                    region: row.region_code.clone(),
+                    category: eco_category(Some(&row.category)),
+                    min_volume_ml: u32::try_from(row.min_volume_ml).ok()?,
+                    max_volume_ml: u32::try_from(row.max_volume_ml).ok()?,
+                    fee: Money::new(row.fee, fee_currency),
+                    is_taxable: row.is_taxable,
+                    effective_from: row.effective_from,
+                    effective_to: row.effective_to,
+                })
+            })
+            .collect()
     };
-    let taxable = line_total.checked_add(eco_fee)?;
+    let (eco_fee, eco_taxable) = match (&ctx.country, &ctx.region, product) {
+        (Some(country), Some(region), Some(product)) => {
+            let category = eco_category(product.eco_fee_category.as_deref());
+            let volume_ml = product.container_volume_ml.unwrap_or(0) as u32;
+            match eco_rules
+                .iter()
+                .find(|rule| rule.applies(*country, region, category, volume_ml, today))
+            {
+                // A fee priced in another currency than the sale's
+                // is not convertible here — treat it as no fee
+                // rather than failing the sale (store jurisdiction
+                // and till currency can disagree).
+                Some(rule) if rule.fee.currency() == currency => {
+                    (rule.fee.mul_decimal(qty), rule.is_taxable)
+                }
+                _ => (Money::zero(currency), true),
+            }
+        }
+        _ => (Money::zero(currency), true),
+    };
+    let taxable = if eco_taxable {
+        line_total.checked_add(eco_fee)?
+    } else {
+        line_total
+    };
+    // Effective tax rule: edited components when present, else
+    // the shipped sample preset for the jurisdiction.
     let tax_amount = match (&ctx.country, &ctx.region) {
-        (Some(country), Some(region)) => match find_tax_rule(&tax_presets(), *country, region) {
-            Some(rule) => compute_tax(rule, taxable, tax_exempt)?.total,
-            None => Money::zero(currency),
-        },
+        (Some(country), Some(region)) => {
+            let edited;
+            let rule = if ctx.tax_rate_overrides.is_empty() {
+                find_tax_rule(&tax_presets(), *country, region).cloned()
+            } else {
+                edited = TaxRule {
+                    country: *country,
+                    region: region.clone(),
+                    components: ctx
+                        .tax_rate_overrides
+                        .iter()
+                        .filter_map(|row| {
+                            rp_db::parse_tax_kind(&row.kind).map(|kind| TaxComponent {
+                                kind,
+                                rate: row.rate,
+                            })
+                        })
+                        .collect(),
+                };
+                Some(edited)
+            };
+            match rule {
+                Some(rule) => compute_tax(&rule, taxable, tax_exempt)?.total,
+                None => Money::zero(currency),
+            }
+        }
         _ => Money::zero(currency),
     };
     Ok((tax_amount, eco_fee))

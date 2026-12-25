@@ -138,6 +138,17 @@
 //! * `GET /admin/finance-charge-settings` + `POST /admin/finance-charge-settings` —
 //!   store finance-charge defaults (default rate, grace days, minimum balance /
 //!   assessment, description); `POST` is Admin only
+//! * `GET /admin/smtp-settings` + `POST /admin/smtp-settings` —
+//!   per-store SMTP settings (Manager / Admin, `SyncIngest`);
+//!   password write-only (`password_set` only, blank keeps existing,
+//!   never in response/audit/logs), audited
+//! * `GET /admin/tax-rates` + `POST /admin/tax-rates/{id}` +
+//!   `POST /admin/eco-fee-rates/{id}` — editable per-store tax /
+//!   eco-fee (EHF) rates (Manager / Admin, `PricingManage`),
+//!   seeded from the shipped presets and wired into pricing;
+//!   seeded rates incl. the BC EHF table are UNVERIFIED sample
+//!   values (`preset_rates_unverified` + `unverified_note` on
+//!   every response)
 //! * `GET /pos/tinting/colorants` — org colorant catalog (formula tracking)
 //! * `GET /pos/tinting/colors?manufacturer=&query=` — color search
 //! * `GET /pos/reports/daily-usage?date=YYYY-MM-DD` — daily usage
@@ -421,6 +432,7 @@ mod return_reason_codes;
 mod scheduling;
 mod spiffs;
 mod statements;
+mod store_settings;
 mod tax_exempt_groups;
 #[cfg(test)]
 mod tests;
@@ -447,6 +459,10 @@ pub use pos::{
     ThresholdsResponse, TransactionIdResponse, VoidResponse,
 };
 pub use scheduling::{ForecastQuery, ShiftDayQuery};
+pub use store_settings::{
+    EcoFeeRateUpdateResponse, EcoFeeRateView, SmtpSettingsResponse, TaxRateUpdateResponse,
+    TaxRateView, TaxRatesResponse, UpdateSmtpSettingsRequest,
+};
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -567,6 +583,9 @@ use statements::{
     create_customer_contact, create_customer_job, delete_customer_contact, delete_customer_job,
     download_statement_pdf, list_customer_contacts, list_customer_jobs, list_statements,
     preview_statement, run_statements, update_customer_contact, update_customer_job,
+};
+use store_settings::{
+    get_smtp_settings, get_tax_rates, update_eco_fee_rate, update_smtp_settings, update_tax_rate,
 };
 use tax_exempt_groups::{
     bi_tax_exempt_expiry, create_tax_exempt_group, get_customer_tax_exemption,
@@ -1101,6 +1120,23 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/admin/discount-cards/{id}", post(update_discount_card))
         .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
 
+    // Per-store SMTP settings (slice 26): Manager / Admin
+    // (`SyncIngest`) for both read and write.
+    let smtp_settings_routes = Router::new()
+        .route(
+            "/admin/smtp-settings",
+            get(get_smtp_settings).post(update_smtp_settings),
+        )
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::SyncIngest])));
+
+    // Editable tax/eco-fee rates (slice 26): Manager / Admin
+    // (`PricingManage`, like price levels).
+    let tax_rate_routes = Router::new()
+        .route("/admin/tax-rates", get(get_tax_rates))
+        .route("/admin/tax-rates/{id}", post(update_tax_rate))
+        .route("/admin/eco-fee-rates/{id}", post(update_eco_fee_rate))
+        .route_layer(gate(AuthRule::AnyOf(vec![Permission::PricingManage])));
+
     // Price level discount editing: Manager / Admin (`PricingManage`).
     // The read-only GET list stays in `checkout_routes` (`PosCheckout`).
     let pricing_level_routes = Router::new()
@@ -1512,6 +1548,8 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .merge(tax_exempt_group_routes)
         .merge(discount_card_routes)
         .merge(pricing_level_routes)
+        .merge(smtp_settings_routes)
+        .merge(tax_rate_routes)
         .merge(item_prompt_routes)
         .merge(email_routes)
         .merge(merge_routes)

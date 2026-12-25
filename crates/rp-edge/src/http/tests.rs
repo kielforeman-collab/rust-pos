@@ -3477,3 +3477,382 @@ async fn standard_reports_and_csv_exports_over_http() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// --- Slice 26: SMTP settings + editable tax/eco rates ---------------------
+
+#[tokio::test]
+async fn smtp_settings_rbac_validation_and_password_never_returned() {
+    let edge = test_edge().await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let admin = Some(users.admin.token.as_str());
+    let manager = Some(users.manager.token.as_str());
+    let cashier = Some(users.cashier.token.as_str());
+    let fake_password = "fake-smtp-password-for-tests";
+
+    // Manager/Admin only: cashier 403, no token 401, both verbs.
+    let (status, _) = get_json(router.clone(), "/admin/smtp-settings", cashier).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get_json(router.clone(), "/admin/smtp-settings", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post_json(
+        router.clone(),
+        "/admin/smtp-settings",
+        serde_json::json!({}),
+        cashier,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Fresh store: blank, unconfigured, no password field at all.
+    let (status, body) = get_json(router.clone(), "/admin/smtp-settings", manager).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false);
+    assert_eq!(body["password_set"], false);
+    assert_eq!(body["tls"], "starttls");
+    assert!(body.get("password").is_none(), "{body}");
+
+    // Validation: every bad save is a 400 and persists nothing.
+    for bad in [
+        serde_json::json!({"host": "smtp://mail.example.com", "from_address": "store@example.com"}),
+        serde_json::json!({"host": "mail.example.com", "port": 70000, "from_address": "store@example.com"}),
+        serde_json::json!({"host": "mail.example.com", "tls": "bogus", "from_address": "store@example.com"}),
+        serde_json::json!({"host": "mail.example.com", "from_address": "not-an-email"}),
+        serde_json::json!({"host": "mail.example.com"}),
+        serde_json::json!({"host": "mail.example.com", "username": "store", "from_address": "store@example.com"}),
+        serde_json::json!({"port": 587}),
+    ] {
+        let (status, body) = post_json(router.clone(), "/admin/smtp-settings", bad, manager).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, body) = get_json(router.clone(), "/admin/smtp-settings", manager).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false);
+
+    // Manager save (port defaults by TLS mode); password never in
+    // the response, only password_set.
+    let (status, body) = post_json(
+        router.clone(),
+        "/admin/smtp-settings",
+        serde_json::json!({
+            "host": "mail.example.com",
+            "tls": "starttls",
+            "username": "store@example.com",
+            "password": fake_password,
+            "from_address": "store@example.com",
+        }),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], true);
+    assert_eq!(body["port"], 587);
+    assert_eq!(body["password_set"], true);
+    assert!(body.get("password").is_none(), "{body}");
+    assert!(!body.to_string().contains(fake_password), "{body}");
+
+    // Blank password keeps the existing credential.
+    let (status, body) = post_json(
+        router.clone(),
+        "/admin/smtp-settings",
+        serde_json::json!({
+            "host": "mail2.example.com",
+            "port": 465,
+            "tls": "tls",
+            "username": "store@example.com",
+            "password": "",
+            "from_address": "store@example.com",
+        }),
+        admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["host"], "mail2.example.com");
+    assert_eq!(body["password_set"], true);
+    let saved = rp_db::get_smtp_settings(edge.pool(), edge.config().org_id, edge.config().store_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.password.as_deref(), Some(fake_password));
+
+    // Audit rows exist and never carry the password.
+    let entries = rp_db::list_audit_logs(
+        edge.pool(),
+        edge.config().org_id,
+        &rp_db::AuditLogFilter {
+            action: Some(rp_db::audit::action::SMTP_SETTINGS_UPDATE.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        let text = format!("{:?}", entry.after_json);
+        assert!(!text.contains(fake_password), "{text}");
+        assert!(text.contains("password_set"), "{text}");
+    }
+
+    // Scope: another org cannot read or overwrite this store's row.
+    let other_org = Uuid::now_v7();
+    assert!(
+        rp_db::get_smtp_settings(edge.pool(), other_org, edge.config().store_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut hijack = saved.clone();
+    hijack.org_id = other_org;
+    hijack.host = Some("evil.example.com".to_string());
+    assert!(
+        rp_db::upsert_smtp_settings(edge.pool(), &hijack)
+            .await
+            .is_err()
+    );
+    let still = rp_db::get_smtp_settings(edge.pool(), edge.config().org_id, edge.config().store_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.host.as_deref(), Some("mail2.example.com"));
+
+    // clear_password with a username still set is a pairing 400;
+    // clearing both succeeds and unsets the credential.
+    let (status, body) = post_json(
+        router.clone(),
+        "/admin/smtp-settings",
+        serde_json::json!({
+            "host": "mail2.example.com", "port": 465, "tls": "tls",
+            "username": "store@example.com", "clear_password": true,
+            "from_address": "store@example.com",
+        }),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = post_json(
+        router.clone(),
+        "/admin/smtp-settings",
+        serde_json::json!({
+            "host": "mail2.example.com", "port": 465, "tls": "tls",
+            "username": "", "clear_password": true,
+            "from_address": "store@example.com",
+        }),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["password_set"], false);
+    assert_eq!(body["username"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn tax_eco_rates_rbac_validation_scope_and_pricing_effect() {
+    let edge = test_edge().await;
+    let product_id = seed_product(&edge).await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let manager = Some(users.manager.token.as_str());
+    let cashier = Some(users.cashier.token.as_str());
+
+    // Manager/Admin only.
+    let (status, _) = get_json(router.clone(), "/admin/tax-rates", cashier).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get_json(router.clone(), "/admin/tax-rates", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Seeded from the shipped US/CA presets, labelled UNVERIFIED.
+    let (status, body) = get_json(router.clone(), "/admin/tax-rates", manager).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["country_code"], "US");
+    assert_eq!(body["region_code"], "CA");
+    assert_eq!(body["preset_rates_unverified"], true);
+    assert!(
+        body["unverified_note"]
+            .as_str()
+            .unwrap()
+            .contains("UNVERIFIED"),
+        "{body}"
+    );
+    assert!(
+        body["unverified_note"].as_str().unwrap().contains("BC EHF"),
+        "{body}"
+    );
+    let tax_id = body["tax_rates"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["tax_rates"][0]["kind"], "SALES");
+    assert_eq!(body["tax_rates"][0]["rate"], "0.0725");
+    let eco = body["eco_fee_rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["min_volume_ml"] == 947 && row["max_volume_ml"] == 3785)
+        .expect("gallon eco band seeded")
+        .clone();
+    assert_eq!(eco["fee"], "0.7500");
+    let eco_id = eco["id"].as_str().unwrap().to_string();
+
+    // Cashier cannot write; bad values are 400; unknown ids 404.
+    let (status, _) = post_json(
+        router.clone(),
+        &format!("/admin/tax-rates/{tax_id}"),
+        serde_json::json!({"rate": "0.10"}),
+        cashier,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for bad in [
+        serde_json::json!({"rate": "-0.01"}),
+        serde_json::json!({"rate": "1.5"}),
+        serde_json::json!({"rate": "abc"}),
+        serde_json::json!({"rate": 0.1}),
+        serde_json::json!({}),
+    ] {
+        let (status, body) = post_json(
+            router.clone(),
+            &format!("/admin/tax-rates/{tax_id}"),
+            bad,
+            manager,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    for bad in [
+        serde_json::json!({"fee": "-1"}),
+        serde_json::json!({"fee": "1.23456"}),
+        serde_json::json!({"fee": "abc"}),
+    ] {
+        let (status, body) = post_json(
+            router.clone(),
+            &format!("/admin/eco-fee-rates/{eco_id}"),
+            bad,
+            manager,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let unknown = Uuid::now_v7();
+    let (status, _) = post_json(
+        router.clone(),
+        &format!("/admin/tax-rates/{unknown}"),
+        serde_json::json!({"rate": "0.10"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = post_json(
+        router.clone(),
+        &format!("/admin/eco-fee-rates/{unknown}"),
+        serde_json::json!({"fee": "1.00"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Scope: another org/store's seeded row is a 404 here and is
+    // left unchanged.
+    let other_org = Uuid::now_v7();
+    let other_store = Uuid::now_v7();
+    rp_db::insert_organization(
+        edge.pool(),
+        &rp_db::models::Organization {
+            id: other_org,
+            name: "Other Co".to_string(),
+            default_currency: "USD".to_string(),
+            enabled_modules: serde_json::json!({}),
+            settings_json: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    rp_db::insert_store(
+        edge.pool(),
+        &rp_db::models::Store {
+            id: other_store,
+            org_id: other_org,
+            code: "OTHER".to_string(),
+            name: "Other Store".to_string(),
+            country_code: "US".to_string(),
+            region_code: "CA".to_string(),
+            postal_code: String::new(),
+            currency: "USD".to_string(),
+            tax_zone_id: Uuid::now_v7(),
+            timezone: "UTC".to_string(),
+            is_warehouse: false,
+        },
+    )
+    .await
+    .unwrap();
+    rp_db::ensure_store_rates(edge.pool(), other_org, other_store)
+        .await
+        .unwrap();
+    let other_rates = rp_db::list_store_tax_rates(edge.pool(), other_org, other_store, "US", "CA")
+        .await
+        .unwrap();
+    let other_id = other_rates[0].id;
+    let (status, _) = post_json(
+        router.clone(),
+        &format!("/admin/tax-rates/{other_id}"),
+        serde_json::json!({"rate": "0.99"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let other_after = rp_db::list_store_tax_rates(edge.pool(), other_org, other_store, "US", "CA")
+        .await
+        .unwrap();
+    assert_eq!(other_after[0].rate.to_string(), "0.0725");
+
+    // Edit both rates; responses carry the UNVERIFIED label.
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/admin/tax-rates/{tax_id}"),
+        serde_json::json!({"rate": "0.10"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tax_rate"]["rate"], "0.10");
+    assert_eq!(body["preset_rates_unverified"], true);
+    let (status, body) = post_json(
+        router.clone(),
+        &format!("/admin/eco-fee-rates/{eco_id}"),
+        serde_json::json!({"fee": "2.0000"}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["eco_fee_rate"]["fee"], "2.0000");
+    assert_eq!(body["preset_rates_unverified"], true);
+
+    // Audited.
+    for action_name in [
+        rp_db::audit::action::TAX_RATE_UPDATE,
+        rp_db::audit::action::ECO_FEE_RATE_UPDATE,
+    ] {
+        let entries = rp_db::list_audit_logs(
+            edge.pool(),
+            edge.config().org_id,
+            &rp_db::AuditLogFilter {
+                action: Some(action_name.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries.len(), 1, "{action_name}");
+    }
+
+    // Pricing uses the edited rows: 2 x $100, eco 2 x $2.00,
+    // tax 10% on $204.00.
+    let (status, body) = post_json(
+        router.clone(),
+        "/pos/carts/price-preview",
+        sale_body(product_id, "Cash"),
+        cashier,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["eco_fee_total"]["amount"], "4.0000");
+    assert_eq!(body["tax_total"]["amount"], "20.4000");
+    assert_eq!(body["grand_total"]["amount"], "224.4000");
+}

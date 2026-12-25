@@ -67,6 +67,17 @@
 //! extras no longer scroll (only the cart list does); search field
 //! capped, Enter adds exact SKU/UPC or top match; invoice number
 //! (last completed, else "assigned on Complete") in Till header.
+//! Slice 26 v0.28.0: Settings > Tax & eco becomes an editable
+//! rate editor (GET /admin/tax-rates + per-row POST, exact Decimal
+//! strings validated client-side, BC EHF UNVERIFIED label stays
+//! prominent — editing does not verify a rate) and Settings >
+//! Data / backup gains an SMTP editor beside sync/email status
+//! (GET+POST /admin/smtp-settings; password write-only, masked,
+//! blank = keep, never displayed or logged; queued mail is
+//! labelled queued, never claimed sent). Validation strictness
+//! and queued-honest wording follow the desktop Hy audit
+//! (opencode-slice26), adapted to Decimal strings so rates like
+//! QST 9.975% (0.09975) are not rejected.
 //! Slice 25 v0.27.0: Till customer strip wraps columns below
 //! ~1150px so Salesperson never clips (1100px screenshot); keyboard
 //! audit rest of screens (modal Esc/Enter, modal Tab layer lock,
@@ -274,6 +285,29 @@ struct PricingRuleLite {
     calc_method: String,
     calc_value: String,
     min_margin: String,
+}
+
+/// Slice 26: one editable tax component from
+/// `GET /admin/tax-rates` (`rate` is an exact Decimal
+/// fraction string, e.g. "0.05" = 5%, kept as text for editing).
+#[derive(Clone)]
+struct TaxRateEdit {
+    id: String,
+    kind: String,
+    rate_text: String,
+    orig_text: String, // as loaded; Save posts only changed rows
+}
+
+/// Slice 26: one editable eco-fee band from the same endpoint
+/// (`fee` is an exact Decimal amount string).
+#[derive(Clone)]
+struct EcoRateEdit {
+    id: String,
+    category: String,
+    min_volume_ml: i64,
+    max_volume_ml: i64,
+    fee_text: String,
+    orig_text: String,
 }
 
 struct App {
@@ -581,6 +615,19 @@ struct App {
     audit_lines: Vec<String>,
     sync_line: String,
     email_line: String,
+    // slice 26: editable tax/eco rates + SMTP settings
+    tax_rate_edits: Vec<TaxRateEdit>,
+    eco_rate_edits: Vec<EcoRateEdit>,
+    tax_eco_unverified: String,
+    smtp_host: String,
+    smtp_port: String,
+    smtp_tls: String, // canonical: off | starttls | tls
+    smtp_username: String,
+    smtp_password: String, // write-only; blank = keep saved
+    smtp_from: String,
+    smtp_password_set: bool,
+    smtp_configured: bool,
+    smtp_status: String,
     needs_setup: bool,
     setup_banner: bool,
     setup_dismissed: bool,
@@ -1324,6 +1371,18 @@ impl App {
             audit_lines: Vec::new(),
             sync_line: String::new(),
             email_line: String::new(),
+            tax_rate_edits: Vec::new(),
+            eco_rate_edits: Vec::new(),
+            tax_eco_unverified: String::new(),
+            smtp_host: String::new(),
+            smtp_port: String::new(),
+            smtp_tls: "starttls".into(),
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+            smtp_from: String::new(),
+            smtp_password_set: false,
+            smtp_configured: false,
+            smtp_status: String::new(),
             needs_setup: false,
             setup_banner: false,
             setup_dismissed: false,

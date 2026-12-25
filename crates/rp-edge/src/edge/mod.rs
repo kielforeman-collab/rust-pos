@@ -121,10 +121,11 @@ pub struct Edge {
     /// `./pod-photos` under the process working directory.
     pod_photo_dir: Arc<RwLock<Option<std::path::PathBuf>>>,
     /// SMTP configuration override for the `/bi/email-outbox/send`
-    /// endpoint (post-v1.3.0 roadmap item 2). `None` means read
-    /// `RP_SMTP_*` from the environment on each send; `Some`
-    /// replaces the environment (tests use this to point at a
-    /// loopback server without touching process env).
+    /// endpoint and saved settings (slice 26). Highest precedence:
+    /// `Some` replaces the saved store row and environment (tests use
+    /// this to point at a loopback server without touching process
+    /// env); `None` means use the store's saved SMTP settings when
+    /// present, else `RP_SMTP_*` from the environment.
     smtp_config_override: Arc<RwLock<Option<rp_mail::SmtpConfig>>>,
 }
 
@@ -342,11 +343,14 @@ impl Edge {
         *self.smtp_config_override.write().expect("smtp config lock") = config;
     }
 
-    /// The effective SMTP configuration: the override when set,
-    /// else `RP_SMTP_*` from the environment (`None` when the host
-    /// is unset — SMTP is opt-in). A malformed environment is an
-    /// error, not a silent fallback to unconfigured.
-    pub(crate) fn smtp_config(&self) -> Result<Option<rp_mail::SmtpConfig>, EdgeError> {
+    /// The effective SMTP configuration: the in-memory override when
+    /// set, else the store's saved SMTP settings row (slice 26), else
+    /// `RP_SMTP_*` from the environment (`None` when the host is unset
+    /// — SMTP is opt-in). A malformed environment or saved row is an
+    /// error, not a silent fallback to unconfigured. The saved
+    /// password stays inside [`rp_mail::SmtpConfig`] (whose `Debug`
+    /// redacts it) and is never logged or returned here.
+    pub(crate) async fn smtp_config(&self) -> Result<Option<rp_mail::SmtpConfig>, EdgeError> {
         if let Some(config) = self
             .smtp_config_override
             .read()
@@ -354,6 +358,71 @@ impl Edge {
             .clone()
         {
             return Ok(Some(config));
+        }
+        if let Some(saved) =
+            rp_db::get_smtp_settings(self.pool(), self.config.org_id, self.config.store_id).await?
+        {
+            if let Some(host) = saved
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+            {
+                let tls = match saved.tls.trim().to_ascii_lowercase().as_str() {
+                    "off" => rp_mail::SmtpTls::Off,
+                    "starttls" => rp_mail::SmtpTls::StartTls,
+                    "tls" => rp_mail::SmtpTls::Tls,
+                    other => {
+                        return Err(EdgeError::InvalidInput(format!(
+                            "saved SMTP tls mode {other:?} is invalid (expected off, starttls, or tls)"
+                        )));
+                    }
+                };
+                let default_port = match tls {
+                    rp_mail::SmtpTls::Tls => 465,
+                    rp_mail::SmtpTls::StartTls => 587,
+                    rp_mail::SmtpTls::Off => 25,
+                };
+                let port = saved.port.unwrap_or(default_port);
+                let port = u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port > 0)
+                    .ok_or_else(|| {
+                        EdgeError::InvalidInput(format!(
+                            "saved SMTP port must be between 1 and 65535, got {port}"
+                        ))
+                    })?;
+                let from = saved
+                    .from_address
+                    .map(|from| from.trim().to_string())
+                    .unwrap_or_default();
+                if from.is_empty() {
+                    return Err(EdgeError::InvalidInput(
+                        "saved SMTP settings are missing from_address".to_string(),
+                    ));
+                }
+                let username = saved
+                    .username
+                    .map(|username| username.trim().to_string())
+                    .filter(|username| !username.is_empty());
+                let password = saved.password.filter(|password| !password.is_empty());
+                match (&username, &password) {
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(EdgeError::InvalidInput(
+                            "saved SMTP username and password must be set together".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+                return Ok(Some(rp_mail::SmtpConfig {
+                    host: host.to_string(),
+                    port,
+                    username,
+                    password,
+                    tls,
+                    from,
+                }));
+            }
         }
         rp_mail::SmtpConfig::from_env().map_err(|err| EdgeError::InvalidInput(err.to_string()))
     }

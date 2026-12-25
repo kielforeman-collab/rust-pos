@@ -164,6 +164,11 @@ pub(crate) fn i32_col(row: &AnyRow, name: &str) -> Result<i32, DbError> {
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
+pub(crate) fn opt_i32_col(row: &AnyRow, name: &str) -> Result<Option<i32>, DbError> {
+    row.try_get(name)
+        .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
+}
+
 pub(crate) fn date_col(row: &AnyRow, name: &str) -> Result<NaiveDate, DbError> {
     let text = text_col(row, name)?;
     NaiveDate::parse_from_str(&text, "%Y-%m-%d")

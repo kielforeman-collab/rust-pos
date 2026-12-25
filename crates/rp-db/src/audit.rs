@@ -73,6 +73,18 @@ pub mod action {
     pub const CUSTOMER_MERGE: &str = "customer_merge";
     /// A duplicate product folded into a survivor (Wave 9 #12).
     pub const PRODUCT_MERGE: &str = "product_merge";
+    /// Per-store SMTP settings saved from the Admin surface (slice
+    /// 26). `before_json` / `after_json` hold the non-secret fields and
+    /// `password_set` only — the SMTP password is NEVER written to an
+    /// audit row.
+    pub const SMTP_SETTINGS_UPDATE: &str = "smtp_settings_update";
+    /// One store tax-rate component updated (slice 26). Before/after
+    /// JSON carry the exact decimal strings.
+    pub const TAX_RATE_UPDATE: &str = "tax_rate_update";
+    /// One store eco-fee (EHF) band updated (slice 26). Before/after
+    /// JSON carry the exact decimal strings; the shipped/edited table is
+    /// UNVERIFIED against official schedules.
+    pub const ECO_FEE_RATE_UPDATE: &str = "eco_fee_rate_update";
 }
 
 /// One audit row to append. `id` and `created_at` are minted by
