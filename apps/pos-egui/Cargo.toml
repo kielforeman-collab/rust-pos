@@ -1,0 +1,31 @@
+[package]
+name = "pos-egui"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Rust POS egui interface — Till (checkout via embedded rp-edge on a DB copy), Inventory, Customers"
+
+[[bin]]
+name = "rust-pos-egui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Backend reused as-is: embedded rp-edge HTTP on 127.0.0.1, same shape as Tauri.
+rp-edge = { path = "../../crates/rp-edge" }
+rp-domain = { path = "../../crates/rp-domain" }
+rp-payments = { path = "../../crates/rp-payments" }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+rust_decimal = { version = "1", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -25,10 +25,11 @@ members = [
     "crates/rp-migrator",
     "crates/rp-mcp",
     "apps/pos-desktop/src-tauri",
+    "apps/pos-egui",
 ]
 
 [workspace.package]
-version = "1.6.2"
+version = "1.6.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0 OR MIT"
