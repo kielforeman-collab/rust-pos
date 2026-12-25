@@ -375,6 +375,9 @@ impl App {
                                 if ui.button("Run diagnostics").clicked() {
                                     self.run_diagnostics();
                                 }
+                                if ui.button("Test print").clicked() {
+                                    self.test_print();
+                                }
                             });
                             need_signin(ui, "Hardware settings (Admin save)");
                         });
@@ -404,8 +407,10 @@ impl App {
                         egui::RichText::new(
                             "Payments: integrated payments NOT configured (stub). Card = standalone \
                              terminal, amount keyed there; Stripe/Moneris need Kiel's credentials + \
-                             terminal test. No card data ever in POS (P2PE). No separate test-print \
-                             endpoint exists in the backend — diagnostics above is the real check.",
+                             terminal test. No card data ever in POS (P2PE). Test print sends a \
+                             labelled test page through the configured receipt printer and reports \
+                             printed/error honestly (bytes accepted is not proof paper came out); \
+                             diagnostics above is the full check.",
                         )
                         .size(15.0)
                         .color(theme.muted),
@@ -790,38 +795,45 @@ impl App {
                 });
                 // Restore confirm dialog.
                 if let Some(name) = self.restore_confirm.clone() {
-                    let mut open = true;
-                    egui::Window::new("Restore backup?")
-                        .open(&mut open)
-                        .collapsible(false)
-                        .resizable(false)
-                        .show(ui.ctx(), |ui| {
-                            ui.label(format!(
-                                "Stage {name} to replace the database on the next restart? \
-                                 The running database is untouched until then. \
-                                 Take a fresh backup first if unsure."
-                            ));
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Stage restore")
-                                                .color(theme.on_accent),
-                                        )
-                                        .fill(theme.error),
-                                    )
-                                    .clicked()
-                                {
-                                    self.restore_confirm = None;
-                                    self.stage_restore(&name);
-                                }
-                                if ui.button("Cancel").clicked() {
-                                    self.restore_confirm = None;
-                                }
-                            });
-                        });
-                    if !open {
+                    if modal_escape_pressed(ui.ctx()) {
                         self.restore_confirm = None;
+                    } else {
+                        let mut open = true;
+                        let resp = egui::Window::new("Restore backup?")
+                            .open(&mut open)
+                            .collapsible(false)
+                            .resizable(false)
+                            .show(ui.ctx(), |ui| {
+                                ui.label(format!(
+                                    "Stage {name} to replace the database on the next restart? \
+                                     The running database is untouched until then. \
+                                     Take a fresh backup first if unsure."
+                                ));
+                                ui.horizontal(|ui| {
+                                    // Destructive/restart-affecting: Tab to
+                                    // the button and press Enter/Space.
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Stage restore")
+                                                    .color(theme.on_accent),
+                                            )
+                                            .fill(theme.error),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.restore_confirm = None;
+                                        self.stage_restore(&name);
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.restore_confirm = None;
+                                    }
+                                });
+                            });
+                        lock_modal_layer(ui.ctx(), resp);
+                        if !open {
+                            self.restore_confirm = None;
+                        }
                     }
                 }
             }
@@ -1201,6 +1213,42 @@ impl App {
             }
             Ok((st, v)) => {
                 self.status_msg = Some((true, format!("Diagnostics: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    pub(crate) fn test_print(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Test print") else {
+            return;
+        };
+        match http_post(
+            &base,
+            "/pos/hardware/test-print",
+            &serde_json::json!({}),
+            Some(&tok),
+        ) {
+            Ok((200, v)) => {
+                let status = v["status"].as_str().unwrap_or("error");
+                let detail = v["detail"].as_str().unwrap_or("no detail");
+                let printer = v["printer"].as_str().unwrap_or("no printer");
+                let (is_error, msg) = match status {
+                    "printed" => (
+                        false,
+                        format!("Test print: printed via {printer} — {detail}"),
+                    ),
+                    "queued" => (false, format!("Test print: queued — {detail}")),
+                    _ => (true, format!("Test print: error — {detail}")),
+                };
+                self.hw_lines.push(format!(
+                    "TEST PRINT {} — {} (printer: {printer})",
+                    status.to_uppercase(),
+                    detail
+                ));
+                self.status_msg = Some((is_error, msg));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Test print: {}", plain_edge_error(st, &v))))
             }
             Err(e) => self.status_msg = Some((true, e)),
         }

@@ -5,6 +5,26 @@
 use crate::*;
 
 impl App {
+    /// True when any dialog/window owns the keyboard; F-keys and
+    /// screen-level shortcuts must not fire behind it.
+    pub(crate) fn any_modal_open(&self) -> bool {
+        self.draft_prompt.is_some()
+            || self.void_open
+            || self.doc_view.is_some()
+            || self.deposit_open
+            || self.override_open
+            || self.layaway_pay.is_some()
+            || self.crm_note_open
+            || self.help_open
+            || self.misc_open
+            || self.map_open
+            || self.disc_open
+            || self.tender_open
+            || self.close_confirm
+            || self.restore_confirm.is_some()
+            || self.colour_history_open
+    }
+
     pub(crate) fn header(&self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
         let theme = self.theme;
         ui.horizontal(|ui| {

@@ -67,6 +67,14 @@
 //! extras no longer scroll (only the cart list does); search field
 //! capped, Enter adds exact SKU/UPC or top match; invoice number
 //! (last completed, else "assigned on Complete") in Till header.
+//! Slice 25 v0.27.0: Till customer strip wraps columns below
+//! ~1150px so Salesperson never clips (1100px screenshot); keyboard
+//! audit rest of screens (modal Esc/Enter, modal Tab layer lock,
+//! F-keys gated behind modals/text fields); Settings >
+//! Hardware test print over POST /pos/hardware/test-print (honest
+//! printed/error, labelled NOT A SALE); pricing rule editor syncs
+//! back to price-level fraction for unscoped pct_off_list rules;
+//! parked draft.rs tests integrated vs draft v2.
 //! Slice 19 v0.21.0 price import + labels + EDI honest GUI:
 //! Purchasing gains Price import (CSV load/preview old->new,
 //! apply in batches via POST /pos/inventory/import; pricing
@@ -159,7 +167,8 @@
 //! Pricing, Tint MCP, Data/backup, Appearance, About) wired to the
 //! real edge admin endpoints — users create/edit/deactivate/PIN
 //! (hashes never shown), hardware printer/terminal config +
-//! diagnostics (no test-print endpoint exists; labelled), price
+//! (Hardware tab has diagnostics plus a labelled test print with
+//! honest printed/error status), price
 //! levels + pricing-rule edit, backups + staged restore with
 //! confirm, audit-log viewer, sync/email status. Tint MCP commands
 //! are GUI-editable and persisted to the config file (env still
@@ -785,6 +794,43 @@ fn till_primary_action(order_type: usize, returning: bool) -> &'static str {
             2 => "hold",
             _ => "sale",
         }
+    }
+}
+
+/// Keyboard gates (slice 25): global F-keys never fire behind a modal
+/// or while typing in a text field.
+fn fkey_shortcuts_allowed(any_modal_open: bool, text_edit_focused: bool) -> bool {
+    !any_modal_open && !text_edit_focused
+}
+
+/// Esc closes a modal window when no dropdown/popup is open (a popup
+/// owns Esc first to dismiss itself).
+fn modal_escape_pressed(ctx: &egui::Context) -> bool {
+    !ctx.any_popup_open()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Enter submits a dialog/screen primary action only when it cannot
+/// steal activation from a focused button (egui activates focused
+/// buttons with Enter itself). Text fields and "nothing focused" are
+/// the safe submit cases.
+fn enter_primary_pressed(ctx: &egui::Context) -> bool {
+    let has_focus = ctx.memory(|m| m.focused()).is_some();
+    (!has_focus || ctx.text_edit_focused())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
+/// Enter for modals: same rule as `enter_primary_pressed`, but ignore
+/// Enter while a combo popup owns the keyboard.
+fn modal_enter_pressed(ctx: &egui::Context) -> bool {
+    !ctx.any_popup_open() && enter_primary_pressed(ctx)
+}
+
+/// Limit egui focus/interaction to a shown modal window's layer so Tab
+/// cannot walk behind it (takes effect on the next frame).
+fn lock_modal_layer<R>(ctx: &egui::Context, response: Option<egui::InnerResponse<Option<R>>>) {
+    if let Some(inner) = response {
+        ctx.memory_mut(|m| m.set_modal_layer(inner.response.layer_id));
     }
 }
 
@@ -1658,8 +1704,12 @@ impl eframe::App for App {
             }
         }
 
-        // F1 Help from any screen (slice 11).
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+        // F1 Help from any screen (slice 11), but never behind another
+        // modal or while typing in a text field. F1 still closes Help.
+        let f1_modal_blocks = self.any_modal_open() && !self.help_open;
+        if fkey_shortcuts_allowed(f1_modal_blocks, ctx.text_edit_focused())
+            && ctx.input(|i| i.key_pressed(egui::Key::F1))
+        {
             self.help_open = !self.help_open;
         }
         // ---- nav: left rail (default) or top bar; toggle persisted ----
@@ -2063,4 +2113,17 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fkey_gate_blocks_modals_and_text_fields() {
+        assert!(fkey_shortcuts_allowed(false, false));
+        assert!(!fkey_shortcuts_allowed(true, false));
+        assert!(!fkey_shortcuts_allowed(false, true));
+        assert!(!fkey_shortcuts_allowed(true, true));
+    }
 }

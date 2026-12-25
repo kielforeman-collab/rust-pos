@@ -128,6 +128,9 @@
 //! * `POST /pos/hardware/diagnostics` — store-hardware self-tests
 //!   (ESC/POS + drawer, scanner samples, ZPL tag, provider
 //!   readiness) as per-check pass/fail; `{"scanner_samples": [...]}`
+//! * `POST /pos/hardware/test-print` — print a labelled test page
+//!   through the configured receipt printer; honest
+//!   `printed`/`error` status with per-check evidence
 //! * `GET /admin/hardware` + `POST /admin/hardware` — persistent
 //!   hardware & terminal settings (receipt/ZPL printer targets,
 //!   terminal provider / reader / location ids); saving re-applies
@@ -509,7 +512,7 @@ use fulfilment::{
     fulfilment_queue, get_customer_ship_to, mark_order_fulfilled, order_packing_slip,
     set_customer_ship_to, update_order_fulfilment,
 };
-use hardware::run_hardware_diagnostics;
+use hardware::{run_hardware_diagnostics, test_print_hardware};
 use inventory::count_variance;
 use inventory::{
     apply_bulk_matrix_update, ar_aging, ar_collections, ar_customer_summary, bulk_pricing,
@@ -1020,10 +1023,12 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/pos/tinting/colorants", get(list_colorants))
         .route_layer(tint_reads_gate);
 
-    // Store-hardware diagnostics: ESC/POS + drawer, scanner
-    // samples, ZPL tag, provider readiness (`InventoryView`).
+    // Store-hardware diagnostics + test page: ESC/POS + drawer,
+    // scanner samples, ZPL tag, provider readiness and receipt
+    // test print (`InventoryView`, same gate as diagnostics).
     let hardware_routes = Router::new()
         .route("/pos/hardware/diagnostics", post(run_hardware_diagnostics))
+        .route("/pos/hardware/test-print", post(test_print_hardware))
         .route_layer(gate(AuthRule::AnyOf(vec![Permission::InventoryView])));
 
     let report_routes = Router::new()

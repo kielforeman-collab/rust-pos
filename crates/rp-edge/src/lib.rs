@@ -97,8 +97,8 @@ pub use fulfilment::{
     FulfilmentQueueEntry, OrderFulfilmentView, OrderPackingSlipView, UpdateOrderFulfilmentRequest,
 };
 pub use hw::{
-    MockPrinter, PaymentSummary, Printer, ReceiptBuilder, ReceiptData, ReceiptLine, TcpPrinter,
-    drawer_kick_bytes,
+    HardwareTestPrintReport, MockPrinter, PaymentSummary, Printer, ReceiptBuilder, ReceiptData,
+    ReceiptLine, TcpPrinter, TestPrintStatus, drawer_kick_bytes,
 };
 pub use inventory::{
     AgingCustomerRow, AgingView, ArCustomerSummary, BarcodeLabelItem, BarcodeLabelsRequest,

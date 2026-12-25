@@ -529,37 +529,45 @@ impl App {
             });
         });
         if self.close_confirm {
-            let mut open = true;
-            egui::Window::new("Close till (Z)?")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "Close this till with counted cash {}? The Z close-out is final \
-                         for the session; expected cash and over/short come from the edge.",
-                        money(parse_cents(&self.counted_text))
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Close till (Z)").color(theme.on_accent),
-                                )
-                                .fill(theme.error),
-                            )
-                            .clicked()
-                        {
-                            self.close_confirm = false;
-                            self.close_till();
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.close_confirm = false;
-                        }
-                    });
-                });
-            if !open {
+            if modal_escape_pressed(ui.ctx()) {
                 self.close_confirm = false;
+            } else {
+                let mut open = true;
+                let resp = egui::Window::new("Close till (Z)?")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.label(format!(
+                            "Close this till with counted cash {}? The Z close-out is final \
+                             for the session; expected cash and over/short come from the edge.",
+                            money(parse_cents(&self.counted_text))
+                        ));
+                        ui.horizontal(|ui| {
+                            // Destructive: Enter is not bound to confirm;
+                            // Tab to the button and press Enter/Space.
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Close till (Z)")
+                                            .color(theme.on_accent),
+                                    )
+                                    .fill(theme.error),
+                                )
+                                .clicked()
+                            {
+                                self.close_confirm = false;
+                                self.close_till();
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.close_confirm = false;
+                            }
+                        });
+                    });
+                lock_modal_layer(ui.ctx(), resp);
+                if !open {
+                    self.close_confirm = false;
+                }
             }
         }
     }

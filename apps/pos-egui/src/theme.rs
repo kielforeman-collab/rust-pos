@@ -198,8 +198,11 @@ pub(crate) fn style(ctx: &egui::Context, theme: Theme) {
     v.widgets.open.fg_stroke = egui::Stroke::new(1.0, theme.ink);
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
     v.widgets.active.bg_fill = theme.active_bg;
+    // Visible keyboard focus: egui maps has_focus() to the active
+    // widget visuals, so give focused widgets a clear 2px ring.
+    v.widgets.active.bg_stroke = egui::Stroke::new(2.0, theme.accent_dark);
     v.selection.bg_fill = theme.selection_bg;
-    v.selection.stroke = egui::Stroke::new(1.0, theme.accent_dark);
+    v.selection.stroke = egui::Stroke::new(2.0, theme.accent);
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -264,6 +267,14 @@ pub(crate) fn nav_item(
         painter.rect_filled(rect, 6.0, theme.accent);
     } else if enabled && resp.hovered() {
         painter.rect_filled(rect, 6.0, theme.nav_bg_dark);
+    }
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(2.0, theme.on_accent),
+            egui::StrokeKind::Inside,
+        );
     }
     let color = if enabled || selected {
         theme.on_accent

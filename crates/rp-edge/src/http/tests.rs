@@ -2007,6 +2007,129 @@ async fn counter_price_level_update_persists_and_validates() {
 }
 
 #[tokio::test]
+async fn pricing_rule_edit_syncs_level_fraction_unscoped_only() {
+    let edge = test_edge().await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let manager = Some(users.manager.token.as_str());
+    let gold = rp_db::PRICE_LEVEL_GOLD_ID;
+
+    let (status, rules) = get_json(router.clone(), "/pricing/rules", manager).await;
+    assert_eq!(status, StatusCode::OK, "{rules}");
+    let gold_rule = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["price_level_id"].as_str() == Some(gold.to_string().as_str())
+                && rule["customer_id"].is_null()
+                && rule["job_id"].is_null()
+                && rule["product_id"].is_null()
+                && rule["product_line_id"].is_null()
+                && rule["class_id"].is_null()
+                && rule["department_id"].is_null()
+                && rule["vendor_id"].is_null()
+        })
+        .expect("Gold has an unscoped matrix rule")
+        .clone();
+
+    // Editing the unscoped pct_off_list rule syncs Gold's stored
+    // fraction to 0.25 in the same transaction.
+    let (status, body) = post_json(
+        router.clone(),
+        "/pricing/rules",
+        serde_json::json!({"rules": [{
+            "id": gold_rule["id"],
+            "calc_method": "pct_off_list",
+            "calc_value": "25",
+            "min_margin_floor": null,
+        }]}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, levels) = get_json(router.clone(), "/pricing/levels", manager).await;
+    assert_eq!(status, StatusCode::OK, "{levels}");
+    let gold_row = levels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["id"].as_str() == Some(gold.to_string().as_str()))
+        .unwrap();
+    let fraction: rust_decimal::Decimal =
+        gold_row["discount_pct"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        fraction,
+        "0.25".parse::<rust_decimal::Decimal>().unwrap(),
+        "{gold_row}"
+    );
+
+    // Checkout pricing follows the synced rule: 2 x $100 x 0.75 = $150.
+    let product_id = seed_product(&edge).await;
+    let mut preview = sale_body(product_id, "Cash");
+    preview["price_level_id"] = serde_json::json!(gold.to_string());
+    let (status, body) =
+        post_json(router.clone(), "/pos/carts/price-preview", preview, manager).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["subtotal"]["amount"], "150.0000");
+
+    // A scoped rule for the same level is an override, not the
+    // level-wide matrix rule: editing it must leave Gold at 0.25.
+    let scoped_id = Uuid::now_v7();
+    rp_db::insert_pricing_rule(
+        edge.pool(),
+        &rp_db::models::PricingRuleRow {
+            id: scoped_id,
+            org_id: edge.config().org_id,
+            priority: 50,
+            customer_id: None,
+            job_id: None,
+            price_level_id: Some(gold),
+            product_id: None,
+            product_line_id: None,
+            class_id: None,
+            department_id: Some(Uuid::now_v7()),
+            vendor_id: None,
+            min_qty: "1".parse().unwrap(),
+            calc_method: "pct_off_list".to_string(),
+            calc_value: "5".parse().unwrap(),
+            min_margin_floor: None,
+            effective_from: None,
+            effective_to: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (status, body) = post_json(
+        router.clone(),
+        "/pricing/rules",
+        serde_json::json!({"rules": [{
+            "id": scoped_id.to_string(),
+            "calc_method": "pct_off_list",
+            "calc_value": "12",
+            "min_margin_floor": null,
+        }]}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, levels) = get_json(router.clone(), "/pricing/levels", manager).await;
+    let gold_row = levels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["id"].as_str() == Some(gold.to_string().as_str()))
+        .unwrap();
+    let fraction: rust_decimal::Decimal =
+        gold_row["discount_pct"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        fraction,
+        "0.25".parse::<rust_decimal::Decimal>().unwrap(),
+        "scoped rule must not touch the level fraction: {gold_row}"
+    );
+}
+
+#[tokio::test]
 async fn counter_visa_tender_records_brand_and_etransfer_has_no_surcharge() {
     let edge = test_edge().await;
     let product_id = seed_product(&edge).await;
@@ -2399,6 +2522,114 @@ async fn hardware_settings_save_rejects_bad_values() {
     assert_eq!(
         body["settings"]["terminal_provider"],
         serde_json::Value::Null
+    );
+}
+
+struct FailingPrinter;
+
+impl crate::hw::Printer for FailingPrinter {
+    fn print(&self, _bytes: &[u8]) -> Result<(), crate::hw::HwError> {
+        Err(crate::hw::HwError::Printer("paper out".to_string()))
+    }
+
+    fn name(&self) -> &str {
+        "failing-test-printer"
+    }
+}
+
+#[tokio::test]
+async fn hardware_test_print_is_authenticated_and_honest() {
+    let edge = test_edge().await;
+    let users = seeded_users(&edge).await;
+    let router = edge.router();
+    let manager = Some(users.manager.token.as_str());
+
+    // Same gate as diagnostics: no token 401, Cashier 403.
+    let (status, _) = post_json(
+        router.clone(),
+        "/pos/hardware/test-print",
+        serde_json::json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post_json(
+        router.clone(),
+        "/pos/hardware/test-print",
+        serde_json::json!({}),
+        Some(&users.cashier.token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // No printer configured: honest error status, never fake success.
+    let (status, body) = post_json(
+        router.clone(),
+        "/pos/hardware/test-print",
+        serde_json::json!({}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "error");
+    assert!(body["printer"].is_null());
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no receipt printer"),
+        "{body}"
+    );
+
+    // Printer refused the bytes: still an honest error with detail.
+    edge.set_printer(Arc::new(FailingPrinter));
+    let (status, body) = post_json(
+        router.clone(),
+        "/pos/hardware/test-print",
+        serde_json::json!({}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["printer"], "failing-test-printer");
+    assert!(
+        body["detail"].as_str().unwrap().contains("paper out"),
+        "{body}"
+    );
+    assert!(!body["checks"].as_array().unwrap().is_empty(), "{body}");
+
+    // With a capturing printer: the labelled test page really lands
+    // on the printer path, one receipt, no drawer kick.
+    let printer = Arc::new(CapturingPrinter::default());
+    edge.set_printer(printer.clone());
+    let (status, body) = post_json(
+        router.clone(),
+        "/pos/hardware/test-print",
+        serde_json::json!({}),
+        manager,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "printed");
+    assert_eq!(body["printer"], "capturing-test-printer");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("driver handoff only"),
+        "{body}"
+    );
+    let prints = printer.prints.lock().unwrap();
+    assert_eq!(prints.len(), 1);
+    let sent = String::from_utf8_lossy(&prints[0]);
+    assert!(sent.contains("Hardware test print"), "{sent}");
+    assert!(sent.contains("TEST PRINT - NOT A SALE"), "{sent}");
+    assert!(sent.contains("Printer test page - not a sale"), "{sent}");
+    assert!(!sent.contains("Diagnostics test line"), "{sent}");
+    assert!(
+        !prints[0].windows(2).any(|bytes| bytes == [0x1B, 0x70]),
+        "test print must not kick the drawer"
     );
 }
 

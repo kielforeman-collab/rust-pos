@@ -50,51 +50,71 @@ impl App {
         if let Some(draft) = self.draft_prompt.clone() {
             let mut recover = false;
             let mut discard = false;
-            egui::Window::new("Recover unsaved ticket?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(format!(
-                        "A ticket was autosaved and never completed: {} lines, customer {}.",
-                        draft.lines.len(),
-                        draft.customer_label
-                    ));
-                    for l in draft.lines.iter().take(8) {
-                        ui.label(
-                            egui::RichText::new(format!("  {} x {}", l.qty, l.sku))
+            if modal_escape_pressed(ctx) {
+                // Dismiss the prompt without deleting the saved draft;
+                // silence autosave this frame so it is not cleared.
+                self.draft_prompt = None;
+                self.draft_sig = self.ticket_sig();
+                self.status_msg = Some((
+                    false,
+                    "Recovery prompt dismissed — saved draft left on disk.".into(),
+                ));
+            } else {
+                let enter = modal_enter_pressed(ctx);
+                let resp = egui::Window::new("Recover unsaved ticket?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(440.0);
+                        ui.label(format!(
+                            "A ticket was autosaved and never completed: {} lines, customer {}.",
+                            draft.lines.len(),
+                            draft.customer_label
+                        ));
+                        for l in draft.lines.iter().take(8) {
+                            ui.label(
+                                egui::RichText::new(format!("  {} x {}", l.qty, l.sku))
+                                    .color(theme.muted),
+                            );
+                        }
+                        if draft.lines.len() > 8 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "  …and {} more",
+                                    draft.lines.len() - 8
+                                ))
                                 .color(theme.muted),
-                        );
-                    }
-                    if draft.lines.len() > 8 {
-                        ui.label(
-                            egui::RichText::new(format!("  …and {} more", draft.lines.len() - 8))
-                                .color(theme.muted),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_sized(
-                                [200.0, 38.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Recover ticket").color(theme.on_accent),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    [200.0, 38.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("Recover ticket")
+                                            .color(theme.on_accent),
+                                    )
+                                    .fill(theme.success),
                                 )
-                                .fill(theme.success),
-                            )
-                            .clicked()
-                        {
-                            recover = true;
-                        }
-                        if ui
-                            .add_sized([200.0, 38.0], egui::Button::new("Discard ticket"))
-                            .clicked()
-                        {
-                            discard = true;
-                        }
+                                .clicked()
+                            {
+                                recover = true;
+                            }
+                            if ui
+                                .add_sized([200.0, 38.0], egui::Button::new("Discard ticket"))
+                                .clicked()
+                            {
+                                discard = true;
+                            }
+                        });
                     });
-                });
+                lock_modal_layer(ctx, resp);
+                if enter {
+                    recover = true;
+                }
+            }
             if recover {
                 self.draft_prompt = None;
                 self.screen = Screen::Till;
@@ -122,150 +142,162 @@ impl App {
             } else {
                 self.reason_codes.iter().map(|(_, n)| n.clone()).collect()
             };
-            egui::Window::new("Void this sale?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(format!(
-                        "{} lines will be cleared. Pick or type a reason — void is never one accidental keypress.",
-                        self.cart.len()
-                    ));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for preset in &presets {
-                            let selected = &self.void_reason == preset;
-                            if ui.selectable_label(selected, preset).clicked() {
-                                self.void_reason = preset.clone();
-                            }
-                        }
-                    });
-                    ui.add_sized(
-                        [440.0, 34.0],
-                        egui::TextEdit::singleline(&mut self.void_reason)
-                            .hint_text("Reason (required)"),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_sized(
-                                [200.0, 38.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Void sale").color(theme.on_accent),
-                                )
-                                .fill(theme.error),
-                            )
-                            .clicked()
-                        {
-                            confirm = true;
-                        }
-                        if ui
-                            .add_sized([200.0, 38.0], egui::Button::new("Keep sale"))
-                            .clicked()
-                        {
-                            cancel = true;
-                        }
-                    });
-                });
-            if confirm {
-                self.confirm_void();
-            } else if cancel {
+            if modal_escape_pressed(ctx) {
                 self.void_open = false;
+            } else {
+                // Enter is deliberately not bound here: voiding is
+                // destructive and requires an explicit click/reason.
+                let resp = egui::Window::new("Void this sale?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(440.0);
+                        ui.label(format!(
+                            "{} lines will be cleared. Pick or type a reason — void is never one accidental keypress.",
+                            self.cart.len()
+                        ));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in &presets {
+                                let selected = &self.void_reason == preset;
+                                if ui.selectable_label(selected, preset).clicked() {
+                                    self.void_reason = preset.clone();
+                                }
+                            }
+                        });
+                        ui.add_sized(
+                            [440.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.void_reason)
+                                .hint_text("Reason (required)"),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    [200.0, 38.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("Void sale").color(theme.on_accent),
+                                    )
+                                    .fill(theme.error),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui
+                                .add_sized([200.0, 38.0], egui::Button::new("Keep sale"))
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+                lock_modal_layer(ctx, resp);
+                if confirm {
+                    self.confirm_void();
+                } else if cancel {
+                    self.void_open = false;
+                }
             }
         }
         if let Some(doc) = self.doc_view.clone() {
             let mut close = false;
             let mut print = false;
             let mut save = false;
-            egui::Window::new(&doc.title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(720.0);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .max_height(520.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&doc.text)
-                                    .font(egui::FontId::new(13.5, egui::FontFamily::Monospace))
-                                    .color(theme.ink),
-                            );
-                        });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_sized(
-                                [200.0, 38.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Print").color(theme.on_accent),
-                                )
-                                .fill(theme.accent),
-                            )
-                            .clicked()
-                        {
-                            print = true;
-                        }
-                        if ui
-                            .add_sized([200.0, 38.0], egui::Button::new("Save .txt"))
-                            .clicked()
-                        {
-                            save = true;
-                        }
-                        if ui
-                            .add_sized([200.0, 38.0], egui::Button::new("Close"))
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    });
-                });
-            if print {
-                use std::io::Write;
-                let result = std::process::Command::new("lp")
-                    .arg("-t")
-                    .arg(&doc.title)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .and_then(|mut child| {
-                        if let Some(stdin) = child.stdin.as_mut() {
-                            let _ = stdin.write_all(doc.text.as_bytes());
-                        }
-                        child.wait_with_output()
-                    });
-                self.status_msg = Some(match result {
-                    Ok(out) if out.status.success() => {
-                        (false, format!("Sent {} to the system printer.", doc.title))
-                    }
-                    Ok(out) => (
-                        true,
-                        format!(
-                            "Print failed: {} — use Save .txt.",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ),
-                    ),
-                    Err(_) => (
-                        true,
-                        "No system printer command (lp) available — use Save .txt.".into(),
-                    ),
-                });
-            }
-            if save {
-                let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                    .join("Downloads");
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(format!("{}.txt", doc.file_stem));
-                self.status_msg = Some(match std::fs::write(&path, &doc.text) {
-                    Ok(()) => (false, format!("Saved {}", path.display())),
-                    Err(e) => (true, format!("Save failed: {e}")),
-                });
-            }
-            if close {
+            if modal_escape_pressed(ctx) || modal_enter_pressed(ctx) {
                 self.doc_view = None;
+            } else {
+                let resp = egui::Window::new(&doc.title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(720.0);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(520.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&doc.text)
+                                        .font(egui::FontId::new(13.5, egui::FontFamily::Monospace))
+                                        .color(theme.ink),
+                                );
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    [200.0, 38.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("Print").color(theme.on_accent),
+                                    )
+                                    .fill(theme.accent),
+                                )
+                                .clicked()
+                            {
+                                print = true;
+                            }
+                            if ui
+                                .add_sized([200.0, 38.0], egui::Button::new("Save .txt"))
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if ui
+                                .add_sized([200.0, 38.0], egui::Button::new("Close"))
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                lock_modal_layer(ctx, resp);
+                if print {
+                    use std::io::Write;
+                    let result = std::process::Command::new("lp")
+                        .arg("-t")
+                        .arg(&doc.title)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .and_then(|mut child| {
+                            if let Some(stdin) = child.stdin.as_mut() {
+                                let _ = stdin.write_all(doc.text.as_bytes());
+                            }
+                            child.wait_with_output()
+                        });
+                    self.status_msg = Some(match result {
+                        Ok(out) if out.status.success() => {
+                            (false, format!("Sent {} to the system printer.", doc.title))
+                        }
+                        Ok(out) => (
+                            true,
+                            format!(
+                                "Print failed: {} — use Save .txt.",
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            ),
+                        ),
+                        Err(_) => (
+                            true,
+                            "No system printer command (lp) available — use Save .txt.".into(),
+                        ),
+                    });
+                }
+                if save {
+                    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                        .join("Downloads");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("{}.txt", doc.file_stem));
+                    self.status_msg = Some(match std::fs::write(&path, &doc.text) {
+                        Ok(()) => (false, format!("Saved {}", path.display())),
+                        Err(e) => (true, format!("Save failed: {e}")),
+                    });
+                }
+                if close {
+                    self.doc_view = None;
+                }
             }
         }
     }
@@ -273,10 +305,14 @@ impl App {
     pub(crate) fn slice10_modals(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         if self.deposit_open {
-            let (_, _, _, total) = self.totals();
-            let mut take = false;
-            let mut cancel = false;
-            egui::Window::new("F11 Deposit — layaway")
+            if modal_escape_pressed(ctx) {
+                self.deposit_open = false;
+            } else {
+                let enter_take = modal_enter_pressed(ctx);
+                let (_, _, _, total) = self.totals();
+                let mut take = false;
+                let mut cancel = false;
+                let resp = egui::Window::new("F11 Deposit — layaway")
                 .collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
@@ -321,16 +357,23 @@ impl App {
                         }
                     });
                 });
-            if take {
-                self.take_deposit();
-            } else if cancel {
-                self.deposit_open = false;
+                lock_modal_layer(ctx, resp);
+                if take || enter_take {
+                    self.take_deposit();
+                } else if cancel {
+                    self.deposit_open = false;
+                }
             }
         }
         if self.override_open {
-            let mut verify = false;
-            let mut cancel = false;
-            egui::Window::new("Manager override PIN")
+            if modal_escape_pressed(ctx) {
+                self.override_open = false;
+                self.override_pin.clear();
+            } else {
+                let enter_approve = modal_enter_pressed(ctx);
+                let mut verify = false;
+                let mut cancel = false;
+                let resp = egui::Window::new("Manager override PIN")
                 .collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
@@ -368,11 +411,13 @@ impl App {
                         }
                     });
                 });
-            if verify {
-                self.verify_override();
-            } else if cancel {
-                self.override_open = false;
-                self.override_pin.clear();
+                lock_modal_layer(ctx, resp);
+                if verify || enter_approve {
+                    self.verify_override();
+                } else if cancel {
+                    self.override_open = false;
+                    self.override_pin.clear();
+                }
             }
         }
     }
@@ -381,9 +426,14 @@ impl App {
     pub(crate) fn slice11_modals(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         if let Some(row) = self.layaway_pay.clone() {
-            let mut take = false;
-            let mut cancel = false;
-            egui::Window::new(format!("Layaway payment — {}", row.doc))
+            if modal_escape_pressed(ctx) {
+                self.layaway_pay = None;
+                self.layaway_pay_error = None;
+            } else {
+                let enter_take = modal_enter_pressed(ctx);
+                let mut take = false;
+                let mut cancel = false;
+                let resp = egui::Window::new(format!("Layaway payment — {}", row.doc))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -485,68 +535,79 @@ impl App {
                         }
                     });
                 });
-            if take {
-                self.take_layaway_payment();
-            } else if cancel {
-                self.layaway_pay = None;
-                self.layaway_pay_error = None;
+                lock_modal_layer(ctx, resp);
+                if take || enter_take {
+                    self.take_layaway_payment();
+                } else if cancel {
+                    self.layaway_pay = None;
+                    self.layaway_pay_error = None;
+                }
             }
         }
 
         if self.crm_note_open {
-            let mut save = false;
-            let mut skip = false;
-            let who = self
-                .last_txn
-                .as_ref()
-                .map(|t| format!("{} ({})", t.customer_name, t.doc))
-                .unwrap_or_else(|| "this customer".into());
-            egui::Window::new("Customer note?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(format!(
-                        "Anything to remember for {who}? Saved to contact activity."
-                    ));
-                    ui.add_sized(
-                        [440.0, 34.0],
-                        egui::TextEdit::singleline(&mut self.crm_note_text)
-                            .hint_text("e.g. colour-room: Cloud White OC-130, eggshell"),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_sized(
-                                [200.0, 38.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Save note").color(theme.on_accent),
-                                )
-                                .fill(theme.accent),
-                            )
-                            .clicked()
-                        {
-                            save = true;
-                        }
-                        if ui
-                            .add_sized([200.0, 38.0], egui::Button::new("Skip"))
-                            .clicked()
-                        {
-                            skip = true;
-                        }
-                    });
-                });
-            if save {
-                self.save_crm_note();
-            }
-            if skip {
+            if modal_escape_pressed(ctx) {
                 self.crm_note_open = false;
                 self.crm_note_text.clear();
+            } else {
+                let enter_save = modal_enter_pressed(ctx);
+                let mut save = false;
+                let mut skip = false;
+                let who = self
+                    .last_txn
+                    .as_ref()
+                    .map(|t| format!("{} ({})", t.customer_name, t.doc))
+                    .unwrap_or_else(|| "this customer".into());
+                let resp = egui::Window::new("Customer note?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(440.0);
+                        ui.label(format!(
+                            "Anything to remember for {who}? Saved to contact activity."
+                        ));
+                        ui.add_sized(
+                            [440.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.crm_note_text)
+                                .hint_text("e.g. colour-room: Cloud White OC-130, eggshell"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    [200.0, 38.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("Save note").color(theme.on_accent),
+                                    )
+                                    .fill(theme.accent),
+                                )
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if ui
+                                .add_sized([200.0, 38.0], egui::Button::new("Skip"))
+                                .clicked()
+                            {
+                                skip = true;
+                            }
+                        });
+                    });
+                lock_modal_layer(ctx, resp);
+                if save || enter_save {
+                    self.save_crm_note();
+                }
+                if skip {
+                    self.crm_note_open = false;
+                    self.crm_note_text.clear();
+                }
             }
         }
         if self.help_open {
+            let esc = modal_escape_pressed(ctx);
             let mut open = true;
-            egui::Window::new("Help — F1")
+            if !esc {
+                let resp = egui::Window::new("Help — F1")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
@@ -611,7 +672,9 @@ impl App {
                         .color(theme.muted),
                     );
                 });
-            if !open {
+                lock_modal_layer(ctx, resp);
+            }
+            if !open || esc {
                 self.help_open = false;
             }
         }
@@ -623,10 +686,14 @@ impl App {
     pub(crate) fn slice20_modals(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         if self.misc_open {
-            let mut add = false;
-            let mut cancel = false;
-            let misc_sku = self.misc_product().map(|i| self.products[i].sku.clone());
-            egui::Window::new("F3 Misc — miscellaneous line")
+            if modal_escape_pressed(ctx) {
+                self.misc_open = false;
+            } else {
+                let enter_add = modal_enter_pressed(ctx);
+                let mut add = false;
+                let mut cancel = false;
+                let misc_sku = self.misc_product().map(|i| self.products[i].sku.clone());
+                let resp = egui::Window::new("F3 Misc — miscellaneous line")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -715,50 +782,55 @@ impl App {
                         }
                     });
                 });
-            if add {
-                self.add_misc_line();
-            } else if cancel {
-                self.misc_open = false;
+                lock_modal_layer(ctx, resp);
+                if add || (enter_add && misc_sku.is_some()) {
+                    self.add_misc_line();
+                } else if cancel {
+                    self.misc_open = false;
+                }
             }
         }
 
         if self.map_open {
-            let mut close = false;
-            let mut copy: Option<String> = None;
-            let mut open_maps: Option<String> = None;
-            // (heading, address) rows from real records only.
-            let mut rows: Vec<(String, String)> = Vec::new();
-            let cust = self
-                .till_customer
-                .and_then(|i| self.customers.get(i))
-                .cloned();
-            if let Some(c) = &cust {
-                let billing =
-                    join_address(&[&c.address, &c.address2, &c.city, &c.province, &c.postal]);
-                rows.push((format!("Customer — {} ({})", c.name, c.account), billing));
-                let ship = join_address(&[
-                    &c.ship_name,
-                    &c.ship_address,
-                    &c.ship_address2,
-                    &c.ship_city,
-                    &c.ship_province,
-                    &c.ship_postal,
-                ]);
-                if !ship.is_empty() || !c.ship_instructions.trim().is_empty() {
-                    let mut text = ship;
-                    if !c.ship_phone.trim().is_empty() {
-                        text = format!("{text} · {}", c.ship_phone.trim());
+            if modal_escape_pressed(ctx) || modal_enter_pressed(ctx) {
+                self.map_open = false;
+            } else {
+                let mut close = false;
+                let mut copy: Option<String> = None;
+                let mut open_maps: Option<String> = None;
+                // (heading, address) rows from real records only.
+                let mut rows: Vec<(String, String)> = Vec::new();
+                let cust = self
+                    .till_customer
+                    .and_then(|i| self.customers.get(i))
+                    .cloned();
+                if let Some(c) = &cust {
+                    let billing =
+                        join_address(&[&c.address, &c.address2, &c.city, &c.province, &c.postal]);
+                    rows.push((format!("Customer — {} ({})", c.name, c.account), billing));
+                    let ship = join_address(&[
+                        &c.ship_name,
+                        &c.ship_address,
+                        &c.ship_address2,
+                        &c.ship_city,
+                        &c.ship_province,
+                        &c.ship_postal,
+                    ]);
+                    if !ship.is_empty() || !c.ship_instructions.trim().is_empty() {
+                        let mut text = ship;
+                        if !c.ship_phone.trim().is_empty() {
+                            text = format!("{text} · {}", c.ship_phone.trim());
+                        }
+                        if !c.ship_instructions.trim().is_empty() {
+                            text = format!("{text} · {}", c.ship_instructions.trim());
+                        }
+                        rows.push(("Saved ship-to".to_string(), text));
                     }
-                    if !c.ship_instructions.trim().is_empty() {
-                        text = format!("{text} · {}", c.ship_instructions.trim());
+                    for (label, addr) in &self.map_job_rows {
+                        rows.push((format!("Job {label}"), addr.clone()));
                     }
-                    rows.push(("Saved ship-to".to_string(), text));
                 }
-                for (label, addr) in &self.map_job_rows {
-                    rows.push((format!("Job {label}"), addr.clone()));
-                }
-            }
-            egui::Window::new("F10 Map — addresses")
+                let resp = egui::Window::new("F10 Map — addresses")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -822,29 +894,31 @@ impl App {
                         }
                     });
                 });
-            if let Some(addr) = copy {
-                ctx.copy_text(addr.clone());
-                self.status_msg = Some((false, format!("Address copied: {addr}")));
-            }
-            if let Some(addr) = open_maps {
-                let url = format!(
-                    "https://www.google.com/maps/search/?api=1&query={}",
-                    crate::screens::price_ops::url_encode(&addr)
-                );
-                match std::process::Command::new("xdg-open").arg(&url).spawn() {
-                    Ok(_) => {
-                        self.status_msg = Some((false, format!("Opening maps for: {addr}")));
-                    }
-                    Err(e) => {
-                        self.status_msg = Some((
-                            true,
-                            format!("Could not open maps ({e}) — copy the address instead."),
-                        ));
+                lock_modal_layer(ctx, resp);
+                if let Some(addr) = copy {
+                    ctx.copy_text(addr.clone());
+                    self.status_msg = Some((false, format!("Address copied: {addr}")));
+                }
+                if let Some(addr) = open_maps {
+                    let url = format!(
+                        "https://www.google.com/maps/search/?api=1&query={}",
+                        crate::screens::price_ops::url_encode(&addr)
+                    );
+                    match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                        Ok(_) => {
+                            self.status_msg = Some((false, format!("Opening maps for: {addr}")));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((
+                                true,
+                                format!("Could not open maps ({e}) — copy the address instead."),
+                            ));
+                        }
                     }
                 }
-            }
-            if close {
-                self.map_open = false;
+                if close {
+                    self.map_open = false;
+                }
             }
         }
     }
@@ -923,13 +997,18 @@ impl App {
         if !self.disc_open {
             return;
         }
+        if modal_escape_pressed(ctx) {
+            self.disc_open = false;
+            return;
+        }
+        let enter_apply = modal_enter_pressed(ctx);
         let sel = self
             .selected_line
             .and_then(|i| self.cart.get(i).map(|l| (i, l.clone())));
         let mut apply = false;
         let mut cancel = false;
         let mut remove = false;
-        egui::Window::new("Line discount / price override")
+        let resp = egui::Window::new("Line discount / price override")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1061,7 +1140,8 @@ impl App {
                     }
                 });
             });
-        if apply {
+        lock_modal_layer(ctx, resp);
+        if apply || enter_apply {
             self.apply_discount();
         } else if remove {
             if let Some((idx, _)) = sel {
@@ -1110,8 +1190,9 @@ impl App {
             }
         }
 
-        // Esc cancels back to the ticket untouched.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // Esc cancels back to the ticket untouched. Combo popups get
+        // Esc first so picking a split-tender kind works normally.
+        if modal_escape_pressed(ctx) {
             self.tender_open = false;
             self.tender_focus_pending = false;
             return;
@@ -1165,7 +1246,10 @@ impl App {
             &self.cash_text,
             total,
         );
-        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        // Enter confirms when the current tender is valid, unless a
+        // non-text widget (button/combo) owns focus — then Enter
+        // activates that focused control instead.
+        let enter = modal_enter_pressed(ctx);
         if enter && pre_validation.is_ok() && self.complete_sale() {
             self.tender_open = false;
             self.tender_focus_pending = false;
@@ -1180,7 +1264,7 @@ impl App {
         let mut complete_clicked = false;
         let mut cancel_clicked = false;
 
-        egui::Window::new("Complete Sale")
+        let resp = egui::Window::new("Complete Sale")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1477,6 +1561,7 @@ impl App {
                     }
                 });
             });
+        lock_modal_layer(ctx, resp);
 
         if let Some(k) = pick_kind {
             self.tender_kind = k;

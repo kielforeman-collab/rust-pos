@@ -102,7 +102,7 @@ Pricing, Tint MCP, Data/backup, Appearance, About) replacing
 the "More sections" placeholder, wired to the real edge admin
 endpoints: users list/create/edit/deactivate/counter-PIN/revoke
 sessions (hashes never shown), hardware printer/terminal config
-save + diagnostics (no test-print endpoint exists — labelled),
+save + diagnostics + labelled test print (honest printed/error),
 price levels from the backend + pricing-rule edit (level
 percentages are GET-only — labelled), backups + back-up-now +
 staged restore behind a confirm (applies on restart, never
@@ -206,7 +206,7 @@ labelling. Still blocked/labelled, not faked: day-end
 cash + GL (Kiel screenshots), integrated payments / CCP
 submit / EDI transport / autopay / gift-card ledger
 (credentials/decisions), BC EHF rates unverified.
-Slice 24 (v0.26.0, draft slice — not merged): Tender moves into a
+Slice 24 (v0.26.0): Tender moves into a
 Complete Sale / F4 modal on a Sale (Amount Owing, Select Tender,
 Amount Tendered) instead of a permanent right pane — C Cash,
 V Visa, M Mastercard, A Amex, D Debit, E Interac e-Transfer,
@@ -224,3 +224,13 @@ only the main sale list scrolls. Keyboard-only sale: F2 search →
 type code + Enter adds the top match → Tab through fields → F4 →
 letter + Enter. Ticket draft version bumps 1→2 (v1 0 Cash / 1
 Card→Visa / 2 Charge→On Account maps on load).
+
+Slice 25 (v0.27.0, draft slice — not merged): Till customer strip
+wraps below ~1150px so Salesperson never clips; keyboard audit of
+the rest of the screens (Esc/Enter in modals, Tab locked to modal
+layer, F-keys gated behind modals/text fields);
+Settings > Hardware gains a labelled test print
+(POST /pos/hardware/test-print, honest printed/error status, never
+a fake success); editing a price level's unscoped pct_off_list
+matrix rule now syncs back to the level fraction (scoped rules do
+not); parked draft.rs unit tests integrated against draft v2.
