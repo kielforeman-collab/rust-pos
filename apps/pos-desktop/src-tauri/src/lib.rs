@@ -1970,6 +1970,9 @@ mod tests {
                 oz: Decimal::from_str("1.5").unwrap(),
                 shots: 0,
             }],
+            external_formula_ref: None,
+            tint_system: None,
+            shots_per_fl_oz: None,
         };
         assert!(app.create_tint_formula(bad_formula).await.is_err());
     }

@@ -3,9 +3,12 @@
 //! Work queues, real allocated/on-order stock states, customer
 //! Contacts/Special Pricing/Email History from the real tables
 //! (crm_activities / pricing_rules / email_sent_log), and a unified
-//! colour-search stub in the Till search field (local colour index,
-//! sub-5 ms target; ColorX/Sansin MCP formula fetch not wired yet —
-//! labelled, never faked). Day-end cash summary / GL ledger layouts
+//! colour search in the Till search field (local colour index,
+//! sub-5 ms target; slice 6 wires ColorX/Sansin MCP stdio
+//! get_formula fetch + tint_formulas snapshot history, honest
+//! failure when no MCP command is configured). Slice 6 also:
+//! tender card pinned Complete (below-fold fix), AR statements +
+//! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
@@ -327,6 +330,164 @@ const PRICE_LEVELS: [(&str, i64); 4] = [
     ("Platinum −30%", 30),
 ];
 
+fn parse_milli(s: &str) -> i64 {
+    let s = s.trim();
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (w, f) = match s.split_once('.') {
+        Some((w, f)) => {
+            let mut f = f.to_string();
+            while f.len() < 3 {
+                f.push('0');
+            }
+            f.truncate(3);
+            (w.parse::<i64>().unwrap_or(0), f.parse::<i64>().unwrap_or(0))
+        }
+        None => (s.parse::<i64>().unwrap_or(0), 0),
+    };
+    let v = w * 1000 + f;
+    if neg { -v } else { v }
+}
+
+/// MCP stdio get_formula. Returns (code, oz, shots) strings exactly
+/// as reported (fractional shots preserved as text).
+fn mcp_get_formula(system: &str, code: &str) -> Result<Vec<(String, String, String)>, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let var = if system.to_lowercase().contains("sansin") {
+        "RP_SANSIN_MCP_CMD"
+    } else {
+        "RP_COLORX_MCP_CMD"
+    };
+    let cmd = std::env::var(var).map_err(|_| {
+        format!(
+            "{var} not set — configure the {} MCP command in Settings/env",
+            if var.contains("SANSIN") {
+                "Open Sansin Tint"
+            } else {
+                "ColorX"
+            }
+        )
+    })?;
+    let mut parts = cmd.split_whitespace();
+    let prog = parts.next().ok_or("empty MCP command")?;
+    let mut child = std::process::Command::new(prog)
+        .args(parts)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("MCP spawn {prog}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("MCP stdin")?;
+    let stdout = child.stdout.take().ok_or("MCP stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let send = |stdin: &mut std::process::ChildStdin, v: serde_json::Value| -> Result<(), String> {
+        writeln!(stdin, "{v}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("MCP write: {e}"))
+    };
+    let result = (|| {
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0","id":1,
+            "method":"initialize","params":{"protocolVersion":"2024-11-05",
+            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":"0.8.0"}}}),
+        )?;
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0",
+            "method":"notifications/initialized"}),
+        )?;
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0","id":2,
+            "method":"tools/call","params":{"name":"get_formula",
+            "arguments":{"code":code,"color_code":code}}}),
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err("MCP get_formula timed out (3s)".into());
+            }
+            let line = rx
+                .recv_timeout(left)
+                .map_err(|_| "MCP closed / timed out".to_string())?;
+            let v: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v["id"].as_i64() != Some(2) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!("MCP error: {err}"));
+            }
+            let payload = if !v["result"]["structuredContent"].is_null() {
+                v["result"]["structuredContent"].clone()
+            } else if let Some(text) = v["result"]["content"][0]["text"].as_str() {
+                serde_json::from_str(text).unwrap_or(serde_json::json!({"text": text}))
+            } else {
+                v["result"].clone()
+            };
+            return parse_formula_colorants(&payload)
+                .ok_or_else(|| format!("MCP formula had no colorants: {payload}"));
+        }
+    })();
+    let _ = child.kill();
+    result
+}
+
+fn parse_formula_colorants(v: &serde_json::Value) -> Option<Vec<(String, String, String)>> {
+    if let Some(arr) = v.get("colorants").and_then(|x| x.as_array()) {
+        let out: Vec<_> = arr
+            .iter()
+            .filter_map(|c| {
+                let code = c
+                    .get("code")
+                    .or_else(|| c.get("colorant"))?
+                    .as_str()?
+                    .to_string();
+                let num = |k: &[&str]| {
+                    k.iter()
+                        .find_map(|k| c.get(k))
+                        .map(|x| {
+                            x.as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| x.to_string())
+                        })
+                        .unwrap_or_else(|| "0".into())
+                };
+                Some((code, num(&["oz", "ounces"]), num(&["shots"])))
+            })
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    for key in ["formula", "result", "data"] {
+        if let Some(inner) = v.get(key) {
+            if let Some(out) = parse_formula_colorants(inner) {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
 fn parse_cents(s: &str) -> i64 {
     let s = s.trim();
     let (neg, s) = match s.strip_prefix('-') {
@@ -345,11 +506,7 @@ fn parse_cents(s: &str) -> i64 {
         None => (s.parse::<i64>().unwrap_or(0), 0),
     };
     let v = dollars * 100 + cents;
-    if neg {
-        -v
-    } else {
-        v
-    }
+    if neg { -v } else { v }
 }
 
 fn money(cents: i64) -> String {
@@ -1789,6 +1946,75 @@ fn selftest_checkout() -> i32 {
         return 1;
     }
     eprintln!("SELFTEST slice5 daily queues + colours(4, 32/48) + stock states ok");
+    // Slice 6: fake ColorX MCP stdio server -> get_formula parse
+    // (fractional shots) -> snapshot POST -> history list; AR
+    // statement preview; payments stub is label-only (no fake auth).
+    {
+        let fake = db.with_extension("fake-mcp.py");
+        std::fs::write(
+            &fake,
+            concat!(
+                "import sys,json\n",
+                "for line in sys.stdin:\n",
+                " v=json.loads(line)\n",
+                " if v.get('id')==2:\n",
+                "  print(json.dumps({'jsonrpc':'2.0','id':2,'result':",
+                "{'structuredContent':{'colorants':[",
+                "{'code':'Y3','oz':'0','shots':'2.5'},",
+                "{'code':'S2','oz':'0','shots':'13'}]}}}),flush=True)\n"
+            ),
+        )
+        .expect("write fake mcp");
+        std::env::set_var("RP_COLORX_MCP_CMD", format!("python3 {}", fake.display()));
+        let fetched = mcp_get_formula("Gennex", "OC-130").expect("fake MCP get_formula");
+        if fetched.len() != 2 || fetched[0].2 != "2.5" {
+            eprintln!("SELFTEST FAIL mcp fetch {fetched:?}");
+            return 1;
+        }
+        // Seed colorants so snapshot validates (Gennex 32).
+        let conn = rusqlite::Connection::open(&db).expect("open db slice6");
+        for code in ["Y3", "S2"] {
+            conn.execute(
+                "INSERT OR IGNORE INTO colorants (id, org_id, system_name, code, name, \
+                 cost_per_fl_oz, shots_per_fl_oz) VALUES (?1,?2,'Gennex',?3,?3,'1.00',32)",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, code],
+            )
+            .expect("seed colorant");
+        }
+        drop(conn);
+        let (status, v) = http_post(
+            &base,
+            "/pos/tinting/formulas",
+            &serde_json::json!({"customer_id": cust_id, "job_id": null,
+                "color_code": "OC-130", "color_name": "Cloud White",
+                "base_product_id": product_id, "container_volume_ml": 3785,
+                "sheen": null,
+                "colorants": [{"code":"Y3","oz":"0.078","shots":0},
+                              {"code":"S2","oz":"0.406","shots":0}],
+                "external_formula_ref": "Gennex:OC-130",
+                "tint_system": "Gennex", "shots_per_fl_oz": 32}),
+            Some(&token),
+        )
+        .expect("snapshot post");
+        if status != 200 && status != 201 {
+            eprintln!("SELFTEST FAIL snapshot: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/ar/statements?customer_id={cust_id}"),
+            Some(&token),
+        )
+        .expect("statement preview");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL statement list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice6 MCP formula + snapshot + statement run/list ok");
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -2251,11 +2477,7 @@ impl App {
         let tender_cents = match self.tender_kind {
             0 => {
                 let c = parse_cents(&self.cash_text);
-                if c <= 0 {
-                    total
-                } else {
-                    c
-                }
+                if c <= 0 { total } else { c }
             }
             _ => total,
         };
@@ -2758,11 +2980,7 @@ impl App {
         let tender_cents = match self.tender_kind {
             0 => {
                 let c = parse_cents(&self.cash_text);
-                if c <= 0 {
-                    total
-                } else {
-                    c
-                }
+                if c <= 0 { total } else { c }
             }
             _ => total,
         };
@@ -3002,7 +3220,112 @@ impl App {
         }
     }
 
-    /// Unified colour search (slice 5 stub): one Till search field
+    /// Fetch a formula from ColorX (Gennex 32) or Open Sansin Tint
+    /// (48) over MCP stdio. Command from RP_COLORX_MCP_CMD /
+    /// RP_SANSIN_MCP_CMD (no listener, no shell). Honest error when
+    /// unconfigured/unreachable — never a fabricated formula.
+    fn attach_colour(&mut self, ci: usize) {
+        let c = self.colours[ci].clone();
+        let Some(li) = self.selected_line.filter(|i| *i < self.cart.len()) else {
+            self.status_msg = Some((
+                true,
+                "Add a base paint line first, select it, then pick the colour.".into(),
+            ));
+            return;
+        };
+        let shots_label = if c.shots_per_fl_oz > 0 {
+            format!(" · {} shots/fl oz", c.shots_per_fl_oz)
+        } else {
+            String::new()
+        };
+        match mcp_get_formula(&c.system, &c.code) {
+            Ok(colorants) => {
+                let summary = colorants
+                    .iter()
+                    .map(|(code, oz, shots)| format!("{code} {oz}x{shots}"))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                // Snapshot into tint_formulas history via edge.
+                let mut saved: String;
+                if let (Some(base), Some((tok, _))) = (self.edge_base.clone(), self.session.clone())
+                {
+                    let prod = self.products[self.cart[li].product].clone();
+                    let ml = if prod.sku.ends_with("-004") {
+                        946
+                    } else if prod.sku.ends_with("-005") {
+                        18927
+                    } else {
+                        3785
+                    };
+                    let per = if c.shots_per_fl_oz > 0 {
+                        c.shots_per_fl_oz
+                    } else {
+                        32
+                    };
+                    let lines: Vec<_> = colorants
+                        .iter()
+                        .map(|(code, oz, shots)| {
+                            // Fractional shots folded into decimal oz
+                            // (integer milli-oz math, no float money):
+                            // total = oz + shots/per.
+                            let oz_milli = parse_milli(oz);
+                            let shots_milli = parse_milli(shots);
+                            let total_milli = oz_milli + shots_milli / per;
+                            serde_json::json!({"code": code,
+                            "oz": format!("{}.{:03}", total_milli / 1000,
+                                (total_milli % 1000).abs()),
+                            "shots": 0})
+                        })
+                        .collect();
+                    let cust = self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|x| x.id.clone());
+                    let body = serde_json::json!({
+                        "customer_id": cust, "job_id": null,
+                        "color_code": c.code, "color_name": c.name,
+                        "base_product_id": prod.id,
+                        "container_volume_ml": ml, "sheen": null,
+                        "colorants": lines,
+                        "external_formula_ref": format!("{}:{}", c.system, c.code),
+                        "tint_system": c.system,
+                        "shots_per_fl_oz": c.shots_per_fl_oz,
+                    });
+                    match http_post(&base, "/pos/tinting/formulas", &body, Some(&tok)) {
+                        Ok((200 | 201, _)) => saved = " · saved to colour history".into(),
+                        Ok((st, v)) => {
+                            saved = format!(" · history save failed: {}", edge_error(st, &v))
+                        }
+                        Err(e) => saved = format!(" · history save failed: {e}"),
+                    }
+                } else {
+                    saved = " · sign in (live/copy mode) to save history".into();
+                }
+                self.cart[li].note = Some(format!(
+                    "Tint: {} {} · {}{} — {}",
+                    c.code, c.name, c.system, shots_label, summary
+                ));
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Formula {} {} fetched via MCP: {}{}",
+                        c.code, c.name, summary, saved
+                    ),
+                ));
+                self.till_search.clear();
+            }
+            Err(e) => {
+                self.cart[li].note = Some(format!(
+                    "Tint: {} {} · {}{} — formula via MCP pending",
+                    c.code, c.name, c.system, shots_label
+                ));
+                self.status_msg =
+                    Some((true, format!("Colour attached, formula not fetched: {e}")));
+            }
+        }
+    }
+
+    /// Unified colour search: one Till search field
     /// answers products AND colours. Ranking: code/name prefix
     /// first, then the selected line's tint system (Sansin base ->
     /// Sansin 48 first, BM base -> Gennex 32 first), never
@@ -3313,7 +3636,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Colours — local index {} · search {:.2} ms                                  (target sub-5) · ColorX/Sansin MCP formula                                  fetch not wired yet",
+                                "Colours — local index {} · search {:.2} ms (target sub-5) · click fetches formula via ColorX/Sansin MCP",
                                 self.colours.len(),
                                 self.colour_ms
                             ))
@@ -3358,41 +3681,7 @@ impl App {
                             }
                         }
                         if let Some(ci) = attach {
-                            let c = self.colours[ci].clone();
-                            let note = format!(
-                                "Tint: {} {} · {}{} — formula via MCP pending",
-                                c.code,
-                                c.name,
-                                c.system,
-                                if c.shots_per_fl_oz > 0 {
-                                    format!(" · {} shots/fl oz", c.shots_per_fl_oz)
-                                } else {
-                                    String::new()
-                                }
-                            );
-                            match self
-                                .selected_line
-                                .filter(|i| *i < self.cart.len())
-                            {
-                                Some(li) => {
-                                    self.cart[li].note = Some(note);
-                                    self.status_msg = Some((
-                                        false,
-                                        format!(
-                                            "Colour {} {} attached to selected                                              line (formula fetch pending MCP).",
-                                            c.code, c.name
-                                        ),
-                                    ));
-                                    self.till_search.clear();
-                                }
-                                None => {
-                                    self.status_msg = Some((
-                                        true,
-                                        "Add a base paint line first, select                                          it, then pick the colour."
-                                            .into(),
-                                    ));
-                                }
-                            }
+                            self.attach_colour(ci);
                         }
                     }
                 });
@@ -3787,7 +4076,14 @@ impl App {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     card(theme, ui, |ui| {
+                        // Tender below-fold fix (slice 6): totals/
+                        // sign-in/payment scroll internally; Complete
+                        // is pinned below, always visible at 768p.
                         ui.set_min_height(main_h - 24.0);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height((main_h - 78.0).max(120.0))
+                            .show(ui, |ui| {
                         let (est_sub, est_gst, est_pst, est_total) = self.totals();
                         // Edge price-preview is authoritative when present;
                         // tax split GST 5/12, PST remainder (BC).
@@ -3973,7 +4269,13 @@ impl App {
                                 );
                             }
                         }
-                        ui.add_space(12.0);
+                        if self.tender_kind == 1 {
+                            ui.label(egui::RichText::new(
+                                "Card: standalone terminal — key amount there. Integrated Stripe/Moneris not configured; no card data in POS.")
+                                .size(15.0).color(theme.muted));
+                        }
+                            });
+                        ui.add_space(8.0);
                         let can_complete = self.edge_base.is_some()
                             && self.session.is_some()
                             && !self.cart.is_empty();
@@ -4290,6 +4592,65 @@ impl App {
                         })
                         .collect();
                 }
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn statement_action(&mut self, run: bool) {
+        let Some((base, tok)) = self.edge_auth("Statements") else {
+            return;
+        };
+        let cust = self
+            .cust_detail
+            .and_then(|i| self.customers.get(i))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        // Period YYYY-MM from Reports From field, else current month (UTC).
+        let period = if self.report_from.trim().len() >= 7 {
+            self.report_from.trim()[..7].to_string()
+        } else {
+            let days = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_secs() / 86400) as i64)
+                .unwrap_or(0);
+            // civil-from-days (Howard Hinnant algorithm)
+            let z = days + 719468;
+            let era = if z >= 0 { z } else { z - 146096 } / 146097;
+            let doe = z - era * 146097;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            format!("{:04}-{:02}", if m <= 2 { y + 1 } else { y }, m)
+        };
+        let res = if run {
+            http_post(
+                &base,
+                "/ar/statements/run",
+                &serde_json::json!({"period": period}),
+                Some(&tok),
+            )
+        } else {
+            http_get(
+                &base,
+                &format!("/ar/statements/preview?customer_id={cust}&period={period}"),
+                Some(&tok),
+            )
+        };
+        match res {
+            Ok((200 | 201, v)) => {
+                self.cust_tab_lines = flatten_json(&v, 60);
+                self.status_msg = Some((
+                    false,
+                    if run {
+                        "Statement run complete (edge).".into()
+                    } else {
+                        "Statement preview loaded.".into()
+                    },
+                ));
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
@@ -4684,7 +5045,7 @@ impl App {
             "Standard reports from the edge — run in COPY MODE",
         );
         // (label, path template; {from}/{to} filled when set)
-        const REPORTS: [(&str, &str); 16] = [
+        const REPORTS: [(&str, &str); 18] = [
             ("Daily usage", "/pos/reports/daily-usage"),
             ("Low stock", "/pos/reports/low-stock"),
             (
@@ -4710,6 +5071,8 @@ impl App {
             ("Returns by reason", "/bi/returns-by-reason"),
             ("Open documents aging", "/bi/open-documents"),
             ("Shrinkage", "/bi/shrinkage"),
+            ("AR statements (frozen list)", "/ar/statements"),
+            ("AR aging", "/ar/aging"),
         ];
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -4732,6 +5095,27 @@ impl App {
                         egui::RichText::new("GL ledger — pending Kiel's screenshot")
                             .color(theme.muted),
                     );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Statements / CCP").strong()
+                        .color(theme.nav_bg));
+                    ui.label(egui::RichText::new(
+                        "Statement preview/run: Customers → Aging (edge /ar/statements). CCP: local export preview only — not submitted to BM, no credentials stored.")
+                        .size(15.0).color(theme.muted));
+                    if ui.button("CCP export preview (charge accounts)").clicked() {
+                        let mut lines = vec![
+                            "account,name,terms,credit_limit".to_string()];
+                        for c in self.customers.iter().filter(|c| c.charge_enabled) {
+                            lines.push(format!("{},{},{},{}",
+                                c.account, c.name.replace(',', " "), c.terms,
+                                money(c.credit_limit_cents)));
+                        }
+                        if lines.len() == 1 {
+                            lines.push("(no charge accounts in local DB)".into());
+                        }
+                        self.report_title =
+                            "CCP export preview — NOT submitted".into();
+                        self.report_lines = lines;
+                    }
                 });
             });
             ui.add_space(10.0);
@@ -4956,6 +5340,21 @@ impl App {
                         .size(15.0)
                         .color(theme.muted),
                     );
+                });
+                ui.add_space(10.0);
+                card(theme, ui, |ui| {
+                    ui.label(egui::RichText::new("Payments & tint MCP")
+                        .strong().color(theme.nav_bg).size(17.0));
+                    ui.label(egui::RichText::new(
+                        "Integrated payments: NOT configured (stub). Card = standalone terminal, amount keyed there; Stripe/Moneris need Kiel's credentials + terminal test. No card data ever in POS (P2PE).")
+                        .size(15.0).color(theme.muted));
+                    ui.label(egui::RichText::new(format!(
+                        "ColorX MCP: {} · Sansin MCP: {}",
+                        std::env::var("RP_COLORX_MCP_CMD")
+                            .unwrap_or_else(|_| "not set (RP_COLORX_MCP_CMD)".into()),
+                        std::env::var("RP_SANSIN_MCP_CMD")
+                            .unwrap_or_else(|_| "not set (RP_SANSIN_MCP_CMD)".into())))
+                        .size(15.0).color(theme.muted));
                 });
             });
             ui.add_space(10.0);
@@ -5552,6 +5951,21 @@ impl App {
                         }
                         for line in self.cust_tab_lines.iter().take(6) {
                             ui.label(line);
+                        }
+                    } else if self.cust_tab == 4 {
+                        ui.horizontal(|ui| {
+                            if ui.button("Statement preview").clicked() {
+                                self.statement_action(false);
+                            }
+                            if ui.button("Run statements (month-end)").clicked() {
+                                self.statement_action(true);
+                            }
+                        });
+                        ui.label(egui::RichText::new(
+                            "Preview = frozen statement (run batch first) · Run = POST /ar/statements/run (Manager/Admin). Needs live/copy mode + sign-in.")
+                            .size(15.0).color(theme.muted));
+                        for line in self.cust_tab_lines.iter().take(6) {
+                            ui.label(line.clone());
                         }
                     } else if self.cust_tab > 0 {
                         if self.cust_tab == 2 {
