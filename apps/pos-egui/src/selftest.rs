@@ -1,0 +1,1678 @@
+//! Disposable-DB end-to-end selftest (--selftest-checkout).
+//! Slice 16 modular split step 7: moved verbatim from
+//! main.rs; never touches a real store DB.
+use crate::*;
+
+/// Users in the DB, read-only; `None` when unreadable/no table.
+/// First-run banner logic only — the edge setup-status is truth.
+pub(crate) fn db_user_count(path: &str) -> Option<i64> {
+    let conn = open_ro(path)?;
+    conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .ok()
+}
+/// Disposable-DB end-to-end checkout proof: fresh file, first-admin
+/// setup there (throwaway), one seeded product, cash sale through the
+/// same HTTP path the GUI uses. Never touches a real store DB.
+
+pub(crate) fn selftest_checkout() -> i32 {
+    let dir = std::env::temp_dir().join("rust-pos-egui-selftest");
+    let _ = std::fs::create_dir_all(&dir);
+    let db = dir.join("selftest.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    let store_id = "00000000-0000-0000-0000-00000000a000";
+    let org_id = "00000000-0000-0000-0000-00000000b000";
+    let base = match start_edge(&db.to_string_lossy(), store_id, org_id, "Selftest Store") {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("SELFTEST FAIL edge start: {e}");
+            return 1;
+        }
+    };
+    // Seed one product directly in the disposable DB.
+    let product_id = uuid::Uuid::now_v7().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open selftest db");
+        conn.execute(
+            "INSERT INTO products (id, org_id, sku, name, department_id, product_type, \
+             base_uom, list_price, standard_cost, avg_cost, tax_class_id, is_active) \
+             VALUES (?1, ?2, 'SELFTEST-1', 'Selftest Gallon', ?3, 'paint_base', 'gal', \
+             '100.0000', '50.0000', '50.0000', ?4, 1)",
+            rusqlite::params![
+                product_id,
+                org_id,
+                uuid::Uuid::now_v7().to_string(),
+                uuid::Uuid::now_v7().to_string()
+            ],
+        )
+        .expect("seed product");
+    }
+    let (status, setup) = http_post(
+        &base,
+        "/pos/auth/setup",
+        &serde_json::json!({
+            "email": "selftest@example.invalid",
+            "display_name": "Selftest",
+            "password": "selftest-throwaway-password",
+        }),
+        None,
+    )
+    .expect("setup request");
+    if status != 201 && status != 200 {
+        eprintln!("SELFTEST FAIL setup: {}", edge_error(status, &setup));
+        return 1;
+    }
+    let token = setup["token"].as_str().unwrap_or_default().to_string();
+    let input = rp_edge::SaleInput {
+        customer_id: None,
+        job_id: None,
+        price_level_id: None,
+        job_name: None,
+        salesperson_id: None,
+        lines: vec![rp_edge::SaleLineInput {
+            product_id: product_id.parse().unwrap(),
+            sku: "SELFTEST-1".into(),
+            description: "Selftest Gallon".into(),
+            qty: rust_decimal::Decimal::from(1),
+            uom: "gal".into(),
+            unit_price: rp_domain::Money::new(
+                rust_decimal::Decimal::new(10000, 2),
+                rp_domain::Currency::Cad,
+            ),
+            unit_cost: rp_domain::Money::new(
+                rust_decimal::Decimal::new(5000, 2),
+                rp_domain::Currency::Cad,
+            ),
+            list_unit_price: None,
+            manual_discount_pct: None,
+            prompt_answers: Vec::new(),
+        }],
+        tenders: vec![rp_edge::TenderInput {
+            kind: rp_edge::TenderKind::Cash,
+            amount: Some(rp_domain::Money::new(
+                rust_decimal::Decimal::new(12000, 2),
+                rp_domain::Currency::Cad,
+            )),
+            reference: None,
+        }],
+        po_number: None,
+        signature: None,
+        fulfilment_mode: None,
+        required_by: None,
+        ship_to: None,
+        discount_card_number: None,
+    };
+    let body = serde_json::to_value(&input).expect("serialize sale");
+    let (status, sale) =
+        http_post(&base, "/pos/transactions", &body, Some(&token)).expect("checkout request");
+    if status != 200 && status != 201 {
+        eprintln!("SELFTEST FAIL checkout: {}", edge_error(status, &sale));
+        return 1;
+    }
+    let doc = sale["doc_number"].as_str().unwrap_or("?").to_string();
+    let tx_id = sale["transaction_id"].as_str().unwrap_or("").to_string();
+    // Price-preview totals from edge.
+    let (status, prev) =
+        http_post(&base, "/pos/carts/price-preview", &body, Some(&token)).expect("preview request");
+    if status != 200 || money_cents(&prev["grand_total"]) != 11200 {
+        eprintln!("SELFTEST FAIL preview: {}", edge_error(status, &prev));
+        return 1;
+    }
+    // Hold park/list/resume.
+    let (status, hold) = http_post(&base, "/pos/holds", &body, Some(&token)).expect("hold request");
+    let hold_id = hold["hold_id"].as_str().unwrap_or("").to_string();
+    if (status != 200 && status != 201) || hold_id.is_empty() {
+        eprintln!("SELFTEST FAIL hold: {}", edge_error(status, &hold));
+        return 1;
+    }
+    let (status, holds) = http_get(&base, "/pos/holds", Some(&token)).expect("holds list");
+    if status != 200
+        || !holds["hold_ids"]
+            .as_array()
+            .map(|a| a.iter().any(|x| x.as_str() == Some(&hold_id)))
+            .unwrap_or(false)
+    {
+        eprintln!("SELFTEST FAIL holds list: {}", edge_error(status, &holds));
+        return 1;
+    }
+    let (status, resumed) = http_post(
+        &base,
+        &format!("/pos/holds/{hold_id}/resume"),
+        &serde_json::json!({}),
+        Some(&token),
+    )
+    .expect("resume request");
+    if status != 200 || resumed["lines"].as_array().map(|a| a.len()) != Some(1) {
+        eprintln!("SELFTEST FAIL resume: {}", edge_error(status, &resumed));
+        return 1;
+    }
+    // Quote.
+    let (status, quote) =
+        http_post(&base, "/pos/quotes", &body, Some(&token)).expect("quote request");
+    if (status != 200 && status != 201) || quote["transaction_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL quote: {}", edge_error(status, &quote));
+        return 1;
+    }
+    // Return lookup + process with seeded reason code.
+    let (status, found) = http_get(
+        &base,
+        &format!("/pos/transactions/search?q={doc}&doc_type=sale"),
+        Some(&token),
+    )
+    .expect("return search");
+    if status != 200 || found["rows"].as_array().map(|a| a.len()) != Some(1) {
+        eprintln!(
+            "SELFTEST FAIL return search: {}",
+            edge_error(status, &found)
+        );
+        return 1;
+    }
+    let (status, reasons) =
+        http_get(&base, "/pos/return-reason-codes", Some(&token)).expect("reasons");
+    let reason_id = reasons
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if status != 200 || reason_id.is_empty() {
+        eprintln!("SELFTEST FAIL reasons: {}", edge_error(status, &reasons));
+        return 1;
+    }
+    let (status, ret) = http_post(
+        &base,
+        &format!("/pos/transactions/{tx_id}/return"),
+        &serde_json::json!({"reason_code_id": reason_id,
+            "lines": [{"product_id": product_id, "qty": "1"}]}),
+        Some(&token),
+    )
+    .expect("return request");
+    if status != 200 && status != 201 {
+        eprintln!("SELFTEST FAIL return: {}", edge_error(status, &ret));
+        return 1;
+    }
+    // Customer create + job + PO create/receive (slice 3).
+    let (status, cust) = http_post(
+        &base,
+        "/pos/customers",
+        &serde_json::json!({"company_name":"Selftest Painters","customer_type":"contractor",
+            "email":"crew@example.invalid","payment_terms":"NET30"}),
+        Some(&token),
+    )
+    .expect("customer");
+    let cust_id = cust["id"].as_str().unwrap_or("").to_string();
+    if (status != 200 && status != 201) || cust_id.is_empty() {
+        eprintln!("SELFTEST FAIL customer: {}", edge_error(status, &cust));
+        return 1;
+    }
+    let (status, job) = http_post(
+        &base,
+        &format!("/pos/customers/{cust_id}/jobs"),
+        &serde_json::json!({"job_code":"JOB-1","job_name":"Selftest Site","is_active":true}),
+        Some(&token),
+    )
+    .expect("job");
+    if status != 200 && status != 201 {
+        eprintln!("SELFTEST FAIL job: {}", edge_error(status, &job));
+        return 1;
+    }
+    let (status, po) = http_post(
+        &base,
+        "/purchasing/orders",
+        &serde_json::json!({"vendor_id":"Benjamin Moore","lines":[
+            {"product_id":product_id,"qty":"2","uom":"gal","unit_cost":"50.00"}]}),
+        Some(&token),
+    )
+    .expect("po");
+    let po_id = po["id"].as_str().unwrap_or("").to_string();
+    if (status != 200 && status != 201) || po_id.is_empty() {
+        eprintln!("SELFTEST FAIL po: {}", edge_error(status, &po));
+        return 1;
+    }
+    let line_id = po["lines"][0]["id"].clone();
+    let (status, recv) = http_post(
+        &base,
+        &format!("/purchasing/orders/{po_id}/receive"),
+        &serde_json::json!({"lines":[{"line_id":line_id,"product_id":product_id,"qty":"2"}]}),
+        Some(&token),
+    )
+    .expect("receive");
+    if status != 200 && status != 201 {
+        eprintln!("SELFTEST FAIL receive: {}", edge_error(status, &recv));
+        return 1;
+    }
+    eprintln!(
+        "SELFTEST slice3 customer={} po={} received",
+        cust["account_number"], po["po_number"]
+    );
+    // Slice 4: store settings save + report endpoints the Reports
+    // screen runs (same HTTP paths, disposable DB).
+    let (status, store) = http_get(&base, "/admin/store", Some(&token)).expect("store get");
+    if status != 200 || store["store"]["name"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL store get: {}", edge_error(status, &store));
+        return 1;
+    }
+    let (status, saved) = http_post(
+        &base,
+        "/admin/store",
+        &serde_json::json!({"name":"Selftest Store","country_code":"CA","region_code":"BC",
+            "currency":"CAD","timezone":"America/Vancouver"}),
+        Some(&token),
+    )
+    .expect("store save");
+    if status != 200 || saved["store"]["timezone"].as_str() != Some("America/Vancouver") {
+        eprintln!("SELFTEST FAIL store save: {}", edge_error(status, &saved));
+        return 1;
+    }
+    for path in [
+        "/pos/reports/daily-usage",
+        "/pos/reports/low-stock",
+        "/bi/inventory-valuation",
+        "/bi/sales-reports",
+        "/bi/tax-remittance",
+        "/bi/sales-breakdown?dimension=vendor",
+    ] {
+        let (status, v) = http_get(&base, path, Some(&token)).expect("report");
+        if status != 200 {
+            eprintln!("SELFTEST FAIL report {path}: {}", edge_error(status, &v));
+            return 1;
+        }
+    }
+    eprintln!("SELFTEST slice4 store settings + 6 reports ok");
+    // Slice 5: Daily Work queues, real allocated/on-order,
+    // customer local tabs, unified colour index. Seed colour
+    // catalog (3 BM Cloud Whites + Sansin 2003), a contract
+    // pricing rule, an email-log row and a CRM activity for the
+    // selftest customer; park a hold, record a layaway, leave a
+    // second PO unreceived.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open selftest db slice5");
+        for (mfr, code, name) in [
+            ("Benjamin Moore", "OC-130", "Cloud White"),
+            ("Benjamin Moore", "CC-40", "Cloud White"),
+            ("Benjamin Moore", "967", "Cloud White"),
+            ("Sansin", "2003", "CLOUD WHITE"),
+        ] {
+            conn.execute(
+                "INSERT INTO color_catalog (id, org_id, manufacturer, color_code, color_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, mfr, code, name],
+            )
+            .expect("seed colour");
+        }
+        conn.execute(
+            "INSERT INTO pricing_rules (id, org_id, priority, customer_id, product_id, \
+             min_qty, calc_method, calc_value) VALUES (?1, ?2, 1, ?3, ?4, '1', 'fixed', '88.00')",
+            rusqlite::params![
+                uuid::Uuid::now_v7().to_string(),
+                org_id,
+                cust_id,
+                product_id
+            ],
+        )
+        .expect("seed pricing rule");
+        conn.execute(
+            "INSERT INTO email_sent_log (id, org_id, customer_id, recipient, subject, body, \
+             status, created_at) VALUES (?1, ?2, ?3, 'crew@example.invalid', \
+             'Selftest invoice', 'body', 'queued', '2026-12-24T00:00:00Z')",
+            rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, cust_id],
+        )
+        .expect("seed email log");
+        conn.execute(
+            "INSERT INTO crm_activities (id, org_id, store_id, customer_id, activity_type, \
+             subject, created_at) VALUES (?1, ?2, ?3, ?4, 'call', 'Selftest call', \
+             '2026-12-24T00:00:00Z')",
+            rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, store_id, cust_id],
+        )
+        .expect("seed crm activity");
+    }
+    let (status, hold2) = http_post(&base, "/pos/holds", &body, Some(&token)).expect("hold2");
+    if (status != 200 && status != 201) || hold2["hold_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL hold2: {}", edge_error(status, &hold2));
+        return 1;
+    }
+    let mut layaway_sale = body.clone();
+    layaway_sale["tenders"] = serde_json::json!([]);
+    layaway_sale["customer_id"] = serde_json::json!(cust_id);
+    let mut deposit = body["tenders"][0].clone();
+    deposit["amount"]["amount"] = serde_json::json!("20.0000");
+    let (status, lay) = http_post(
+        &base,
+        "/pos/layaways",
+        &serde_json::json!({"sale": layaway_sale, "deposit": deposit}),
+        Some(&token),
+    )
+    .expect("layaway");
+    if (status != 200 && status != 201) || lay["transaction_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL layaway: {}", edge_error(status, &lay));
+        return 1;
+    }
+    let (status, po2) = http_post(
+        &base,
+        "/purchasing/orders",
+        &serde_json::json!({"vendor_id":"Benjamin Moore","lines":[
+            {"product_id":product_id,"qty":"3","uom":"gal","unit_cost":"50.00"}]}),
+        Some(&token),
+    )
+    .expect("po2");
+    if (status != 200 && status != 201) || po2["id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL po2: {}", edge_error(status, &po2));
+        return 1;
+    }
+    let dw = load_daily_work(&db.to_string_lossy());
+    if dw.holds.len() != 1
+        || dw.quotes.len() != 1
+        || dw.layaways.len() != 1
+        || dw.purchase_orders.len() != 1
+    {
+        eprintln!(
+            "SELFTEST FAIL daily queues holds={} quotes={} layaways={} will_call={} deliveries={} pos={}",
+            dw.holds.len(),
+            dw.quotes.len(),
+            dw.layaways.len(),
+            dw.will_call.len(),
+            dw.deliveries.len(),
+            dw.purchase_orders.len()
+        );
+        return 1;
+    }
+    let colours = load_colours(&db.to_string_lossy());
+    let cloud: Vec<&Colour> = colours
+        .iter()
+        .filter(|c| c.search_text.contains("cloud wh"))
+        .collect();
+    if colours.len() != 4
+        || cloud.len() != 4
+        || !cloud
+            .iter()
+            .any(|c| c.code == "OC-130" && c.shots_per_fl_oz == 32)
+        || !cloud
+            .iter()
+            .any(|c| c.code == "2003" && c.shots_per_fl_oz == 48)
+    {
+        eprintln!(
+            "SELFTEST FAIL colours n={} cloud={}",
+            colours.len(),
+            cloud.len()
+        );
+        return 1;
+    }
+    let (products, _, _, _, _, _, _, _) = load_db(&db.to_string_lossy());
+    let pr = products
+        .iter()
+        .find(|x| x.sku == "SELFTEST-1")
+        .expect("selftest product reload");
+    // On hand: -1 sale +1 return +2 PO receive = 2. Allocated:
+    // 1 layaway. On order: 3 unreceived PO. Available: 2-1 = 1.
+    if pr.on_hand != "2" || pr.allocated != "1" || pr.on_order != "3" || pr.available != "1" {
+        eprintln!(
+            "SELFTEST FAIL stock states on_hand={} allocated={} on_order={} available={}",
+            pr.on_hand, pr.allocated, pr.on_order, pr.available
+        );
+        return 1;
+    }
+    eprintln!("SELFTEST slice5 daily queues + colours(4, 32/48) + stock states ok");
+    // Slice 6: fake ColorX MCP stdio server -> get_formula parse
+    // (fractional shots) -> snapshot POST -> history list; AR
+    // statement preview; payments stub is label-only (no fake auth).
+    {
+        let fake = db.with_extension("fake-mcp.py");
+        std::fs::write(
+            &fake,
+            concat!(
+                "import sys,json\n",
+                "for line in sys.stdin:\n",
+                " v=json.loads(line)\n",
+                " if v.get('id')==2:\n",
+                "  print(json.dumps({'jsonrpc':'2.0','id':2,'result':",
+                "{'content':[{'type':'text','text':json.dumps({'color':'OC-130 Cloud White','base':'1X','lines':[",
+                "{'code':'Y3','name':'OXIDE YELLOW','gallon_shots':2.5,'amount':'0 x 2.5000'},",
+                "{'code':'S2','name':'GRAY','gallon_shots':13,'amount':'0 x 13.0000'}]})}]}}),flush=True)\n"
+            ),
+        )
+        .expect("write fake mcp");
+        std::env::set_var("RP_COLORX_MCP_CMD", format!("python3 {}", fake.display()));
+        let fetched =
+            mcp_get_formula("Gennex", "OC-130", "F549", "gallon").expect("fake MCP get_formula");
+        if fetched.len() != 2 || fetched[0].2 != "2.5" {
+            eprintln!("SELFTEST FAIL mcp fetch {fetched:?}");
+            return 1;
+        }
+        // Slice 8: fake Sansin tint-mcp (search_colours identity +
+        // get_formula ounces/shots at 48; quart refused, not scaled).
+        {
+            let fake_s = db.with_extension("fake-sansin-mcp.py");
+            std::fs::write(
+                &fake_s,
+                concat!(
+                    "import sys,json\n",
+                    "for line in sys.stdin:\n",
+                    " v=json.loads(line)\n",
+                    " if v.get('method')=='tools/call':\n",
+                    "  name=v['params']['name']; args=v['params']['arguments']\n",
+                    "  if name=='search_colours':\n",
+                    "   payload={'results':[{'tint_system':'Sansin','shots_per_fl_oz':48,'interior':False,'product':'ENS','family':'SOLID HIDE','base':'WHITE BASE','code':'2003','colour':'CLOUD WHITE','sizes_oz':[0,0.25,1,5],'source':'imported'}]}\n",
+                    "  else:\n",
+                    "   assert args['shots_per_fl_oz']==48 and args['size_oz']==1, args\n",
+                    "   payload={'tint_system':'Sansin','shots_per_fl_oz':48,'code':'2003','colour':'CLOUD WHITE','lines':[{'code':'LTW','ounces':'2','shots':'13.5','total_shots':'109.5'}]}\n",
+                    "  print(json.dumps({'jsonrpc':'2.0','id':v['id'],'result':{'content':[{'type':'text','text':json.dumps(payload)}],'structuredContent':payload,'isError':False}}),flush=True)\n"
+                ),
+            )
+            .expect("write fake sansin mcp");
+            std::env::set_var("RP_SANSIN_MCP_CMD", format!("python3 {}", fake_s.display()));
+            let fetched = sansin_get_formula_identity(
+                false,
+                "ENS",
+                "SOLID HIDE",
+                "2003",
+                "CLOUD WHITE",
+                "gallon",
+            )
+            .expect("fake sansin get_formula");
+            if fetched != vec![("LTW".to_string(), "2".to_string(), "13.5".to_string())] {
+                eprintln!("SELFTEST FAIL sansin fetch {fetched:?}");
+                return 1;
+            }
+            // Ambiguous/identity-less path resolves single exact code.
+            let fetched2 =
+                mcp_get_formula("Sansin", "2003", "", "gallon").expect("fake sansin search+fetch");
+            if fetched2 != fetched {
+                eprintln!("SELFTEST FAIL sansin search+fetch {fetched2:?}");
+                return 1;
+            }
+            if sansin_get_formula_identity(
+                false,
+                "ENS",
+                "SOLID HIDE",
+                "2003",
+                "CLOUD WHITE",
+                "quart",
+            )
+            .is_ok()
+            {
+                eprintln!("SELFTEST FAIL sansin quart must refuse (no stored size)");
+                return 1;
+            }
+            eprintln!("SELFTEST slice8 sansin MCP identity+48+quart-refused ok");
+        }
+        // Seed colorants so snapshot validates (Gennex 32).
+        let conn = rusqlite::Connection::open(&db).expect("open db slice6");
+        for code in ["Y3", "S2"] {
+            conn.execute(
+                "INSERT OR IGNORE INTO colorants (id, org_id, system_name, code, name, \
+                 cost_per_fl_oz, shots_per_fl_oz) VALUES (?1,?2,'Gennex',?3,?3,'1.00',32)",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, code],
+            )
+            .expect("seed colorant");
+        }
+        drop(conn);
+        let (status, v) = http_post(
+            &base,
+            "/pos/tinting/formulas",
+            &serde_json::json!({"customer_id": cust_id, "job_id": null,
+                "color_code": "OC-130", "color_name": "Cloud White",
+                "base_product_id": product_id, "container_volume_ml": 3785,
+                "sheen": null,
+                "colorants": [{"code":"Y3","oz":"0.078","shots":0},
+                              {"code":"S2","oz":"0.406","shots":0}],
+                "external_formula_ref": "Gennex:OC-130",
+                "tint_system": "Gennex", "shots_per_fl_oz": 32}),
+            Some(&token),
+        )
+        .expect("snapshot post");
+        if status != 200 && status != 201 {
+            eprintln!("SELFTEST FAIL snapshot: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/ar/statements?customer_id={cust_id}"),
+            Some(&token),
+        )
+        .expect("statement preview");
+        if status != 200 {
+            eprintln!("SELFTEST FAIL statement list: {}", edge_error(status, &v));
+            return 1;
+        }
+        eprintln!("SELFTEST slice6 MCP formula + snapshot + statement run/list ok");
+    }
+    // Slice 9: draft round-trip, void-reason/guardrail refusals,
+    // price-level body, invoice/packing render, live invoice fetch
+    // + email queue (real status), Gold preview via price_level_id.
+    {
+        let draft = DraftTicket {
+            version: 1,
+            saved_unix: 1,
+            lines: vec![DraftLine {
+                product_id: product_id.clone(),
+                sku: "SELFTEST-1".into(),
+                qty: 3,
+                note: Some("Gennex 32 shots/fl oz · OC-130".into()),
+            }],
+            customer_id: Some(cust_id.clone()),
+            customer_label: "Selftest Painters".into(),
+            price_level: 1,
+            job_name: "Site A".into(),
+            po_number: "PO-9".into(),
+            tender_kind: 2,
+            cash_text: String::new(),
+        };
+        let draft_file = dir.join("ticket-draft-selftest.json");
+        save_draft_to(&draft_file, &draft).expect("save draft");
+        let back = load_draft_from(&draft_file).expect("load draft");
+        if back.lines.len() != 1
+            || back.lines[0].qty != 3
+            || back.customer_id.as_deref() != Some(cust_id.as_str())
+            || back.price_level != 1
+            || back.po_number != "PO-9"
+            || back.tender_kind != 2
+        {
+            eprintln!("SELFTEST FAIL draft round-trip");
+            return 1;
+        }
+        let cust = Customer {
+            id: cust_id.clone(),
+            account: "ST-1".into(),
+            cust_type: "contractor".into(),
+            name: "Selftest Painters".into(),
+            contact: String::new(),
+            email: "crew@example.invalid".into(),
+            phone: String::new(),
+            address: String::new(),
+            city: String::new(),
+            province: String::new(),
+            postal: String::new(),
+            price_level: "Gold".into(),
+            price_level_id: PRICE_LEVELS[1].2.to_string(),
+            credit_limit_cents: 50000,
+            charge_enabled: true,
+            credit_hold: false,
+            terms: "NET30".into(),
+            require_po: true,
+            require_job: true,
+            notes: String::new(),
+            search_text: String::new(),
+        };
+        if level_index_for_customer(&cust) != 1
+            || price_level_uuid(1).map(|u| u.to_string()).as_deref() != Some(PRICE_LEVELS[1].2)
+        {
+            eprintln!("SELFTEST FAIL customer price level auto-apply");
+            return 1;
+        }
+        // require-PO refusal, then require-job, then clean pass.
+        if guardrail_blocker(&cust, "", "Site A", 0, 10000).map(|m| m.contains("PO number"))
+            != Some(true)
+            || guardrail_blocker(&cust, "PO-9", "", 0, 10000).map(|m| m.contains("job name"))
+                != Some(true)
+            || guardrail_blocker(&cust, "PO-9", "Site A", 0, 10000).is_some()
+        {
+            eprintln!("SELFTEST FAIL require PO/job guardrail");
+            return 1;
+        }
+        let mut held = cust.clone();
+        held.credit_hold = true;
+        if guardrail_blocker(&held, "PO-9", "Site A", 2, 10000).map(|m| m.contains("CREDIT HOLD"))
+            != Some(true)
+            || guardrail_blocker(&held, "PO-9", "Site A", 0, 10000).is_some()
+        {
+            eprintln!("SELFTEST FAIL credit-hold guardrail (charge blocked, cash allowed)");
+            return 1;
+        }
+        // Invoice vs packing render: tint line present in both,
+        // prices/totals only on the invoice.
+        let inv = serde_json::json!({
+            "store_name": "Selftest Store", "invoice_number": doc,
+            "doc_number": doc, "created_at": "2026-12-25T10:00:00Z",
+            "customer": {"name": "Selftest Painters", "account_number": "ST-1"},
+            "job_name": "Site A", "po_number": "PO-9", "ship_to": null,
+            "lines": [{"sku": "SELFTEST-1", "description": "Selftest Gallon",
+                       "qty": "1", "uom": "gal", "unit_price": "80.0000",
+                       "line_total": "80.0000",
+                       "tint": {"color_code": "OC-130", "color_name": "Cloud White",
+                                "formula": [{"code": "Y3", "oz": "0.078"}]},
+                       "prompt_answers": []}],
+            "totals": {"subtotal": "80.0000", "discounts": "0", "eco_fee_total": "0",
+                       "gst": "4.0000", "pst": "5.6000", "grand_total": "89.6000",
+                       "change_due": "0"},
+            "tenders": [{"label": "Cash", "amount": "89.6000"}]
+        });
+        let invoice_text = render_doc_text(&inv, false);
+        let packing_text = render_doc_text(&inv, true);
+        if !invoice_text.contains("INVOICE")
+            || !invoice_text.contains("Tint: OC-130 Cloud White")
+            || !invoice_text.contains("TOTAL: $89.60")
+            || !packing_text.contains("PACKING SLIP")
+            || !packing_text.contains("Tint: OC-130")
+            || packing_text.contains('$')
+            || packing_text.contains("TOTAL")
+            || fmt_dec_money(&serde_json::json!("1.005")) != "$1.01"
+        {
+            eprintln!("SELFTEST FAIL invoice/packing render:\n{invoice_text}\n---\n{packing_text}");
+            return 1;
+        }
+        // Live edge: invoice fetch for the completed sale, email
+        // queue with real status, Gold preview via price_level_id
+        // (entered price stays list $100, level rule makes $80).
+        let (status, fetched) = http_get(
+            &base,
+            &format!("/pos/transactions/{tx_id}/invoice"),
+            Some(&token),
+        )
+        .expect("invoice fetch");
+        if status != 200 || fetched["doc_number"].as_str() != Some(doc.as_str()) {
+            eprintln!(
+                "SELFTEST FAIL invoice fetch: {}",
+                edge_error(status, &fetched)
+            );
+            return 1;
+        }
+        let (status, queued) = http_post(
+            &base,
+            "/pos/email/queue",
+            &serde_json::json!({
+                "recipient": "crew@example.invalid",
+                "subject": format!("Invoice {doc} — Selftest Store"),
+                "body": invoice_text,
+                "customer_id": cust_id,
+                "transaction_id": tx_id,
+                "attachment_type": "invoice",
+                "attachment_ref": doc,
+            }),
+            Some(&token),
+        )
+        .expect("email queue");
+        let row_status = queued["status"].as_str().unwrap_or("");
+        if (status != 200 && status != 201) || !matches!(row_status, "queued" | "sent" | "failed") {
+            eprintln!("SELFTEST FAIL email queue: {}", edge_error(status, &queued));
+            return 1;
+        }
+        let mut gold = body.clone();
+        gold["price_level_id"] = serde_json::json!(PRICE_LEVELS[1].2);
+        if !gold["lines"][0]["manual_discount_pct"].is_null() {
+            eprintln!("SELFTEST FAIL level sale must not carry manual_discount_pct");
+            return 1;
+        }
+        let (status, prev) = http_post(&base, "/pos/carts/price-preview", &gold, Some(&token))
+            .expect("gold preview");
+        if status != 200 || money_cents(&prev["subtotal"]) != 8000 {
+            eprintln!(
+                "SELFTEST FAIL gold preview subtotal={} {}",
+                prev["subtotal"],
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        eprintln!(
+            "SELFTEST slice9 draft+guardrails+invoice/packing+email({row_status})+gold-level ok"
+        );
+    }
+    // Slice 10: split tender pure checks + a real split sale
+    // through the edge (cash $60 + card $52 = $112), and manager
+    // override PIN (wrong refused, right approved, audit route).
+    {
+        if split_tender_check(&[(0, 6000), (1, 5200)], 11200) != Ok((11200, 0))
+            || split_tender_check(&[(0, 12000)], 11200) != Ok((12000, 800))
+            || split_tender_check(&[(1, 12000)], 11200).is_ok()
+            || split_tender_check(&[(0, 5000)], 11200).is_ok()
+            || split_tender_check(&[(0, 0), (1, 11200)], 11200).is_ok()
+        {
+            eprintln!("SELFTEST FAIL split_tender_check");
+            return 1;
+        }
+        let mut split = body.clone();
+        split["tenders"] = serde_json::json!([
+            {"kind": "Cash", "amount": {"amount": "60.0000", "currency": "Cad"}, "reference": null},
+            {"kind": "Card", "amount": {"amount": "52.0000", "currency": "Cad"}, "reference": null},
+        ]);
+        let (status, split_sale) =
+            http_post(&base, "/pos/transactions", &split, Some(&token)).expect("split sale");
+        if (status != 200 && status != 201) || money_cents(&split_sale["grand_total"]) != 11356 {
+            // 113.56 = 112 + 3% card surcharge on the $52 card portion
+            eprintln!(
+                "SELFTEST FAIL split sale: {}",
+                edge_error(status, &split_sale)
+            );
+            return 1;
+        }
+        // Override: give the setup admin a PIN in the disposable
+        // DB, then verify wrong/right through the real route.
+        let admin_id: String = {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db");
+            let id: String = conn
+                .query_row("SELECT id FROM users LIMIT 1", [], |r| r.get(0))
+                .expect("admin id");
+            conn.execute(
+                "UPDATE users SET counter_pin_hash = ?1 WHERE id = ?2",
+                rusqlite::params![rp_auth::hash_pin("4821").expect("hash pin"), id],
+            )
+            .expect("set pin");
+            id
+        };
+        let approvers = load_override_users(&db.to_string_lossy());
+        if !approvers.iter().any(|(id, _)| *id == admin_id) {
+            eprintln!("SELFTEST FAIL override approver list: {approvers:?}");
+            return 1;
+        }
+        let (status, _) = http_post(
+            &base,
+            "/pos/auth/override-verify",
+            &serde_json::json!({"user_id": admin_id, "pin": "0000", "reason_code": "selftest"}),
+            Some(&token),
+        )
+        .expect("override wrong pin");
+        if status == 200 {
+            eprintln!("SELFTEST FAIL override accepted wrong PIN");
+            return 1;
+        }
+        let (status, ok) = http_post(
+            &base,
+            "/pos/auth/override-verify",
+            &serde_json::json!({"user_id": admin_id, "pin": "4821", "reason_code": "selftest credit hold"}),
+            Some(&token),
+        )
+        .expect("override right pin");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL override right PIN: {}",
+                edge_error(status, &ok)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice10 split-tender+deposit(layaway above)+override-pin ok");
+    }
+    // Slice 11: Daily Work row actions — layaway further
+    // payment (partial / overpay refused / gift card refused /
+    // payoff completes + stock ledger), quote convert (lines
+    // back, leaves queue, second convert refused), will-call +
+    // delivery split queues and mark-fulfilled, row ids present.
+    // State here: quote + layaway from slice 5 (customer's $88
+    // contract rule prices it: $98.56 total, $20 deposit,
+    // $78.56 owing), hold, one open PO.
+    {
+        let quote_id = quote["transaction_id"].as_str().unwrap_or("").to_string();
+        let layaway_id = lay["transaction_id"].as_str().unwrap_or("").to_string();
+        let dw = load_daily_work(&db.to_string_lossy());
+        let ids_ok = [&dw.holds, &dw.quotes, &dw.layaways, &dw.purchase_orders]
+            .iter()
+            .all(|q| q.iter().all(|r| !r.id.is_empty()));
+        if !ids_ok
+            || dw.quotes.first().map(|r| r.id.as_str()) != Some(quote_id.as_str())
+            || dw.layaways.first().map(|r| r.id.as_str()) != Some(layaway_id.as_str())
+            || dw.layaways.first().map(|r| r.balance_cents) != Some(7856)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice11 row ids/balance quote={:?} layaway={:?}",
+                dw.quotes.first().map(|r| (&r.id, r.balance_cents)),
+                dw.layaways.first().map(|r| (&r.id, r.balance_cents))
+            );
+            return 1;
+        }
+        let pay = |kind: &str, amount: &str| {
+            http_post(
+                &base,
+                &format!("/pos/layaways/{layaway_id}/payment"),
+                &serde_json::json!({"tender": {"kind": kind,
+                    "amount": {"amount": amount, "currency": "Cad"},
+                    "reference": null}}),
+                Some(&token),
+            )
+            .expect("layaway payment request")
+        };
+        // Overpay and gift-card refused before any money moves.
+        let (status, v) = pay("Cash", "78.57");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL layaway overpay accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = pay("GiftCard", "10.00");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL layaway gift card accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Partial payment: $32 of $78.56, still open, $46.56 left.
+        let (status, v) = pay("Cash", "32.00");
+        if status != 200
+            || v["completed"].as_bool() != Some(false)
+            || parse_cents(v["balance_owing"].as_str().unwrap_or("")) != 4656
+        {
+            eprintln!("SELFTEST FAIL layaway partial: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if dw.layaways.len() != 1 || dw.layaways[0].balance_cents != 4656 {
+            eprintln!("SELFTEST FAIL layaway queue after partial");
+            return 1;
+        }
+        // Payoff: completes, leaves the queue, stock ledger posts.
+        let (status, v) = pay("Cash", "46.56");
+        if status != 200
+            || v["completed"].as_bool() != Some(true)
+            || parse_cents(v["balance_owing"].as_str().unwrap_or("")) != 0
+        {
+            eprintln!("SELFTEST FAIL layaway payoff: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.layaways.is_empty() {
+            eprintln!("SELFTEST FAIL completed layaway still queued");
+            return 1;
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db slice11");
+            let (status_col, deposit, completed_at): (String, String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, deposit_paid, completed_at FROM transactions WHERE id = ?1",
+                    rusqlite::params![layaway_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("layaway row");
+            let ledger: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inventory_ledger WHERE reference_id = ?1 \
+                     AND reason_type = 'sale' AND CAST(delta_on_hand AS REAL) = -1",
+                    rusqlite::params![layaway_id],
+                    |r| r.get(0),
+                )
+                .expect("layaway ledger count");
+            let payments: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM payments WHERE transaction_id = ?1",
+                    rusqlite::params![layaway_id],
+                    |r| r.get(0),
+                )
+                .expect("layaway payments count");
+            if status_col != "completed"
+                || parse_cents(&deposit) != 9856
+                || completed_at.is_none()
+                || ledger != 1
+                || payments != 3
+            {
+                eprintln!(
+                    "SELFTEST FAIL layaway completion status={status_col} deposit={deposit} \
+                     completed_at={completed_at:?} ledger={ledger} payments={payments}"
+                );
+                return 1;
+            }
+        }
+        // Quote convert: lines back, leaves open queue, second refused.
+        let (status, v) = http_post(
+            &base,
+            &format!("/pos/quotes/{quote_id}/convert"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("quote convert request");
+        if status != 200
+            || v["lines"].as_array().map(|a| a.len()) != Some(1)
+            || v["lines"][0]["product_id"].as_str() != Some(product_id.as_str())
+            || v["doc_number"].as_str().is_none()
+        {
+            eprintln!("SELFTEST FAIL quote convert: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.quotes.is_empty() {
+            eprintln!("SELFTEST FAIL converted quote still queued");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/pos/quotes/{quote_id}/convert"),
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("quote re-convert request");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL second convert accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Will-call + delivery sales land in split queues;
+        // mark-fulfilled removes each row.
+        let mut fulfil_ids = Vec::new();
+        for mode in ["will_call", "delivery"] {
+            let mut sale = body.clone();
+            sale["fulfilment_mode"] = serde_json::json!(mode);
+            let (status, v) = http_post(&base, "/pos/transactions", &sale, Some(&token))
+                .expect("fulfilment sale request");
+            if (status != 200 && status != 201) || v["transaction_id"].as_str().is_none() {
+                eprintln!("SELFTEST FAIL {mode} sale: {}", edge_error(status, &v));
+                return 1;
+            }
+            fulfil_ids.push(v["transaction_id"].as_str().unwrap_or("").to_string());
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if dw.will_call.len() != 1
+            || dw.deliveries.len() != 1
+            || dw.will_call[0].id != fulfil_ids[0]
+            || dw.deliveries[0].id != fulfil_ids[1]
+        {
+            eprintln!(
+                "SELFTEST FAIL fulfilment split will_call={} deliveries={}",
+                dw.will_call.len(),
+                dw.deliveries.len()
+            );
+            return 1;
+        }
+        for id in &fulfil_ids {
+            let (status, v) = http_post(
+                &base,
+                &format!("/pos/orders/{id}/mark-fulfilled"),
+                &serde_json::json!({}),
+                Some(&token),
+            )
+            .expect("mark fulfilled request");
+            if status != 200 {
+                eprintln!("SELFTEST FAIL mark-fulfilled: {}", edge_error(status, &v));
+                return 1;
+            }
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if !dw.will_call.is_empty() || !dw.deliveries.is_empty() {
+            eprintln!("SELFTEST FAIL fulfilled rows still queued");
+            return 1;
+        }
+        eprintln!("SELFTEST slice11 layaway-pay+quote-convert+fulfilment-split+row-ids ok");
+    }
+    // Slice 16: paid-in-full layaway ($0 balance at creation)
+    // completes with a $0 cash tender — stock posts, no extra
+    // payment row; $0 on card refused.
+    {
+        let mut sale = body.clone();
+        sale["tenders"] = serde_json::json!([]);
+        sale["customer_id"] = serde_json::json!(cust_id);
+        let mut deposit = body["tenders"][0].clone();
+        deposit["amount"]["amount"] = serde_json::json!("98.5600");
+        let (status, lay) = http_post(
+            &base,
+            "/pos/layaways",
+            &serde_json::json!({"sale": sale, "deposit": deposit}),
+            Some(&token),
+        )
+        .expect("full-deposit layaway");
+        let id = lay["transaction_id"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL full-deposit layaway: {}",
+                edge_error(status, &lay)
+            );
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        if dw.layaways.len() != 1 || dw.layaways[0].balance_cents != 0 {
+            eprintln!(
+                "SELFTEST FAIL full-deposit queue balance {:?}",
+                dw.layaways.first().map(|r| r.balance_cents)
+            );
+            return 1;
+        }
+        let pay0 = |kind: &str| {
+            http_post(
+                &base,
+                &format!("/pos/layaways/{id}/payment"),
+                &serde_json::json!({"tender": {"kind": kind,
+                    "amount": {"amount": "0", "currency": "Cad"},
+                    "reference": null}}),
+                Some(&token),
+            )
+            .expect("zero layaway payment request")
+        };
+        let (status, v) = pay0("Card");
+        if status != 400 {
+            eprintln!(
+                "SELFTEST FAIL zero card completion accepted: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = pay0("Cash");
+        if status != 200 || v["completed"].as_bool() != Some(true) {
+            eprintln!("SELFTEST FAIL zero completion: {}", edge_error(status, &v));
+            return 1;
+        }
+        let dw = load_daily_work(&db.to_string_lossy());
+        let conn = rusqlite::Connection::open(&db).expect("open selftest db slice16");
+        let payments: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM payments WHERE transaction_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .expect("payments count");
+        let ledger: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM inventory_ledger WHERE reference_id = ?1 AND reason_type = 'sale'",
+            rusqlite::params![id], |r| r.get(0)).expect("ledger count");
+        if !dw.layaways.is_empty() || payments != 1 || ledger != 1 {
+            eprintln!(
+                "SELFTEST FAIL zero completion state queued={} payments={payments} ledger={ledger}",
+                dw.layaways.len()
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice16 zero-balance layaway completion ok");
+    }
+    // Slice 12: Settings depth + first-run setup. Main disposable
+    // DB already has users: setup-status false, second setup 409.
+    // A second fresh DB proves the first-run round-trip; settings
+    // endpoints run against the disposable DBs only.
+    {
+        let (status, v) = http_get(&base, "/pos/auth/setup-status", None).expect("setup-status");
+        if status != 200 || v["needs_setup"].as_bool() != Some(false) {
+            eprintln!("SELFTEST FAIL slice12 setup-status with users: {v}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"second@example.invalid","display_name":"Second",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("second setup");
+        if status != 409 {
+            eprintln!(
+                "SELFTEST FAIL slice12 second setup not 409: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Fresh DB first-run: needs_setup -> setup -> store save ->
+        // status false -> second setup refused -> backup + staged
+        // restore on this disposable DB only.
+        let fresh_db = dir.join("fresh12.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", fresh_db.display()));
+        }
+        let fresh_base = match start_edge(
+            &fresh_db.to_string_lossy(),
+            "00000000-0000-0000-0000-00000000a012",
+            "00000000-0000-0000-0000-00000000b012",
+            "Fresh Store",
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("SELFTEST FAIL slice12 fresh edge: {e}");
+                return 1;
+            }
+        };
+        let (status, v) =
+            http_get(&fresh_base, "/pos/auth/setup-status", None).expect("fresh status");
+        if status != 200 || v["needs_setup"].as_bool() != Some(true) {
+            eprintln!("SELFTEST FAIL slice12 fresh needs_setup: {v}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"fresh-admin@example.invalid","display_name":"Fresh Admin",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("fresh setup");
+        if status != 201 || v["token"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice12 fresh setup: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let fresh_token = v["token"].as_str().unwrap_or_default().to_string();
+        let (status, v) = http_post(
+            &fresh_base,
+            "/admin/store",
+            &serde_json::json!({"name":"Fresh Store","code":"MAIN","country_code":"CA",
+                "region_code":"BC","currency":"CAD","timezone":"America/Vancouver"}),
+            Some(&fresh_token),
+        )
+        .expect("fresh store save");
+        if status != 200
+            || v["store"]["name"].as_str() != Some("Fresh Store")
+            || v["active_tax_preset"]["region_code"].as_str() != Some("BC")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 fresh store: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) =
+            http_get(&fresh_base, "/pos/auth/setup-status", None).expect("fresh status 2");
+        if status != 200 || v["needs_setup"].as_bool() != Some(false) {
+            eprintln!("SELFTEST FAIL slice12 fresh status after setup: {v}");
+            return 1;
+        }
+        let (status, _) = http_post(
+            &fresh_base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"again@example.invalid","display_name":"Again",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("fresh second setup");
+        if status != 409 {
+            eprintln!("SELFTEST FAIL slice12 fresh second setup not 409: {status}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            "/admin/backups",
+            &serde_json::json!({}),
+            Some(&fresh_token),
+        )
+        .expect("fresh backup");
+        let backup_name = v["file_name"].as_str().unwrap_or("").to_string();
+        if status != 201 || backup_name.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice12 backup-now: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            &format!("/admin/backups/{backup_name}/restore"),
+            &serde_json::json!({}),
+            Some(&fresh_token),
+        )
+        .expect("fresh restore stage");
+        if status != 202 || v["restart_required"].as_bool() != Some(true) {
+            eprintln!(
+                "SELFTEST FAIL slice12 staged restore: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Settings fetches on the main disposable DB.
+        let (status, v) = http_get(&base, "/admin/users", Some(&token)).expect("users");
+        let users_text = v.to_string();
+        if status != 200
+            || !users_text.contains("selftest@example.invalid")
+            || users_text.contains("password_hash")
+            || users_text.contains("counter_pin_hash")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 users list/hash leak: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/admin/users",
+            &serde_json::json!({"email":"clerk12@example.invalid","display_name":"Clerk Twelve",
+                "role":"Cashier","pin":"2468","active":true}),
+            Some(&token),
+        )
+        .expect("create user");
+        let clerk_id = v["id"].as_str().unwrap_or("").to_string();
+        if status != 201 || clerk_id.is_empty() || v["has_pin"].as_bool() != Some(true) {
+            eprintln!(
+                "SELFTEST FAIL slice12 create user: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/admin/users/{clerk_id}"),
+            &serde_json::json!({"role":"SalesAssociate","active":false,"pin":"1357"}),
+            Some(&token),
+        )
+        .expect("update user");
+        if status != 200
+            || v["active"].as_bool() != Some(false)
+            || v["role"].as_str() != Some("SalesAssociate")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 update/deactivate user: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/admin/hardware", Some(&token)).expect("hardware");
+        if status != 200 || v["effective_terminal_provider"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice12 hardware get: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/admin/hardware",
+            &serde_json::json!({"receipt_printer_host":null,"receipt_printer_port":null,
+                "zpl_printer_host":null,"zpl_printer_port":null,
+                "terminal_provider":"standalone","terminal_reader_id":null,
+                "terminal_location_id":null}),
+            Some(&token),
+        )
+        .expect("hardware save");
+        if status != 200 || v["settings"]["terminal_provider"].as_str() != Some("standalone") {
+            eprintln!(
+                "SELFTEST FAIL slice12 hardware save: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/pos/hardware/diagnostics",
+            &serde_json::json!({"scanner_samples":[]}),
+            Some(&token),
+        )
+        .expect("diagnostics");
+        if status != 200 || v["summary"].as_str().is_none() || v["terminal"].is_null() {
+            eprintln!(
+                "SELFTEST FAIL slice12 diagnostics: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pricing/levels", Some(&token)).expect("levels");
+        let levels_text = v.to_string();
+        if status != 200
+            || !levels_text.contains("Retail")
+            || !levels_text.contains("Gold")
+            || !levels_text.contains("Platinum")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 price levels: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pricing/rules", Some(&token)).expect("rules");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 pricing rules: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        if let Some(rule) = v.as_array().and_then(|a| a.first()).cloned() {
+            let (status, v) = http_post(
+                &base,
+                "/pricing/rules",
+                &serde_json::json!({"rules":[{
+                    "id": rule["id"],
+                    "calc_method": rule["calc_method"],
+                    "calc_value": rule["calc_value"],
+                    "min_margin_floor": rule["min_margin_floor"],
+                }]}),
+                Some(&token),
+            )
+            .expect("rule save same value");
+            if status != 200 {
+                eprintln!(
+                    "SELFTEST FAIL slice12 rule save: {}",
+                    edge_error(status, &v)
+                );
+                return 1;
+            }
+        }
+        let (status, v) = http_get(&base, "/admin/backups", Some(&token)).expect("backups");
+        if status != 200 || !v["backups"].is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 backups list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/admin/audit-logs?limit=5", Some(&token)).expect("audit");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 audit logs: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pos/sync/state", Some(&token)).expect("sync");
+        if status != 200 || v["pending_count"].is_null() {
+            eprintln!(
+                "SELFTEST FAIL slice12 sync state: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pos/email/log?limit=5", Some(&token)).expect("email");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 email log: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // MCP GUI config save/load round-trip on a temp config file,
+        // preserving unrelated lines.
+        let cfg = dir.join("slice12-config.toml");
+        std::fs::write(&cfg, "nav = \"left\"\ntheme = \"Clean\"\n").expect("seed config");
+        config_set_at(&cfg, "colorx_mcp", Some("/opt/demo/colorx-mcp")).expect("save colorx mcp");
+        config_set_at(&cfg, "sansin_mcp", Some("/opt/demo/tint-mcp --stdio"))
+            .expect("save sansin mcp");
+        if config_get_at(&cfg, "colorx_mcp").as_deref() != Some("/opt/demo/colorx-mcp")
+            || config_get_at(&cfg, "sansin_mcp").as_deref() != Some("/opt/demo/tint-mcp --stdio")
+            || config_get_at(&cfg, "nav").as_deref() != Some("left")
+            || config_get_at(&cfg, "theme").as_deref() != Some("Clean")
+        {
+            eprintln!("SELFTEST FAIL slice12 MCP config round-trip");
+            return 1;
+        }
+        config_set_at(&cfg, "colorx_mcp", None).expect("clear colorx mcp");
+        if config_get_at(&cfg, "colorx_mcp").is_some()
+            || config_get_at(&cfg, "sansin_mcp").is_none()
+        {
+            eprintln!("SELFTEST FAIL slice12 MCP config clear");
+            return 1;
+        }
+        eprintln!(
+            "SELFTEST slice12 settings(users/hardware/pricing/backups/audit/sync/email)+mcp-config+firstrun(fresh setup, 409 second, staged restore) ok"
+        );
+    }
+    // Slice 13: report table/CSV helpers + till closeout X/Z on
+    // the disposable DB (open, X, cash-on-hand, close counted =
+    // float since earlier sales predate the till, Z CSV, deposit,
+    // closeouts list). Day-end/GL remain blocked on screenshots.
+    {
+        let v = serde_json::json!({"rows":[
+            {"vendor":"Benjamin Moore","gross":{"amount":"8120.50","currency":"Cad"}},
+            {"vendor":"Sansin, Inc.","gross":{"amount":"2210.00","currency":"Cad"}}]});
+        let (headers, rows) = report_table(&v).expect("report table parse");
+        let csv = table_to_csv(&headers, &rows);
+        // serde_json objects iterate keys alphabetically.
+        if headers != vec!["gross".to_string(), "vendor".to_string()]
+            || rows[0][0] != "8120.50"
+            || !csv.contains("2210.00,\"Sansin, Inc.\"")
+        {
+            eprintln!("SELFTEST FAIL slice13 report table/csv: {csv}");
+            return 1;
+        }
+        if report_table(&serde_json::json!({"total": 3})).is_some() {
+            eprintln!("SELFTEST FAIL slice13 non-table detected as table");
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pos/tills/current", Some(&token)).expect("current");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL slice13 current till: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/pos/tills/open",
+            &serde_json::json!({"cashier_id":"00000000-0000-0000-0000-000000000000",
+                "opening_float":{"amount":"150.00","currency":"Cad"}}),
+            Some(&token),
+        )
+        .expect("open till");
+        let till_id = v["id"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || till_id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice13 open till: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/pos/tills/{till_id}/x-report"),
+            Some(&token),
+        )
+        .expect("x report");
+        if status != 200 || v.is_null() {
+            eprintln!("SELFTEST FAIL slice13 x-report: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/pos/tills/{till_id}/x-report?format=csv"),
+            Some(&token),
+        )
+        .expect("x csv");
+        if status != 200 || !v["raw"].as_str().unwrap_or("").contains(',') {
+            eprintln!("SELFTEST FAIL slice13 x csv: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/pos/tills/{till_id}/close"),
+            &serde_json::json!({"counted_cash":{"amount":"150.00","currency":"Cad"},
+                "retained_float":{"amount":"150.00","currency":"Cad"},
+                "notes":"selftest close"}),
+            Some(&token),
+        )
+        .expect("close till");
+        if status != 200 || v["expected_cash"].is_null() || v["over_short"].is_null() {
+            eprintln!(
+                "SELFTEST FAIL slice13 close till: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/pos/tills/{till_id}/closeout?format=csv"),
+            Some(&token),
+        )
+        .expect("z csv");
+        if status != 200
+            || !v["raw"]
+                .as_str()
+                .unwrap_or("")
+                .contains("metric,expected_cash")
+        {
+            eprintln!("SELFTEST FAIL slice13 z csv: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/pos/tills/{till_id}/deposit-report"),
+            Some(&token),
+        )
+        .expect("deposit");
+        if status != 200 || v.is_null() {
+            eprintln!("SELFTEST FAIL slice13 deposit: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/pos/tills/closeouts?limit=5", Some(&token)).expect("closeouts");
+        if status != 200 || v.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            eprintln!(
+                "SELFTEST FAIL slice13 closeouts list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice13 report-table+csv+till-open/x/z-close/deposit/closeouts ok");
+    }
+
+    // Slice 14: partial receive (backorder stays), balances,
+    // reorder point save/list, history, product record.
+    {
+        let (status, po) = http_post(
+            &base,
+            "/purchasing/orders",
+            &serde_json::json!({"vendor_id":"Benjamin Moore","lines":[
+                {"product_id":product_id,"qty":"3","uom":"gal","unit_cost":"50.00"}]}),
+            Some(&token),
+        )
+        .expect("po14");
+        let po14 = po["id"].as_str().unwrap_or("").to_string();
+        let line14 = po["lines"][0]["id"].clone();
+        if (status != 200 && status != 201) || po14.is_empty() {
+            eprintln!("SELFTEST FAIL slice14 po: {}", edge_error(status, &po));
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/purchasing/orders/{po14}/receive"),
+            &serde_json::json!({"lines":[{"line_id":line14,"product_id":product_id,"qty":"1"}]}),
+            Some(&token),
+        )
+        .expect("partial receive");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice14 partial receive: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/purchasing/orders", Some(&token)).expect("orders14");
+        let orders = v["purchase_orders"]
+            .as_array()
+            .cloned()
+            .or_else(|| v.as_array().cloned())
+            .unwrap_or_default();
+        let row = orders
+            .iter()
+            .find(|r| r["id"].as_str() == Some(&po14))
+            .cloned();
+        let received = row
+            .as_ref()
+            .map(|r| cell_text(&r["lines"][0]["received_qty"]))
+            .unwrap_or_default();
+        if status != 200 || received.parse::<f64>().ok() != Some(1.0) {
+            eprintln!("SELFTEST FAIL slice14 backorder received_qty={received}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/purchasing/orders/{po14}/receive"),
+            &serde_json::json!({"lines":[{"line_id":line14,"product_id":product_id,"qty":"2"}]}),
+            Some(&token),
+        )
+        .expect("receive rest");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice14 receive rest: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/inventory/balances", Some(&token)).expect("balances");
+        if status != 200
+            || !v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|r| r["product_id"].as_str() == Some(product_id.as_str()))
+                })
+                .unwrap_or(false)
+        {
+            eprintln!("SELFTEST FAIL slice14 balances: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/inventory/reorder-points",
+            &serde_json::json!({"product_id":product_id,"min_qty":"2","max_qty":"12","reorder_qty":"6"}),
+            Some(&token),
+        )
+        .expect("reorder save");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice14 reorder save: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/inventory/reorder-points", Some(&token)).expect("reorder list");
+        if status != 200
+            || !v
+                .as_array()
+                .map(|a| {
+                    a.iter().any(|r| {
+                        r["product_id"].as_str() == Some(product_id.as_str())
+                            && cell_text(&r["min_qty"]).parse::<f64>().ok() == Some(2.0)
+                    })
+                })
+                .unwrap_or(false)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice14 reorder list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/inventory/history?product_id={product_id}"),
+            Some(&token),
+        )
+        .expect("history");
+        if status != 200
+            || v["movements"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+        {
+            eprintln!("SELFTEST FAIL slice14 history: {}", edge_error(status, &v));
+            return 1;
+        }
+        let (status, v) = http_get(
+            &base,
+            &format!("/pos/inventory/products/{product_id}"),
+            Some(&token),
+        )
+        .expect("product get");
+        if status != 200 || v["id"].as_str() != Some(product_id.as_str()) {
+            eprintln!(
+                "SELFTEST FAIL slice14 product get: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice14 partial-receive+balances+reorder+history+product ok");
+    }
+
+    // Slice 15: swatch parse, base-vendor matching (32/48 never
+    // crossed), tint formula history list endpoint.
+    {
+        if parse_rgb_hex("#F2EFE6").is_none()
+            || parse_rgb_hex("F2EFE6").is_none()
+            || parse_rgb_hex("").is_some()
+            || parse_rgb_hex("#XYZXYZ").is_some()
+            || !base_vendor_matches("Sansin", "Sansin")
+            || base_vendor_matches("Sansin", "Benjamin Moore")
+            || !base_vendor_matches("Benjamin Moore · Gennex", "Benjamin Moore")
+            || base_vendor_matches("Benjamin Moore · Gennex", "Sansin")
+            || base_vendor_matches("Unknown", "Benjamin Moore")
+        {
+            eprintln!("SELFTEST FAIL slice15 swatch/base-vendor helpers");
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/pos/tinting/formulas?query=OC", Some(&token)).expect("formulas list");
+        if status != 200 || v.as_array().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice15 formulas list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice15 swatch+base-match(32/48)+colour-history-list ok");
+    }
+    println!(
+        "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
+              hold+resume ok quote ok return_doc={} refund={} db={}",
+        sale["doc_number"],
+        sale["grand_total"],
+        sale["change_due"],
+        ret["doc_number"],
+        ret["grand_total"],
+        db.display()
+    );
+    0
+}

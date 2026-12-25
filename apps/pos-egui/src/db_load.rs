@@ -1,0 +1,664 @@
+//! Read-only rusqlite loaders (catalog, colours, Daily
+//! Work queues, override approvers). Slice 16 modular
+//! split step 6: moved verbatim from main.rs.
+use crate::*;
+
+/// Manager/Admin approvers for the override PIN modal: id +
+/// display label only, read-only. Role names live in `roles`;
+/// if that table shape differs, fall back to every active user
+/// and let the edge refuse non-managers.
+pub(crate) fn load_override_users(path: &str) -> Vec<(String, String)> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        format!("file:{path}?mode=ro"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    ) else {
+        return Vec::new();
+    };
+    let queries = [
+        "SELECT u.id, COALESCE(u.display_name, u.email), r.name FROM users u \
+         JOIN roles r ON r.id = u.role_id \
+         WHERE u.active = 1 AND lower(r.name) IN ('manager','admin','administrator') \
+         ORDER BY u.display_name",
+        "SELECT id, COALESCE(display_name, email), '' FROM users WHERE active = 1 ORDER BY display_name",
+    ];
+    for q in queries {
+        if let Ok(mut stmt) = conn.prepare(q) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                let out: Vec<(String, String)> = rows
+                    .filter_map(|r| r.ok())
+                    .map(|(id, name, role)| {
+                        if role.is_empty() {
+                            (id, name)
+                        } else {
+                            (id, format!("{name} ({role})"))
+                        }
+                    })
+                    .collect();
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn load_db(
+    path: &str,
+) -> (
+    Vec<Product>,
+    Vec<Customer>,
+    Vec<String>,
+    String,
+    String,
+    String,
+    f64,
+    [String; 6], // code, country, region, postal, currency, timezone
+) {
+    let t = Instant::now();
+    // Slice 12 first run: a missing/empty DB path is a fresh
+    // install, not a crash — empty catalog, generated store/org
+    // ids the embedded edge then persists via ensure-store.
+    let fresh = |name: &str| {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            name.to_string(),
+            uuid::Uuid::now_v7().to_string(),
+            uuid::Uuid::now_v7().to_string(),
+            t.elapsed().as_secs_f64() * 1000.0,
+            [
+                "MAIN".to_string(),
+                "CA".to_string(),
+                "BC".to_string(),
+                String::new(),
+                "CAD".to_string(),
+                "America/Vancouver".to_string(),
+            ],
+        )
+    };
+    let conn = match rusqlite::Connection::open_with_flags(
+        format!("file:{}?mode=ro", path),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    ) {
+        Ok(c) => c,
+        Err(_) => return fresh("New store"),
+    };
+    let (store_id, org_id, store_name, store_fields) = conn
+        .query_row(
+            "SELECT id, org_id, name, COALESCE(code,''), COALESCE(country_code,''), \
+             COALESCE(region_code,''), COALESCE(postal_code,''), \
+             COALESCE(currency,''), COALESCE(timezone,'') FROM stores LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    [
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ],
+                ))
+            },
+        )
+        .unwrap_or_else(|_| {
+            (
+                uuid::Uuid::now_v7().to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                "New store".into(),
+                [
+                    "MAIN".to_string(),
+                    "CA".to_string(),
+                    "BC".to_string(),
+                    String::new(),
+                    "CAD".to_string(),
+                    "America/Vancouver".to_string(),
+                ],
+            )
+        });
+    let mut stmt = match conn.prepare(
+            "SELECT id, sku, name, COALESCE(json_extract(source_metadata_json,'$.Vendor'),''), \
+             COALESCE(category,''), COALESCE(upc,''), COALESCE(list_price,'0'), \
+             COALESCE(standard_cost,'0'), COALESCE(avg_cost,'0'), COALESCE(msrp,'0'), \
+             COALESCE(base_uom,'Each'), COALESCE(product_type,''), COALESCE(sheen,''), \
+             COALESCE(paint_base_code,''), COALESCE(color_name,''), COALESCE(size_code,''), \
+             COALESCE((SELECT SUM(CAST(delta_on_hand AS REAL)) FROM inventory_ledger WHERE product_id=products.id),0) \
+             FROM products WHERE is_active=1 ORDER BY sku",
+    ) {
+        Ok(stmt) => stmt,
+        // No products table yet: fresh DB, first-run setup path.
+        Err(_) => {
+            return (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                store_name,
+                store_id,
+                org_id,
+                t.elapsed().as_secs_f64() * 1000.0,
+                store_fields,
+            )
+        }
+    };
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, f64>(16)?,
+            ))
+        })
+        .expect("query products");
+    let mut products = Vec::new();
+    let mut vendors: Vec<String> = Vec::new();
+    for row in rows {
+        let (
+            id,
+            sku,
+            name,
+            vendor,
+            category,
+            upc,
+            list,
+            cost,
+            avg_cost,
+            msrp,
+            uom,
+            product_type,
+            sheen,
+            paint_base,
+            color_name,
+            size_code,
+            on_hand,
+        ) = row.expect("product row");
+        if !vendor.is_empty() && !vendors.contains(&vendor) {
+            vendors.push(vendor.clone());
+        }
+        let search_text =
+            format!("{} {} {} {} {}", sku, name, vendor, category, upc).to_lowercase();
+        products.push(Product {
+            id,
+            sku,
+            name,
+            vendor,
+            category,
+            upc,
+            list_cents: parse_cents(&list),
+            cost_cents: parse_cents(&cost),
+            avg_cost_cents: parse_cents(&avg_cost),
+            msrp_cents: parse_cents(&msrp),
+            uom,
+            product_type,
+            sheen,
+            paint_base,
+            color_name,
+            size_code,
+            on_hand: qty_str(on_hand),
+            allocated: "0".into(),
+            on_order: "0".into(),
+            available: qty_str(on_hand),
+            search_text,
+        });
+    }
+    vendors.sort();
+    // Real allocated / on-order (slice 5). Each aggregate is
+    // best-effort: a DB predating a table yields zeros, not a crash.
+    {
+        use std::collections::HashMap;
+        let agg = |sql: &str| -> HashMap<String, f64> {
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+                {
+                    for row in rows.flatten() {
+                        *map.entry(row.0).or_insert(0.0) += row.1;
+                    }
+                }
+            }
+            map
+        };
+        // Allocated: ledger committed (portal/BOPIS reservations)
+        // + open layaway lines (layaway posts no ledger entry).
+        let committed = agg(
+            "SELECT product_id, SUM(CAST(delta_committed AS REAL))              FROM inventory_ledger GROUP BY product_id",
+        );
+        let layaway = agg(
+            "SELECT tl.product_id, SUM(CAST(tl.qty AS REAL))              FROM transaction_lines tl              JOIN transactions t ON t.id = tl.transaction_id              WHERE t.doc_type = 'layaway' AND t.status = 'open'              GROUP BY tl.product_id",
+        );
+        // On order: ledger on-order + open PO remaining. Received
+        // qty is ledger-derived (po_receive), matching rp-db
+        // po_received_by_product, so the two can never disagree.
+        let ledger_on_order = agg(
+            "SELECT product_id, SUM(CAST(delta_on_order AS REAL))              FROM inventory_ledger GROUP BY product_id",
+        );
+        let po_remaining = agg(
+            "SELECT pol.product_id, SUM(CAST(pol.qty AS REAL) - COALESCE((                SELECT SUM(CAST(l.delta_on_hand AS REAL)) FROM inventory_ledger l                WHERE l.reference_id = po.id AND l.reason_type = 'po_receive'                  AND l.product_id = pol.product_id), 0))              FROM purchase_order_lines pol              JOIN purchase_orders po ON po.id = pol.po_id              WHERE po.status NOT IN ('received', 'cancelled')              GROUP BY pol.product_id",
+        );
+        for pr in products.iter_mut() {
+            let allocated = committed.get(&pr.id).copied().unwrap_or(0.0)
+                + layaway.get(&pr.id).copied().unwrap_or(0.0);
+            let on_order = ledger_on_order.get(&pr.id).copied().unwrap_or(0.0)
+                + po_remaining.get(&pr.id).copied().unwrap_or(0.0);
+            let on_hand: f64 = pr.on_hand.parse().unwrap_or(0.0);
+            pr.allocated = qty_str(allocated);
+            pr.on_order = qty_str(on_order);
+            pr.available = qty_str(on_hand - allocated);
+        }
+    }
+    // Customers (read-only). Real DB may legitimately have none.
+    let mut customers = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT c.id, c.account_number, COALESCE(c.customer_type,''), \
+         COALESCE(c.company_name,''), COALESCE(c.first_name,''), COALESCE(c.last_name,''), \
+         COALESCE(c.email,''), COALESCE(c.phone,''), COALESCE(c.address_line1,''), \
+         COALESCE(c.city,''), COALESCE(c.province,''), COALESCE(c.postal_code,''), \
+         COALESCE((SELECT name FROM price_levels WHERE id=c.price_level_id),''), \
+         COALESCE(c.price_level_id,''), \
+         COALESCE(c.credit_limit,'0'), c.charge_enabled, c.credit_hold, \
+         COALESCE(c.payment_terms,''), c.require_po_number, c.require_job_name, \
+         COALESCE(c.notes,'') FROM customers c \
+         WHERE c.merged_into IS NULL ORDER BY c.account_number",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, i64>(15)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, String>(17)?,
+                r.get::<_, i64>(18)?,
+                r.get::<_, i64>(19)?,
+                r.get::<_, String>(20)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (
+                    id,
+                    account,
+                    cust_type,
+                    company,
+                    first,
+                    last,
+                    email,
+                    phone,
+                    address,
+                    city,
+                    province,
+                    postal,
+                    price_level,
+                    price_level_id,
+                    credit,
+                    charge,
+                    hold,
+                    terms,
+                    req_po,
+                    req_job,
+                    notes,
+                ) = row;
+                let contact = format!("{first} {last}").trim().to_string();
+                let name = if !company.is_empty() {
+                    company
+                } else {
+                    contact.clone()
+                };
+                let search_text =
+                    format!("{account} {name} {contact} {email} {phone} {city}").to_lowercase();
+                customers.push(Customer {
+                    id,
+                    account,
+                    cust_type,
+                    name,
+                    contact,
+                    email,
+                    phone,
+                    address,
+                    city,
+                    province,
+                    postal,
+                    price_level,
+                    price_level_id,
+                    credit_limit_cents: parse_cents(&credit),
+                    charge_enabled: charge != 0,
+                    credit_hold: hold != 0,
+                    terms,
+                    require_po: req_po != 0,
+                    require_job: req_job != 0,
+                    notes,
+                    search_text,
+                });
+            }
+        }
+    }
+    (
+        products,
+        customers,
+        vendors,
+        store_name,
+        store_id,
+        org_id,
+        t.elapsed().as_secs_f64() * 1000.0,
+        store_fields,
+    )
+}
+
+pub(crate) fn open_ro(path: &str) -> Option<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(
+        format!("file:{path}?mode=ro"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()
+}
+
+/// Unified colour index (slice 5 stub): color_catalog rows +
+/// distinct tint_formulas snapshots, deduped by (system, code).
+/// The production index merges ColorX MCP (BM/Gennex 32) and Open
+/// Sansin Tint (48) at rp-edge startup; this local index is the
+/// GUI stub that proves the one-field search + ranking + timing.
+pub(crate) fn load_colours(path: &str) -> Vec<Colour> {
+    let mut out: Vec<Colour> = Vec::new();
+    let Some(conn) = open_ro(path) else {
+        return out;
+    };
+    let push = |c: Colour, out: &mut Vec<Colour>| {
+        let key = (c.system.to_lowercase(), c.code.to_lowercase());
+        if !out
+            .iter()
+            .any(|x| (x.system.to_lowercase(), x.code.to_lowercase()) == key)
+        {
+            out.push(c);
+        }
+    };
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT manufacturer, color_code, color_name, COALESCE(collection,''),          COALESCE(rgb_hex,''), COALESCE(recommended_base,'') FROM color_catalog          ORDER BY manufacturer, color_code",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for (mfr, code, name, collection, rgb, base) in rows.flatten() {
+                let lower = mfr.to_lowercase();
+                let (system, shots) = if lower.contains("sansin") {
+                    ("Sansin".to_string(), 48)
+                } else if lower.contains("benjamin")
+                    || lower.contains("moore")
+                    || lower.contains("gennex")
+                {
+                    ("Benjamin Moore · Gennex".to_string(), 32)
+                } else {
+                    (mfr.clone(), 0)
+                };
+                let search_text =
+                    format!("{code} {name} {system} {collection}").to_lowercase();
+                push(
+                    Colour {
+                        system,
+                        code,
+                        name,
+                        collection,
+                        rgb_hex: rgb,
+                        base,
+                        shots_per_fl_oz: shots,
+                        search_text,
+                        sansin: None,
+                    },
+                    &mut out,
+                );
+            }
+        }
+    }
+    // Formula history snapshots carry their own system + shots
+    // (migration 0043); older DBs without the columns just skip.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT color_code_snapshot, color_name_snapshot,          tint_system, shots_per_fl_oz FROM tint_formulas          ORDER BY color_code_snapshot",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for (code, name, system, shots) in rows.flatten() {
+                let search_text = format!("{code} {name} {system}").to_lowercase();
+                push(
+                    Colour {
+                        system,
+                        code,
+                        name,
+                        collection: "formula history".into(),
+                        rgb_hex: String::new(),
+                        base: String::new(),
+                        shots_per_fl_oz: shots,
+                        search_text,
+                        sansin: None,
+                    },
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Daily Work queues (slice 5; slice 11 adds row ids, layaway
+/// balances, and the will-call/deliveries split), read-only.
+/// Every queue is a real table: pos_holds, open quote/layaway
+/// transactions, open will-call/pickup and delivery fulfilment,
+/// open purchase orders.
+pub(crate) fn load_daily_work(path: &str) -> DailyWork {
+    let mut dw = DailyWork::default();
+    let Some(conn) = open_ro(path) else {
+        return dw;
+    };
+    let cust_name = "COALESCE(NULLIF(c.company_name,''), NULLIF(TRIM(COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')),''), 'Walk-in')";
+    // Holds: payload_json is the parked SaleInput cart.
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT id, payload_json, created_at FROM pos_holds ORDER BY created_at")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (id, payload, created) in rows.flatten() {
+                let v: serde_json::Value =
+                    serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+                let lines = v["lines"].as_array().map(|a| a.len()).unwrap_or(0);
+                dw.holds.push(QueueRow {
+                    doc: format!("Hold {}…", &id[..id.len().min(8)]),
+                    detail: format!("{lines} lines parked"),
+                    amount_cents: 0,
+                    when: created.chars().take(16).collect(),
+                    balance_cents: 0,
+                    id,
+                });
+            }
+        }
+    }
+    // Quotes + layaways share the shape; layaways also carry the
+    // balance owing (grand - deposit_paid - pos_fee_total: the
+    // deposit column excludes card surcharge, grand includes it).
+    let tx_queue = |doc_type: &str| -> Vec<QueueRow> {
+        let sql = format!(
+            "SELECT t.id, t.doc_number, {cust_name}, COALESCE(t.job_name,''),              t.grand_total, t.deposit_paid, t.pos_fee_total, t.created_at              FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.doc_type = '{doc_type}' AND t.status = 'open'              ORDER BY t.created_at"
+        );
+        let mut rows_out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            }) {
+                for (id, doc, who, job, total, deposit, fees, created) in rows.flatten() {
+                    let amount_cents = parse_cents(&total);
+                    rows_out.push(QueueRow {
+                        id,
+                        doc,
+                        detail: if job.is_empty() {
+                            who
+                        } else {
+                            format!("{who} · {job}")
+                        },
+                        amount_cents,
+                        when: created.chars().take(10).collect(),
+                        balance_cents: amount_cents - parse_cents(&deposit) - parse_cents(&fees),
+                    });
+                }
+            }
+        }
+        rows_out
+    };
+    dw.quotes = tx_queue("quote");
+    dw.layaways = tx_queue("layaway");
+    // Fulfilment, split by mode (slice 11): deliveries out the
+    // door vs will-call/pickup at the counter. Dated orders
+    // first (required_by), undated after.
+    {
+        let sql = format!(
+            "SELECT t.id, t.doc_number, {cust_name}, t.fulfillment_mode,              COALESCE(t.required_by,''), t.grand_total FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.fulfilment_state = 'open'                AND t.fulfillment_mode IN ('will_call','delivery','pickup')                AND t.doc_type IN ('sale','order') AND t.status != 'voided'              ORDER BY (t.required_by IS NULL), t.required_by, t.created_at"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (id, doc, who, mode, required_by, total) in rows.flatten() {
+                    let row = QueueRow {
+                        id,
+                        doc,
+                        detail: format!("{who} · {}", mode.replace('_', "-")),
+                        amount_cents: parse_cents(&total),
+                        when: if required_by.is_empty() {
+                            "no date".into()
+                        } else {
+                            format!("by {required_by}")
+                        },
+                        balance_cents: 0,
+                    };
+                    if mode == "delivery" {
+                        dw.deliveries.push(row);
+                    } else {
+                        dw.will_call.push(row);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT po.id, po.po_number, COALESCE(v.name, po.vendor_id), po.status,          po.total, po.created_at FROM purchase_orders po          LEFT JOIN vendors v ON v.id = po.vendor_id          WHERE po.status NOT IN ('received','cancelled')          ORDER BY po.created_at",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for (id, doc, vendor, status, total, created) in rows.flatten() {
+                dw.purchase_orders.push(QueueRow {
+                    id,
+                    doc,
+                    detail: format!("{vendor} · {}", status.replace('_', " ")),
+                    amount_cents: parse_cents(&total),
+                    when: created.chars().take(10).collect(),
+                    balance_cents: 0,
+                });
+            }
+        }
+    }
+    dw
+}
+
+/// Parse "#RRGGBB" / "RRGGBB" swatch hex; None when absent/bad.
+pub(crate) fn parse_rgb_hex(hex: &str) -> Option<egui::Color32> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(egui::Color32::from_rgb(
+        (v >> 16) as u8,
+        (v >> 8) as u8,
+        v as u8,
+    ))
+}
+
+/// Does a vendor's base fit a tint system? Sansin colours take
+/// Sansin bases (48 shots/fl oz); Gennex colours take Benjamin
+/// Moore bases (32). Unknown systems match nothing — never guess.
+pub(crate) fn base_vendor_matches(system: &str, vendor: &str) -> bool {
+    let sys = system.to_lowercase();
+    let ven = vendor.to_lowercase();
+    if sys.contains("sansin") {
+        ven.contains("sansin")
+    } else if sys.contains("gennex") || sys.contains("benjamin") || sys.contains("moore") {
+        ven.contains("benjamin") || ven.contains("moore")
+    } else {
+        false
+    }
+}
