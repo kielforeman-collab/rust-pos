@@ -143,3 +143,13 @@ Sales Summary/Detail from local transaction lines, History
 ledger movements). Purchasing receive loads PO lines and posts
 entered quantities only — partial receives leave the remainder
 on backorder. Modular split step 3: `src/mcp.rs` verbatim.
+Slice 15 (v0.17.0) "Colour-first Till": picking a colour with
+no base selected parks it as pending and suggests matching
+bases (Sansin colour -> Sansin base 48, Gennex -> Benjamin
+Moore base 32, recommended base first); adding a base attaches
+the MCP formula automatically. Customers appear in the same
+Till search field and attach on click with their price level.
+Colour rows show rgb_hex swatches; Colour history modal lists
+stored formulas (edge signed-in, local read-only otherwise)
+and parks the picked (system, code). Modular split step 4:
+`src/model.rs` verbatim.

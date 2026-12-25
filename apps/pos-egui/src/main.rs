@@ -44,6 +44,16 @@
 //! while read-only says so plainly. F1 Help overlay (F-keys +
 //! screens) and a cart-line backorder warning when qty exceeds
 //! available fold in.
+//! Slice 15 (v0.17.0) "Colour-first Till": picking a colour with
+//! no base line selected parks it as the pending colour and
+//! suggests matching bases (vendor by system, recommended base
+//! when known); adding a base attaches the formula automatically.
+//! Customers appear in the same Till search field and attach on
+//! click. Colour rows show their swatch (rgb_hex) and a Colour
+//! history modal lists stored formulas (edge when signed in,
+//! local tint_formulas read-only otherwise) — picking one parks
+//! that (system, code) colour, never auto-picked by name.
+//! Modular split step 4: model.rs extracted verbatim.
 //! Slice 14 (v0.16.0) "Inventory tabs depth + partial receive":
 //! item-record tabs are real — Properties (local + edge product),
 //! Purchasing & Stocking (balances + min/max reorder points,
@@ -96,136 +106,15 @@ mod config;
 mod edge_client;
 mod format;
 mod mcp;
+mod model;
 mod theme;
 
 use config::*;
 use edge_client::*;
 use format::*;
 use mcp::*;
+use model::*;
 use theme::*;
-
-#[derive(Clone)]
-struct Product {
-    id: String,
-    sku: String,
-    name: String,
-    vendor: String,
-    category: String,
-    upc: String,
-    list_cents: i64,
-    cost_cents: i64,
-    avg_cost_cents: i64,
-    msrp_cents: i64,
-    uom: String,
-    product_type: String,
-    sheen: String,
-    paint_base: String,
-    color_name: String,
-    size_code: String,
-    on_hand: String,
-    // Real stock states (slice 5): allocated = ledger committed +
-    // open layaway lines; on_order = ledger on-order + open PO
-    // remaining (ordered - po_receive ledger); available =
-    // on_hand - allocated. Will-call/delivery sales already deduct
-    // on_hand at checkout, so they are NOT counted in allocated
-    // (that would double-subtract); they live in Daily Work.
-    allocated: String,
-    on_order: String,
-    available: String,
-    search_text: String,
-}
-
-/// One row of the unified colour index. Identity is (system, code),
-/// never name alone (three BM "Cloud White"s + Sansin 2003).
-/// Shots-per-fluid-ounce travels with the system: Gennex 32,
-/// Sansin 48 — never silently converted.
-#[derive(Clone)]
-struct Colour {
-    system: String,
-    code: String,
-    name: String,
-    collection: String,
-    // Carried for the MCP formula fetch / swatch rendering step.
-    #[allow(dead_code)]
-    rgb_hex: String,
-    #[allow(dead_code)]
-    base: String,
-    shots_per_fl_oz: i64, // 0 = unknown system, labelled as such
-    search_text: String,
-    // Sansin identity (interior, product, family) from tint-mcp
-    // search_colours; identity is the whole tuple, never name alone.
-    sansin: Option<(bool, String, String)>,
-}
-
-#[derive(Clone)]
-struct QueueRow {
-    /// Hold id / transaction id / PO id — the row action acts on
-    /// THIS item (slice 11), never just switches screen.
-    id: String,
-    doc: String,
-    detail: String,
-    amount_cents: i64,
-    when: String,
-    /// Layaways only: grand_total - deposit_paid - pos_fee_total.
-    balance_cents: i64,
-}
-
-/// Daily Work queues, read-only from the store DB (Decor Daily Work
-/// takeaway: pending work is always visible, never buried).
-/// Fulfilment is split (slice 11): will-call/pickup at the
-/// counter vs deliveries out the door.
-#[derive(Clone, Default)]
-struct DailyWork {
-    holds: Vec<QueueRow>,
-    quotes: Vec<QueueRow>,
-    layaways: Vec<QueueRow>,
-    will_call: Vec<QueueRow>,  // will-call / pickup, open
-    deliveries: Vec<QueueRow>, // delivery, open
-    purchase_orders: Vec<QueueRow>,
-}
-
-impl DailyWork {
-    fn total(&self) -> usize {
-        self.holds.len()
-            + self.quotes.len()
-            + self.layaways.len()
-            + self.will_call.len()
-            + self.deliveries.len()
-            + self.purchase_orders.len()
-    }
-}
-
-#[derive(Clone)]
-struct Customer {
-    id: String,
-    account: String,
-    cust_type: String,
-    name: String,
-    contact: String,
-    email: String,
-    phone: String,
-    address: String,
-    city: String,
-    province: String,
-    postal: String,
-    price_level: String,
-    price_level_id: String,
-    credit_limit_cents: i64,
-    charge_enabled: bool,
-    credit_hold: bool,
-    terms: String,
-    require_po: bool,
-    require_job: bool,
-    notes: String,
-    search_text: String,
-}
-
-#[derive(Clone)]
-struct CartLine {
-    product: usize,
-    qty: i64,
-    note: Option<String>,
-}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
@@ -417,6 +306,10 @@ struct App {
     colours: Vec<Colour>,
     colour_query_cached: String,
     colour_hits: Vec<usize>,
+    // slice 15: colour-first pending colour + history modal
+    pending_colour: Option<Colour>,
+    colour_history_open: bool,
+    colour_history_lines: Vec<(String, String, String)>, // label, system, code
     colour_ms: f64,
     sansin_mcp: Option<SansinMcp>,
     sansin_mcp_failed: bool,
@@ -1508,6 +1401,35 @@ fn load_daily_work(path: &str) -> DailyWork {
     dw
 }
 
+/// Parse "#RRGGBB" / "RRGGBB" swatch hex; None when absent/bad.
+fn parse_rgb_hex(hex: &str) -> Option<egui::Color32> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(egui::Color32::from_rgb(
+        (v >> 16) as u8,
+        (v >> 8) as u8,
+        v as u8,
+    ))
+}
+
+/// Does a vendor's base fit a tint system? Sansin colours take
+/// Sansin bases (48 shots/fl oz); Gennex colours take Benjamin
+/// Moore bases (32). Unknown systems match nothing — never guess.
+fn base_vendor_matches(system: &str, vendor: &str) -> bool {
+    let sys = system.to_lowercase();
+    let ven = vendor.to_lowercase();
+    if sys.contains("sansin") {
+        ven.contains("sansin")
+    } else if sys.contains("gennex") || sys.contains("benjamin") || sys.contains("moore") {
+        ven.contains("benjamin") || ven.contains("moore")
+    } else {
+        false
+    }
+}
+
 impl App {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1707,6 +1629,9 @@ impl App {
             colours,
             colour_query_cached: String::new(),
             colour_hits: Vec::new(),
+            pending_colour: None,
+            colour_history_open: false,
+            colour_history_lines: Vec::new(),
             colour_ms: 0.0,
             sansin_mcp: None,
             sansin_mcp_failed: false,
@@ -1890,6 +1815,9 @@ impl App {
             .any(|a| a == "--demo-reports" || a == "--demo-closeout")
         {
             app.demo_reports_rows(args.iter().any(|a| a == "--demo-closeout"));
+        }
+        if args.iter().any(|a| a == "--demo-colour") {
+            app.demo_colour_rows();
         }
         if args.iter().any(|a| a == "--demo-inventory") {
             app.demo_inventory_rows();
@@ -3523,6 +3451,34 @@ fn selftest_checkout() -> i32 {
             return 1;
         }
         eprintln!("SELFTEST slice14 partial-receive+balances+reorder+history+product ok");
+    }
+
+    // Slice 15: swatch parse, base-vendor matching (32/48 never
+    // crossed), tint formula history list endpoint.
+    {
+        if parse_rgb_hex("#F2EFE6").is_none()
+            || parse_rgb_hex("F2EFE6").is_none()
+            || parse_rgb_hex("").is_some()
+            || parse_rgb_hex("#XYZXYZ").is_some()
+            || !base_vendor_matches("Sansin", "Sansin")
+            || base_vendor_matches("Sansin", "Benjamin Moore")
+            || !base_vendor_matches("Benjamin Moore · Gennex", "Benjamin Moore")
+            || base_vendor_matches("Benjamin Moore · Gennex", "Sansin")
+            || base_vendor_matches("Unknown", "Benjamin Moore")
+        {
+            eprintln!("SELFTEST FAIL slice15 swatch/base-vendor helpers");
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/pos/tinting/formulas?query=OC", Some(&token)).expect("formulas list");
+        if status != 200 || v.as_array().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice15 formulas list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice15 swatch+base-match(32/48)+colour-history-list ok");
     }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
@@ -5930,12 +5886,19 @@ impl App {
     fn attach_colour(&mut self, ci: usize) {
         let c = self.colours[ci].clone();
         let Some(li) = self.selected_line.filter(|i| *i < self.cart.len()) else {
+            // Colour-first (slice 15): park the colour, suggest
+            // bases, attach automatically when a base is added.
+            self.pending_colour = Some(c.clone());
             self.status_msg = Some((
-                true,
-                "Add a base paint line first, select it, then pick the colour.".into(),
+                false,
+                format!(
+                    "Colour {} {} ({}) picked — add a base paint line and the formula attaches.",
+                    c.code, c.name, c.system
+                ),
             ));
             return;
         };
+        self.pending_colour = None;
         let shots_label = if c.shots_per_fl_oz > 0 {
             format!(" · {} shots/fl oz", c.shots_per_fl_oz)
         } else {
@@ -6176,8 +6139,251 @@ impl App {
         self.colour_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
+    /// Bases that fit a pending colour: vendor by tint system
+    /// (Sansin colour -> Sansin base, Gennex -> Benjamin Moore),
+    /// recommended base first when the colour carries one.
+    fn attach_pending_colour(&mut self, pc: Colour) {
+        let ci = match self
+            .colours
+            .iter()
+            .position(|x| x.system == pc.system && x.code == pc.code && x.sansin == pc.sansin)
+        {
+            Some(i) => i,
+            None => {
+                self.colours.push(pc);
+                self.colours.len() - 1
+            }
+        };
+        self.attach_colour(ci);
+    }
+
+    fn base_suggestions(&self, c: &Colour) -> Vec<usize> {
+        let mut scored: Vec<(i64, usize)> = self
+            .products
+            .iter()
+            .enumerate()
+            .filter(|(_, pr)| base_vendor_matches(&c.system, &pr.vendor))
+            .map(|(i, pr)| {
+                let mut score = 0i64;
+                if !c.base.is_empty() && pr.paint_base.eq_ignore_ascii_case(c.base.trim()) {
+                    score -= 4;
+                }
+                if pr.on_hand.trim().parse::<f64>().unwrap_or(0.0) > 0.0 {
+                    score -= 2;
+                }
+                if pr.product_type.to_lowercase().contains("base")
+                    || pr.category.to_lowercase().contains("paint")
+                {
+                    score -= 1;
+                }
+                (score, i)
+            })
+            .collect();
+        scored.sort();
+        scored.into_iter().take(4).map(|(_, i)| i).collect()
+    }
+
+    /// Colour history modal data: edge formulas when signed in
+    /// (scoped to the attached customer when there is one),
+    /// otherwise local tint_formulas read-only.
+    fn load_colour_history(&mut self) {
+        self.colour_history_open = true;
+        let mut lines: Vec<(String, String, String)> = Vec::new();
+        if let (Some(base), Some((tok, _))) = (self.edge_base.clone(), self.session.clone()) {
+            let cust = self
+                .till_customer
+                .and_then(|i| self.customers.get(i))
+                .map(|c| c.id.clone());
+            // Edge requires a colour query or customer_id.
+            let q = self
+                .pending_colour
+                .as_ref()
+                .map(|c| c.code.clone())
+                .unwrap_or_else(|| self.till_search.trim().to_string());
+            let path = match &cust {
+                Some(id) => format!("/pos/tinting/formulas?customer_id={id}"),
+                None if !q.is_empty() => {
+                    format!("/pos/tinting/formulas?query={}", q.replace(' ', "%20"))
+                }
+                None => "/pos/tinting/formulas?query=".to_string(),
+            };
+            match http_get(&base, &path, Some(&tok)) {
+                Ok((200, v)) => {
+                    let rows = v.as_array().cloned().unwrap_or_default();
+                    for r in rows.iter().take(60) {
+                        lines.push((
+                            format!(
+                                "{} {} · {} · {} shots/fl oz · {}",
+                                cell_text(&r["color_code_snapshot"]),
+                                cell_text(&r["color_name_snapshot"]),
+                                cell_text(&r["tint_system"]),
+                                cell_text(&r["shots_per_fl_oz"]),
+                                cell_text(&r["dispensed_at"])
+                            ),
+                            cell_text(&r["tint_system"]),
+                            cell_text(&r["color_code_snapshot"]),
+                        ));
+                    }
+                    if lines.is_empty() {
+                        lines.push((
+                            "No stored formulas yet for this scope.".into(),
+                            String::new(),
+                            String::new(),
+                        ));
+                    }
+                }
+                Ok((st, v)) => lines.push((edge_error(st, &v), String::new(), String::new())),
+                Err(e) => lines.push((e, String::new(), String::new())),
+            }
+        } else {
+            let path = self.view_db_path();
+            if let Some(conn) = open_ro(&path) {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT color_code_snapshot, color_name_snapshot, tint_system, \
+                     shots_per_fl_oz, dispensed_at FROM tint_formulas \
+                     ORDER BY dispensed_at DESC LIMIT 60",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    }) {
+                        for (code, name, system, shots, when) in rows.flatten() {
+                            lines.push((
+                                format!("{code} {name} · {system} · {shots} shots/fl oz · {when}"),
+                                system,
+                                code,
+                            ));
+                        }
+                    }
+                }
+            }
+            if lines.is_empty() {
+                lines.push((
+                    "No local colour history — sign in (live/copy) for edge formulas.".into(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+        }
+        self.colour_history_lines = lines;
+    }
+
+    fn demo_colour_rows(&mut self) {
+        // Labelled DEMO colours/history for layout preview.
+        self.screen = Screen::Till;
+        self.cart.clear();
+        self.selected_line = None;
+        for (code, name, rgb) in [
+            ("OC-130", "Cloud White (DEMO)", "#F2EFE6"),
+            ("HC-172", "Revere Pewter (DEMO)", "#C7C0B2"),
+            ("2003", "Cloud White Sansin (DEMO)", "#EDEAE0"),
+        ] {
+            let sansin = code == "2003";
+            self.colours.push(Colour {
+                system: if sansin {
+                    "Sansin".into()
+                } else {
+                    "Benjamin Moore · Gennex".into()
+                },
+                code: code.into(),
+                name: name.into(),
+                collection: "DEMO".into(),
+                rgb_hex: rgb.into(),
+                base: String::new(),
+                shots_per_fl_oz: if sansin { 48 } else { 32 },
+                search_text: format!("{code} {name} cloud").to_lowercase(),
+                sansin: None,
+            });
+        }
+        self.pending_colour = self
+            .colours
+            .iter()
+            .find(|c| c.name.contains("Cloud White (DEMO)"))
+            .cloned();
+        self.till_search = "cloud".into();
+        self.colour_history_open = true;
+        self.colour_history_lines = vec![
+            (
+                "OC-130 Cloud White · Gennex · 32 shots/fl oz · 2026-12-20 (DEMO)".into(),
+                "Gennex".into(),
+                "OC-130".into(),
+            ),
+            (
+                "2003 Cloud White · Sansin · 48 shots/fl oz · 2026-12-21 (DEMO)".into(),
+                "Sansin".into(),
+                "2003".into(),
+            ),
+        ];
+        self.status_msg = Some((
+            false,
+            "DEMO colours (seed data) — pending colour parked, pick a base.".into(),
+        ));
+    }
+
     fn till(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        if self.colour_history_open {
+            let mut open = true;
+            let mut pick: Option<(String, String)> = None;
+            egui::Window::new("Colour history")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(640.0)
+                .default_pos([360.0, 110.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Stored formulas, newest first. Pick one to park that                              (system, code) colour — then add a base.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (label, system, code) in self.colour_history_lines.clone() {
+                            if code.is_empty() {
+                                ui.label(egui::RichText::new(label).size(15.0));
+                            } else if ui
+                                .add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                pick = Some((system, code));
+                            }
+                        }
+                    });
+                });
+            if !open {
+                self.colour_history_open = false;
+            }
+            if let Some((system, code)) = pick {
+                self.colour_history_open = false;
+                let found = self.colours.iter().position(|c| {
+                    c.code.eq_ignore_ascii_case(&code)
+                        && (c.system.to_lowercase().contains(&system.to_lowercase())
+                            || system.to_lowercase().contains("gennex")
+                                && c.system.to_lowercase().contains("gennex"))
+                });
+                match found {
+                    Some(ci) => self.attach_colour(ci),
+                    None => {
+                        self.status_msg = Some((
+                            true,
+                            format!(
+                                "{system} {code} is not in the local colour index — search it above."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         // F-keys mirror the right rail.
         let fkey = ui.ctx().input(|i| {
             [
@@ -6349,11 +6555,14 @@ impl App {
                         .strong()
                         .color(theme.accent),
                 );
+                if ui.button("Colour history").clicked() {
+                    self.load_colour_history();
+                }
                 ui.add_sized(
-                    [ui.available_width() - 150.0, 36.0],
+                    [ui.available_width() - 300.0, 36.0],
                     egui::TextEdit::singleline(&mut self.till_search)
                         .id(egui::Id::new("till_search"))
-                        .hint_text("SKU, UPC, product or colour name/code…")
+                        .hint_text("SKU, UPC, product, colour or customer…")
                         .font(egui::FontId::new(16.0, egui::FontFamily::Proportional)),
                 );
             });
@@ -6381,10 +6590,27 @@ impl App {
                     // Fixed panel, sized to content: product row +
                     // colour header + up to 4 colour rows. The grid
                     // below shrinks internally (available_height).
+                    let cust_n = if q.len() >= 2 {
+                        self.customers
+                            .iter()
+                            .filter(|c| c.search_text.contains(&q))
+                            .take(3)
+                            .count()
+                    } else {
+                        0
+                    };
                     let panel_h = if q.len() < 2 {
                         28.0
                     } else {
-                        38.0 + 30.0 + (self.colour_hits.len().max(1) as f32) * 32.0
+                        38.0
+                            + 30.0
+                            + (self.colour_hits.len().max(1) as f32) * 36.0
+                            + cust_n as f32 * 32.0
+                            + if self.pending_colour.is_some() {
+                                118.0
+                            } else {
+                                0.0
+                            }
                     };
                     ui.set_height(panel_h);
                     if q.len() < 2 {
@@ -6469,9 +6695,117 @@ impl App {
                                             self.selected_line = Some(self.cart.len() - 1);
                                         }
                                         self.till_search.clear();
+                                        if let Some(pc) = self.pending_colour.take() {
+                                            self.attach_pending_colour(pc);
+                                        }
                                     }
                                 }
                             });
+                    }
+                    // Customers in the same field (slice 15):
+                    // click attaches + applies their price level.
+                    if q.len() >= 2 {
+                        let cust_hits: Vec<usize> = self
+                            .customers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.search_text.contains(&q))
+                            .take(3)
+                            .map(|(i, _)| i)
+                            .collect();
+                        for i in cust_hits {
+                            let label = {
+                                let c = &self.customers[i];
+                                format!(
+                                    "Customer: {} · {} · {} · {}",
+                                    c.name, c.account, c.phone, c.price_level
+                                )
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                self.till_customer = Some(i);
+                                self.price_level =
+                                    level_index_for_customer(&self.customers[i]);
+                                self.status_msg = Some((
+                                    false,
+                                    format!("Customer {} attached.", self.customers[i].name),
+                                ));
+                                self.till_search.clear();
+                            }
+                        }
+                    }
+                    // Colour-first pending banner + base suggestions.
+                    if let Some(c) = self.pending_colour.clone() {
+                        ui.horizontal(|ui| {
+                            if let Some(rgb) = parse_rgb_hex(&c.rgb_hex) {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(22.0, 22.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 4.0, rgb);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Pending colour: {} {} · {} — pick a base:",
+                                    c.code, c.name, c.system
+                                ))
+                                .strong()
+                                .size(15.0)
+                                .color(theme.accent_dark),
+                            );
+                            if ui.button("Clear").clicked() {
+                                self.pending_colour = None;
+                            }
+                            if ui.button("Colour history").clicked() {
+                                self.load_colour_history();
+                            }
+                        });
+                        let bases = self.base_suggestions(&c);
+                        if bases.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No matching base in catalog — search a base above and add it.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        for i in bases {
+                            let label = {
+                                let pr = &self.products[i];
+                                format!(
+                                    "Add base: {} {} · {} · on hand {} · {}",
+                                    pr.sku,
+                                    pr.name,
+                                    pr.paint_base,
+                                    pr.on_hand,
+                                    money(pr.list_cents)
+                                )
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                self.cart.push(CartLine {
+                                    product: i,
+                                    qty: 1,
+                                    note: None,
+                                });
+                                self.selected_line = Some(self.cart.len() - 1);
+                                self.till_search.clear();
+                                if let Some(pc) = self.pending_colour.take() {
+                                    self.attach_pending_colour(pc);
+                                }
+                            }
+                        }
                     }
                     // Unified colour results (slice 5 stub): same
                     // field, (system, code) rows. Click attaches
@@ -6514,17 +6848,46 @@ impl App {
                                     c.code, c.name, c.collection, c.system, shots
                                 )
                             };
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::Button::new(
-                                        egui::RichText::new(label).size(15.0),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                attach = Some(ci);
-                            }
+                            ui.horizontal(|ui| {
+                                match parse_rgb_hex(&c.rgb_hex) {
+                                    Some(rgb) => {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(rect, 4.0, rgb);
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            4.0,
+                                            egui::Stroke::new(1.0, theme.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    None => {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            4.0,
+                                            egui::Stroke::new(1.0, theme.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(label).size(15.0),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    attach = Some(ci);
+                                }
+                            });
                         }
                         if let Some(ci) = attach {
                             self.attach_colour(ci);
@@ -12300,7 +12663,8 @@ fn main() -> eframe::Result {
             }
             "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
             | "--demo-help" | "--demo-layaway-pay" | "--demo-settings" | "--demo-firstrun"
-            | "--demo-reports" | "--demo-closeout" | "--demo-inventory" | "--demo-receive" => {}
+            | "--demo-reports" | "--demo-closeout" | "--demo-inventory" | "--demo-receive"
+            | "--demo-colour" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new
             }
