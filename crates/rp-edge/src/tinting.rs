@@ -62,6 +62,14 @@ pub struct CreateTintFormulaRequest {
     pub container_volume_ml: i32,
     pub sheen: Option<String>,
     pub colorants: Vec<CreateFormulaColorant>,
+    /// Slice 6: MCP snapshot provenance (e.g. "Gennex:OC-130",
+    /// "Sansin:2003"). Optional for older callers.
+    #[serde(default)]
+    pub external_formula_ref: Option<String>,
+    #[serde(default)]
+    pub tint_system: Option<String>,
+    #[serde(default)]
+    pub shots_per_fl_oz: Option<i32>,
 }
 
 impl Edge {
@@ -160,6 +168,23 @@ impl Edge {
                 )));
             }
         }
+        if let Some(declared) = request.shots_per_fl_oz {
+            if declared != shots_per_fl_oz {
+                return Err(EdgeError::InvalidInput(format!(
+                    "declared {declared} shots/fl oz, catalog system {tint_system} is {shots_per_fl_oz} — refusing mixed denominator"
+                )));
+            }
+        }
+        if let Some(declared) = &request.tint_system {
+            if !declared.eq_ignore_ascii_case(&tint_system)
+                && !(declared.to_lowercase().contains("moore")
+                    && tint_system.eq_ignore_ascii_case("Gennex"))
+            {
+                return Err(EdgeError::InvalidInput(format!(
+                    "declared tint system {declared}, colorants are {tint_system}"
+                )));
+            }
+        }
         let total_tint_cost = tint_cost(&lines)?.amount();
         let formula = TintFormula {
             id: Uuid::now_v7(),
@@ -179,7 +204,7 @@ impl Edge {
             total_tint_cost,
             tint_surcharge: Decimal::ZERO,
             dispenser_name: None,
-            external_formula_ref: None,
+            external_formula_ref: request.external_formula_ref.clone(),
             tint_system,
             shots_per_fl_oz,
             dispensed_at: chrono::Utc::now(),
