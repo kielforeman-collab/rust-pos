@@ -44,6 +44,23 @@
 //! while read-only says so plainly. F1 Help overlay (F-keys +
 //! screens) and a cart-line backorder warning when qty exceeds
 //! available fold in.
+//! Slice 12 (v0.14.0) "Settings depth + first-run setup": Settings
+//! is nine tabs (Store, Tax & eco, Users & roles, Hardware,
+//! Pricing, Tint MCP, Data/backup, Appearance, About) wired to the
+//! real edge admin endpoints — users create/edit/deactivate/PIN
+//! (hashes never shown), hardware printer/terminal config +
+//! diagnostics (no test-print endpoint exists; labelled), price
+//! levels + pricing-rule edit, backups + staged restore with
+//! confirm, audit-log viewer, sync/email status. Tint MCP commands
+//! are GUI-editable and persisted to the config file (env still
+//! overrides, GUI beats autodiscovery). Tax/eco rates are backend
+//! presets with no edit endpoint — displayed and labelled
+//! unverified (BC EHF table unverified), never invented. First
+//! run: a fresh DB path (or COPY/live edge reporting
+//! needs_setup) shows a GUI setup screen (store defaults CA/BC/
+//! CAD/America/Vancouver + first admin typed by the user, password
+//! never logged/stored in plaintext); a DB with users never
+//! triggers it, and read-only launch with no edge only banners.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -53,176 +70,16 @@
 use eframe::egui;
 use std::time::Instant;
 
-// ---------- theme tokens ----------
-// Token-based theming from the start (Kiel, Dec 24): screens read
-// Theme tokens, never hardcoded colours. This slice ships only the
-// clean default theme; Expanse/Mono/Dark/LCARS/TOS variants (see
-// apps/shared-themes) come later once screens settle.
-#[derive(Clone, Copy)]
-struct Theme {
-    #[allow(dead_code)] // theme variants (LCARS/Expanse) later
-    name: &'static str,
-    nav_bg: egui::Color32,
-    nav_bg_dark: egui::Color32,
-    nav_muted: egui::Color32,
-    nav_text_muted: egui::Color32,
-    accent: egui::Color32,
-    accent_dark: egui::Color32,
-    success: egui::Color32,
-    bg: egui::Color32,
-    panel: egui::Color32,
-    border: egui::Color32,
-    ink: egui::Color32,
-    muted: egui::Color32,
-    row_alt: egui::Color32,
-    row_selected: egui::Color32,
-    hover_bg: egui::Color32,
-    active_bg: egui::Color32,
-    selection_bg: egui::Color32,
-    amber_bg: egui::Color32,
-    amber_text: egui::Color32,
-    error: egui::Color32,
-    on_accent: egui::Color32,
-    radius: f32,
-    card_radius: f32,
-    spacing: f32,
-    font_body: f32,
-    font_small: f32,
-    font_heading: f32,
-}
+// Modular split step 1 (slice 12, see MODULAR-SPLIT.md): theme,
+// config persistence, and the embedded-edge HTTP client live in
+// their own modules; code moved verbatim, pub(crate) visibility.
+mod config;
+mod edge_client;
+mod theme;
 
-const CLEAN_THEME: Theme = Theme {
-    name: "Clean",
-    nav_bg: egui::Color32::from_rgb(0x1b, 0x3a, 0x5c),
-    nav_bg_dark: egui::Color32::from_rgb(0x13, 0x2c, 0x47),
-    nav_muted: egui::Color32::from_rgb(0x8f, 0xa6, 0xbb),
-    nav_text_muted: egui::Color32::from_rgb(0xb9, 0xcb, 0xdb),
-    accent: egui::Color32::from_rgb(0x0e, 0x7c, 0x86),
-    accent_dark: egui::Color32::from_rgb(0x0a, 0x63, 0x6b),
-    success: egui::Color32::from_rgb(0x1e, 0x8e, 0x4f),
-    bg: egui::Color32::from_rgb(0xee, 0xf1, 0xf4),
-    panel: egui::Color32::WHITE,
-    border: egui::Color32::from_rgb(0xd4, 0xdb, 0xe2),
-    ink: egui::Color32::from_rgb(0x1c, 0x27, 0x33),
-    muted: egui::Color32::from_rgb(0x5d, 0x6d, 0x7d),
-    row_alt: egui::Color32::from_rgb(0xf4, 0xf7, 0xfa),
-    row_selected: egui::Color32::from_rgb(0xdc, 0xe9, 0xf5),
-    hover_bg: egui::Color32::from_rgb(0xe3, 0xec, 0xf5),
-    active_bg: egui::Color32::from_rgb(0xd7, 0xea, 0xec),
-    selection_bg: egui::Color32::from_rgb(0xc9, 0xe6, 0xe9),
-    amber_bg: egui::Color32::from_rgb(0xff, 0xf4, 0xdb),
-    amber_text: egui::Color32::from_rgb(0x7a, 0x5a, 0x00),
-    error: egui::Color32::from_rgb(0xb0, 0x23, 0x2a),
-    on_accent: egui::Color32::WHITE,
-    radius: 6.0,
-    card_radius: 8.0,
-    spacing: 8.0,
-    font_body: 16.0,
-    font_small: 15.0,
-    font_heading: 22.0,
-};
-
-const EXPANSE_THEME: Theme = Theme {
-    name: "Expanse Ops",
-    nav_bg: egui::Color32::from_rgb(0x0a, 0x14, 0x24),
-    nav_bg_dark: egui::Color32::from_rgb(0x05, 0x0b, 0x16),
-    nav_muted: egui::Color32::from_rgb(0x6f, 0x8a, 0xa3),
-    nav_text_muted: egui::Color32::from_rgb(0xa9, 0xc6, 0xd8),
-    accent: egui::Color32::from_rgb(0xe8, 0x6a, 0x17),
-    accent_dark: egui::Color32::from_rgb(0xb8, 0x50, 0x0e),
-    success: egui::Color32::from_rgb(0x2e, 0xc4, 0x8a),
-    bg: egui::Color32::from_rgb(0x0d, 0x18, 0x2a),
-    panel: egui::Color32::from_rgb(0x14, 0x24, 0x3c),
-    border: egui::Color32::from_rgb(0x2a, 0x44, 0x63),
-    ink: egui::Color32::from_rgb(0xe6, 0xf2, 0xfa),
-    muted: egui::Color32::from_rgb(0x9d, 0xb8, 0xcc),
-    row_alt: egui::Color32::from_rgb(0x18, 0x2c, 0x48),
-    row_selected: egui::Color32::from_rgb(0x1f, 0x42, 0x66),
-    hover_bg: egui::Color32::from_rgb(0x1c, 0x36, 0x56),
-    active_bg: egui::Color32::from_rgb(0x24, 0x44, 0x6a),
-    selection_bg: egui::Color32::from_rgb(0x27, 0x52, 0x7d),
-    amber_bg: egui::Color32::from_rgb(0x3d, 0x2c, 0x10),
-    amber_text: egui::Color32::from_rgb(0xff, 0xc9, 0x7a),
-    error: egui::Color32::from_rgb(0xff, 0x7a, 0x7a),
-    on_accent: egui::Color32::WHITE,
-    radius: 4.0,
-    card_radius: 6.0,
-    spacing: 8.0,
-    font_body: 16.0,
-    font_small: 15.0,
-    font_heading: 22.0,
-};
-const LCARS_THEME: Theme = Theme {
-    name: "LCARS",
-    nav_bg: egui::Color32::from_rgb(0x00, 0x00, 0x00),
-    nav_bg_dark: egui::Color32::from_rgb(0x1a, 0x12, 0x2e),
-    nav_muted: egui::Color32::from_rgb(0x99, 0x99, 0xcc),
-    nav_text_muted: egui::Color32::from_rgb(0xcc, 0x99, 0xcc),
-    accent: egui::Color32::from_rgb(0xff, 0x99, 0x00),
-    accent_dark: egui::Color32::from_rgb(0xcc, 0x66, 0x66),
-    success: egui::Color32::from_rgb(0x99, 0xcc, 0x99),
-    bg: egui::Color32::BLACK,
-    panel: egui::Color32::from_rgb(0x11, 0x11, 0x22),
-    border: egui::Color32::from_rgb(0x66, 0x66, 0x99),
-    ink: egui::Color32::from_rgb(0xff, 0xcc, 0x99),
-    muted: egui::Color32::from_rgb(0x99, 0x99, 0xcc),
-    row_alt: egui::Color32::from_rgb(0x18, 0x18, 0x33),
-    row_selected: egui::Color32::from_rgb(0x33, 0x33, 0x66),
-    hover_bg: egui::Color32::from_rgb(0x22, 0x22, 0x44),
-    active_bg: egui::Color32::from_rgb(0x44, 0x33, 0x55),
-    selection_bg: egui::Color32::from_rgb(0x55, 0x44, 0x66),
-    amber_bg: egui::Color32::from_rgb(0x33, 0x22, 0x00),
-    amber_text: egui::Color32::from_rgb(0xff, 0xcc, 0x66),
-    error: egui::Color32::from_rgb(0xff, 0x66, 0x66),
-    on_accent: egui::Color32::BLACK,
-    radius: 14.0,
-    card_radius: 18.0,
-    spacing: 8.0,
-    font_body: 16.0,
-    font_small: 15.0,
-    font_heading: 22.0,
-};
-fn theme_by_name(n: &str) -> Theme {
-    match n.to_lowercase().as_str() {
-        "lcars" => LCARS_THEME,
-        "expanse" | "expanse ops" => EXPANSE_THEME,
-        _ => CLEAN_THEME,
-    }
-}
-fn load_theme() -> Theme {
-    let args: Vec<String> = std::env::args().collect();
-    for w in args.windows(2) {
-        if w[0] == "--theme" {
-            return theme_by_name(&w[1]);
-        }
-    }
-    std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|t| {
-            t.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("theme = ")
-                    .map(|v| v.trim_matches('"').to_string())
-            })
-        })
-        .map(|n| theme_by_name(&n))
-        .unwrap_or(CLEAN_THEME)
-}
-fn save_theme(name: &str) {
-    // Preserve other config lines (nav etc).
-    let path = config_path();
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = old
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("theme ="))
-        .map(|l| l.to_string())
-        .collect();
-    lines.push(format!("theme = \"{name}\""));
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&path, lines.join("\n") + "\n");
-}
+use config::*;
+use edge_client::*;
+use theme::*;
 
 #[derive(Clone)]
 struct Product {
@@ -356,6 +213,56 @@ enum Screen {
     Purchasing,
     Reports,
     Settings,
+}
+
+/// Slice 12 Settings tabs, in display order.
+const SETTINGS_TABS: [&str; 9] = [
+    "Store",
+    "Tax & eco",
+    "Users & roles",
+    "Hardware",
+    "Pricing",
+    "Tint MCP",
+    "Data / backup",
+    "Appearance",
+    "About",
+];
+const USER_ROLES: [&str; 6] = [
+    "Cashier",
+    "SalesAssociate",
+    "Warehouse",
+    "Driver",
+    "Manager",
+    "Admin",
+];
+
+/// One `/admin/users` row as shown — id/label/role/active only,
+/// never any hash (the endpoint does not return hashes).
+#[derive(Clone)]
+struct AdminUserRow {
+    id: String,
+    email: String,
+    name: String,
+    role: String,
+    active: bool,
+    has_password: bool,
+    has_pin: bool,
+}
+
+#[derive(Clone)]
+struct BackupRow {
+    name: String,
+    created: String,
+    size_bytes: u64,
+}
+
+#[derive(Clone)]
+struct PricingRuleLite {
+    id: String,
+    label: String,
+    calc_method: String,
+    calc_value: String,
+    min_margin: String,
 }
 
 struct App {
@@ -495,6 +402,55 @@ struct App {
     layaway_pay_text: String,
     layaway_pay_kind: usize, // 0 cash, 1 card, 2 charge
     layaway_pay_error: Option<String>,
+    // slice 12: Settings tabs + first-run setup
+    settings_tab: usize,
+    settings_fetched: [bool; 9],
+    tax_lines: Vec<String>,
+    admin_users: Vec<AdminUserRow>,
+    user_sel: Option<usize>,
+    uf_email: String,
+    uf_name: String,
+    uf_role: usize,
+    uf_active: bool,
+    uf_password: String,
+    uf_pin: String,
+    hw_receipt_host: String,
+    hw_receipt_port: String,
+    hw_zpl_host: String,
+    hw_zpl_port: String,
+    hw_provider: String,
+    hw_reader: String,
+    hw_location: String,
+    hw_lines: Vec<String>,
+    price_level_lines: Vec<String>,
+    pricing_rules: Vec<PricingRuleLite>,
+    rule_sel: Option<usize>,
+    rule_method: String,
+    rule_value: String,
+    rule_margin: String,
+    mcp_colorx_text: String,
+    mcp_sansin_text: String,
+    backups: Vec<BackupRow>,
+    backups_dir: String,
+    pending_restore: String,
+    restore_confirm: Option<String>,
+    audit_lines: Vec<String>,
+    sync_line: String,
+    email_line: String,
+    needs_setup: bool,
+    setup_banner: bool,
+    setup_dismissed: bool,
+    setup_demo: bool,
+    su_store_name: String,
+    su_store_code: String,
+    su_country: String,
+    su_region: String,
+    su_currency: String,
+    su_timezone: String,
+    su_admin_name: String,
+    su_admin_email: String,
+    su_password: String,
+    su_password2: String,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -960,18 +916,11 @@ fn mcp_cmd(system: &str) -> Result<String, String> {
             return Ok(v);
         }
     }
-    let key = if sansin {
-        "sansin_mcp = "
-    } else {
-        "colorx_mcp = "
-    };
-    if let Ok(t) = std::fs::read_to_string(config_path()) {
-        if let Some(v) = t.lines().find_map(|l| l.trim().strip_prefix(key)) {
-            let v = v.trim().trim_matches('"');
-            if !v.is_empty() {
-                return Ok(v.to_string());
-            }
-        }
+    // GUI-saved command (Settings -> Tint MCP) beats autodiscovery;
+    // the env var above still overrides both.
+    let key = if sansin { "sansin_mcp" } else { "colorx_mcp" };
+    if let Some(v) = config_get(key) {
+        return Ok(v);
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let cands: Vec<String> = if sansin {
@@ -994,9 +943,12 @@ fn mcp_cmd(system: &str) -> Result<String, String> {
         }
     }
     if sansin {
-        Err("Sansin tint-mcp not found — install Open Sansin Tint tint-mcp or set RP_SANSIN_MCP_CMD / sansin_mcp in config".into())
+        Err("Sansin tint-mcp not found — install Open Sansin Tint tint-mcp, or set its command in Settings -> Tint MCP".into())
     } else {
-        Err("ColorX MCP not found — install colorx-mcp or set RP_COLORX_MCP_CMD / colorx_mcp in config".into())
+        Err(
+            "ColorX MCP not found — install colorx-mcp, or set its command in Settings -> Tint MCP"
+                .into(),
+        )
     }
 }
 /// One-shot MCP tools/call over stdio (spawn per selection, never
@@ -1559,11 +1511,35 @@ fn load_db(
     [String; 6], // code, country, region, postal, currency, timezone
 ) {
     let t = Instant::now();
-    let conn = rusqlite::Connection::open_with_flags(
+    // Slice 12 first run: a missing/empty DB path is a fresh
+    // install, not a crash — empty catalog, generated store/org
+    // ids the embedded edge then persists via ensure-store.
+    let fresh = |name: &str| {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            name.to_string(),
+            uuid::Uuid::now_v7().to_string(),
+            uuid::Uuid::now_v7().to_string(),
+            t.elapsed().as_secs_f64() * 1000.0,
+            [
+                "MAIN".to_string(),
+                "CA".to_string(),
+                "BC".to_string(),
+                String::new(),
+                "CAD".to_string(),
+                "America/Vancouver".to_string(),
+            ],
+        )
+    };
+    let conn = match rusqlite::Connection::open_with_flags(
         format!("file:{}?mode=ro", path),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .unwrap_or_else(|e| panic!("cannot open DB read-only at {path}: {e}"));
+    ) {
+        Ok(c) => c,
+        Err(_) => return fresh("New store"),
+    };
     let (store_id, org_id, store_name, store_fields) = conn
         .query_row(
             "SELECT id, org_id, name, COALESCE(code,''), COALESCE(country_code,''), \
@@ -1588,14 +1564,20 @@ fn load_db(
         )
         .unwrap_or_else(|_| {
             (
-                String::new(),
-                String::new(),
-                "Store".into(),
-                Default::default(),
+                uuid::Uuid::now_v7().to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                "New store".into(),
+                [
+                    "MAIN".to_string(),
+                    "CA".to_string(),
+                    "BC".to_string(),
+                    String::new(),
+                    "CAD".to_string(),
+                    "America/Vancouver".to_string(),
+                ],
             )
         });
-    let mut stmt = conn
-        .prepare(
+    let mut stmt = match conn.prepare(
             "SELECT id, sku, name, COALESCE(json_extract(source_metadata_json,'$.Vendor'),''), \
              COALESCE(category,''), COALESCE(upc,''), COALESCE(list_price,'0'), \
              COALESCE(standard_cost,'0'), COALESCE(avg_cost,'0'), COALESCE(msrp,'0'), \
@@ -1603,8 +1585,22 @@ fn load_db(
              COALESCE(paint_base_code,''), COALESCE(color_name,''), COALESCE(size_code,''), \
              COALESCE((SELECT SUM(CAST(delta_on_hand AS REAL)) FROM inventory_ledger WHERE product_id=products.id),0) \
              FROM products WHERE is_active=1 ORDER BY sku",
-        )
-        .expect("prepare products");
+    ) {
+        Ok(stmt) => stmt,
+        // No products table yet: fresh DB, first-run setup path.
+        Err(_) => {
+            return (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                store_name,
+                store_id,
+                org_id,
+                t.elapsed().as_secs_f64() * 1000.0,
+                store_fields,
+            )
+        }
+    };
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -2101,13 +2097,29 @@ impl App {
     ) -> Self {
         let (products, customers, vendors, store_name, store_id, org_id, db_load_ms, sf) =
             load_db(&db_path);
-        // Embedded edge ONLY on an explicit DB copy (Edge::open writes).
+        // Embedded edge ONLY on an explicit DB copy (Edge::open writes)
+        // — or on a fresh DB path (missing/empty file), where first-run
+        // setup is the whole point and there is no real DB to protect.
+        let fresh_path = std::fs::metadata(&db_path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        let mut fresh_live = false;
         let (edge_base, checkout_db_label) = match &checkout_db {
             Some(copy_path) => match start_edge(copy_path, &store_id, &org_id, &store_name) {
                 Ok(base) => (Some(base), Some(copy_path.clone())),
                 Err(e) => {
                     eprintln!("checkout edge failed to start on copy: {e}");
                     (None, Some(format!("{copy_path} (edge failed: {e})")))
+                }
+            },
+            None if fresh_path => match start_edge(&db_path, &store_id, &org_id, &store_name) {
+                Ok(base) => {
+                    fresh_live = true;
+                    (Some(base), Some(format!("LIVE (new database): {db_path}")))
+                }
+                Err(e) => {
+                    eprintln!("first-run edge failed to start on fresh DB: {e}");
+                    (None, None)
                 }
             },
             None => (None, None),
@@ -2191,7 +2203,7 @@ impl App {
             checkout_db_label,
             store_id,
             org_id,
-            live_mode: false,
+            live_mode: fresh_live,
             login_email: String::new(),
             login_password: String::new(),
             session: None,
@@ -2280,6 +2292,74 @@ impl App {
             layaway_pay_text: String::new(),
             layaway_pay_kind: 0,
             layaway_pay_error: None,
+            settings_tab: 0,
+            settings_fetched: [false; 9],
+            tax_lines: Vec::new(),
+            admin_users: Vec::new(),
+            user_sel: None,
+            uf_email: String::new(),
+            uf_name: String::new(),
+            uf_role: 0,
+            uf_active: true,
+            uf_password: String::new(),
+            uf_pin: String::new(),
+            hw_receipt_host: String::new(),
+            hw_receipt_port: String::new(),
+            hw_zpl_host: String::new(),
+            hw_zpl_port: String::new(),
+            hw_provider: String::new(),
+            hw_reader: String::new(),
+            hw_location: String::new(),
+            hw_lines: Vec::new(),
+            price_level_lines: Vec::new(),
+            pricing_rules: Vec::new(),
+            rule_sel: None,
+            rule_method: String::new(),
+            rule_value: String::new(),
+            rule_margin: String::new(),
+            mcp_colorx_text: config_get("colorx_mcp").unwrap_or_default(),
+            mcp_sansin_text: config_get("sansin_mcp").unwrap_or_default(),
+            backups: Vec::new(),
+            backups_dir: String::new(),
+            pending_restore: String::new(),
+            restore_confirm: None,
+            audit_lines: Vec::new(),
+            sync_line: String::new(),
+            email_line: String::new(),
+            needs_setup: false,
+            setup_banner: false,
+            setup_dismissed: false,
+            setup_demo: false,
+            su_store_name: if store_name == "New store" {
+                String::new()
+            } else {
+                store_name.clone()
+            },
+            su_store_code: sf[0].clone(),
+            su_country: if sf[1].is_empty() {
+                "CA".into()
+            } else {
+                sf[1].clone()
+            },
+            su_region: if sf[2].is_empty() {
+                "BC".into()
+            } else {
+                sf[2].clone()
+            },
+            su_currency: if sf[4].is_empty() {
+                "CAD".into()
+            } else {
+                sf[4].clone()
+            },
+            su_timezone: if sf[5].is_empty() {
+                "America/Vancouver".into()
+            } else {
+                sf[5].clone()
+            },
+            su_admin_name: String::new(),
+            su_admin_email: String::new(),
+            su_password: String::new(),
+            su_password2: String::new(),
             screenshot_out,
             frames: 0,
             started,
@@ -2342,6 +2422,36 @@ impl App {
             );
             app.layaway_pay = Some(row);
         }
+        // Slice 12: --settings-tab <name> (screenshots), labelled
+        // demo rows, and the first-run check. With an edge up
+        // (COPY/live/fresh) setup-status is truth: needs_setup is
+        // exactly "users table empty", so Kiel's real DB (users
+        // exist) can never trigger the setup screen. With no edge,
+        // a zero-user DB only banners — read-only browsing is
+        // never blocked.
+        for w in args.windows(2) {
+            if w[0] == "--settings-tab" {
+                let want = w[1].to_lowercase();
+                if let Some(i) = SETTINGS_TABS
+                    .iter()
+                    .position(|t| t.to_lowercase().starts_with(&want))
+                {
+                    app.settings_tab = i;
+                    app.screen = Screen::Settings;
+                }
+            }
+        }
+        if args.iter().any(|a| a == "--demo-settings") {
+            app.demo_settings_rows();
+        }
+        if args.iter().any(|a| a == "--demo-firstrun") {
+            app.needs_setup = true;
+            app.setup_demo = true;
+        } else if app.edge_base.is_some() {
+            app.check_setup_status();
+        } else if db_user_count(&app.db_path) == Some(0) {
+            app.setup_banner = true;
+        }
         app
     }
 
@@ -2402,227 +2512,13 @@ impl App {
     }
 }
 
-// ---------- nav orientation config (persisted, plain file) ----------
-fn config_path() -> std::path::PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
-    std::path::PathBuf::from(base)
-        .join("rust-pos-egui")
-        .join("config.toml")
+/// Users in the DB, read-only; `None` when unreadable/no table.
+/// First-run banner logic only — the edge setup-status is truth.
+fn db_user_count(path: &str) -> Option<i64> {
+    let conn = open_ro(path)?;
+    conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .ok()
 }
-fn load_nav_top() -> bool {
-    // --nav top|left overrides for one run (screenshots); not persisted.
-    let args: Vec<String> = std::env::args().collect();
-    for w in args.windows(2) {
-        if w[0] == "--nav" {
-            return w[1] == "top";
-        }
-    }
-    std::fs::read_to_string(config_path())
-        .map(|t| t.lines().any(|l| l.trim() == "nav = \"top\""))
-        .unwrap_or(false)
-}
-fn save_nav_top(top: bool) {
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = old
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("nav ="))
-        .map(|l| l.to_string())
-        .collect();
-    lines.push(format!("nav = \"{}\"", if top { "top" } else { "left" }));
-    let _ = std::fs::write(&path, lines.join("\n") + "\n");
-}
-
-// ---------- embedded rp-edge checkout client (DB copy only) ----------
-// Same shape as Tauri: Edge + router on 127.0.0.1:0, bearer session.
-// Edge::open migrates/seeds (writes), so callers must pass a COPY.
-fn start_edge(
-    copy_path: &str,
-    store_id: &str,
-    org_id: &str,
-    store_name: &str,
-) -> Result<String, String> {
-    use std::sync::mpsc;
-    let store_uuid: uuid::Uuid = store_id.parse().map_err(|e| format!("store id: {e}"))?;
-    let org_uuid: uuid::Uuid = org_id.parse().map_err(|e| format!("org id: {e}"))?;
-    let (tx, rx) = mpsc::channel::<Result<String, String>>();
-    let db_url = format!("sqlite:{copy_path}");
-    let name = store_name.to_string();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async move {
-            let config = rp_edge::EdgeConfig {
-                store_id: store_uuid,
-                org_id: org_uuid,
-                db_url,
-                store_name: name,
-                currency: rp_domain::Currency::Cad,
-                surcharge_rules: rp_edge::EdgeConfig::default_surcharge_rules(
-                    rp_domain::Currency::Cad,
-                ),
-            };
-            let edge = match rp_edge::Edge::open(config).await {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("Edge::open: {e}")));
-                    return;
-                }
-            };
-            if let Err(e) = edge.ensure_configured_store(Some("CA"), Some("BC")).await {
-                let _ = tx.send(Err(format!("ensure store: {e}")));
-                return;
-            }
-            // Standalone terminal: cashier keys card amount on the
-            // external terminal. Never a mock-approve provider here.
-            edge.set_payment_provider(std::sync::Arc::new(rp_payments::StandaloneTerminal::new()));
-            let router = rp_edge::http::router(edge);
-            let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("bind: {e}")));
-                    return;
-                }
-            };
-            let addr = listener.local_addr().unwrap();
-            let _ = tx.send(Ok(format!("http://127.0.0.1:{}", addr.port())));
-            let _ = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await;
-        });
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(30))
-        .map_err(|e| format!("edge start timeout: {e}"))?
-}
-
-/// Minimal HTTP/1.1 JSON POST to the loopback edge (no extra client dep).
-fn http_post(
-    base: &str,
-    path: &str,
-    body: &serde_json::Value,
-    token: Option<&str>,
-) -> Result<(u16, serde_json::Value), String> {
-    use std::io::{Read, Write};
-    let host = base.strip_prefix("http://").unwrap_or(base);
-    let mut stream =
-        std::net::TcpStream::connect(host).map_err(|e| format!("connect edge: {e}"))?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-        .ok();
-    let payload = body.to_string();
-    let auth = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n{auth}Connection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("read: {e}"))?;
-    let status: u16 = raw
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body_text = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    // De-chunk if needed.
-    let decoded;
-    let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new();
-        let mut rest = body_text;
-        loop {
-            let Some((size_line, after)) = rest.split_once("\r\n") else {
-                break;
-            };
-            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
-                break;
-            };
-            if size == 0 {
-                break;
-            }
-            out.push_str(&after[..size.min(after.len())]);
-            rest = &after[size.min(after.len())..];
-            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
-        }
-        decoded = out;
-        &decoded
-    } else {
-        body_text
-    };
-    let value =
-        serde_json::from_str(body_text).unwrap_or_else(|_| serde_json::json!({"raw": body_text}));
-    Ok((status, value))
-}
-
-fn http_get(
-    base: &str,
-    path: &str,
-    token: Option<&str>,
-) -> Result<(u16, serde_json::Value), String> {
-    use std::io::{Read, Write};
-    let host = base.strip_prefix("http://").unwrap_or(base);
-    let mut stream =
-        std::net::TcpStream::connect(host).map_err(|e| format!("connect edge: {e}"))?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-        .ok();
-    let auth = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("read: {e}"))?;
-    let status: u16 = raw
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body_text = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    let decoded;
-    let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new();
-        let mut rest = body_text;
-        loop {
-            let Some((size_line, after)) = rest.split_once("\r\n") else {
-                break;
-            };
-            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
-                break;
-            };
-            if size == 0 {
-                break;
-            }
-            out.push_str(&after[..size.min(after.len())]);
-            rest = &after[size.min(after.len())..];
-            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
-        }
-        decoded = out;
-        &decoded
-    } else {
-        body_text
-    };
-    Ok((
-        status,
-        serde_json::from_str(body_text).unwrap_or_else(|_| serde_json::json!({"raw": body_text})),
-    ))
-}
-
 fn money_cents(v: &serde_json::Value) -> i64 {
     // Money serializes as {amount, currency}; Decimal may be string.
     if let Some(a) = v.get("amount") {
@@ -2637,33 +2533,6 @@ fn money_cents(v: &serde_json::Value) -> i64 {
         return parse_cents(t);
     }
     0
-}
-
-fn edge_error(status: u16, v: &serde_json::Value) -> String {
-    v.get("error")
-        .and_then(|e| e.as_str())
-        .map(|e| format!("HTTP {status}: {e}"))
-        .unwrap_or_else(|| format!("HTTP {status}: {v}"))
-}
-
-/// Counter-plain version of an edge refusal (slice 11): the
-/// edge's own message without the HTTP / "invalid input:"
-/// plumbing, for dialogs and Daily Work actions.
-fn plain_edge_error(status: u16, v: &serde_json::Value) -> String {
-    let raw = v
-        .get("error")
-        .and_then(|e| e.as_str())
-        .unwrap_or("the edge refused that");
-    let msg = raw
-        .strip_prefix("invalid input: ")
-        .or_else(|| raw.strip_prefix("not found: "))
-        .or_else(|| raw.strip_prefix("payment declined: "))
-        .unwrap_or(raw);
-    let mut chars = msg.chars();
-    match chars.next() {
-        Some(first) => format!("{}{} (HTTP {status})", first.to_uppercase(), chars.as_str()),
-        None => format!("The edge refused that (HTTP {status})"),
-    }
 }
 
 /// Disposable-DB end-to-end checkout proof: fresh file, first-admin
@@ -3679,6 +3548,324 @@ fn selftest_checkout() -> i32 {
         }
         eprintln!("SELFTEST slice11 layaway-pay+quote-convert+fulfilment-split+row-ids ok");
     }
+    // Slice 12: Settings depth + first-run setup. Main disposable
+    // DB already has users: setup-status false, second setup 409.
+    // A second fresh DB proves the first-run round-trip; settings
+    // endpoints run against the disposable DBs only.
+    {
+        let (status, v) = http_get(&base, "/pos/auth/setup-status", None).expect("setup-status");
+        if status != 200 || v["needs_setup"].as_bool() != Some(false) {
+            eprintln!("SELFTEST FAIL slice12 setup-status with users: {v}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"second@example.invalid","display_name":"Second",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("second setup");
+        if status != 409 {
+            eprintln!(
+                "SELFTEST FAIL slice12 second setup not 409: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Fresh DB first-run: needs_setup -> setup -> store save ->
+        // status false -> second setup refused -> backup + staged
+        // restore on this disposable DB only.
+        let fresh_db = dir.join("fresh12.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", fresh_db.display()));
+        }
+        let fresh_base = match start_edge(
+            &fresh_db.to_string_lossy(),
+            "00000000-0000-0000-0000-00000000a012",
+            "00000000-0000-0000-0000-00000000b012",
+            "Fresh Store",
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("SELFTEST FAIL slice12 fresh edge: {e}");
+                return 1;
+            }
+        };
+        let (status, v) =
+            http_get(&fresh_base, "/pos/auth/setup-status", None).expect("fresh status");
+        if status != 200 || v["needs_setup"].as_bool() != Some(true) {
+            eprintln!("SELFTEST FAIL slice12 fresh needs_setup: {v}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"fresh-admin@example.invalid","display_name":"Fresh Admin",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("fresh setup");
+        if status != 201 || v["token"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice12 fresh setup: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let fresh_token = v["token"].as_str().unwrap_or_default().to_string();
+        let (status, v) = http_post(
+            &fresh_base,
+            "/admin/store",
+            &serde_json::json!({"name":"Fresh Store","code":"MAIN","country_code":"CA",
+                "region_code":"BC","currency":"CAD","timezone":"America/Vancouver"}),
+            Some(&fresh_token),
+        )
+        .expect("fresh store save");
+        if status != 200
+            || v["store"]["name"].as_str() != Some("Fresh Store")
+            || v["active_tax_preset"]["region_code"].as_str() != Some("BC")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 fresh store: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) =
+            http_get(&fresh_base, "/pos/auth/setup-status", None).expect("fresh status 2");
+        if status != 200 || v["needs_setup"].as_bool() != Some(false) {
+            eprintln!("SELFTEST FAIL slice12 fresh status after setup: {v}");
+            return 1;
+        }
+        let (status, _) = http_post(
+            &fresh_base,
+            "/pos/auth/setup",
+            &serde_json::json!({"email":"again@example.invalid","display_name":"Again",
+                "password":"selftest-throwaway-password"}),
+            None,
+        )
+        .expect("fresh second setup");
+        if status != 409 {
+            eprintln!("SELFTEST FAIL slice12 fresh second setup not 409: {status}");
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            "/admin/backups",
+            &serde_json::json!({}),
+            Some(&fresh_token),
+        )
+        .expect("fresh backup");
+        let backup_name = v["file_name"].as_str().unwrap_or("").to_string();
+        if status != 201 || backup_name.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice12 backup-now: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &fresh_base,
+            &format!("/admin/backups/{backup_name}/restore"),
+            &serde_json::json!({}),
+            Some(&fresh_token),
+        )
+        .expect("fresh restore stage");
+        if status != 202 || v["restart_required"].as_bool() != Some(true) {
+            eprintln!(
+                "SELFTEST FAIL slice12 staged restore: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // Settings fetches on the main disposable DB.
+        let (status, v) = http_get(&base, "/admin/users", Some(&token)).expect("users");
+        let users_text = v.to_string();
+        if status != 200
+            || !users_text.contains("selftest@example.invalid")
+            || users_text.contains("password_hash")
+            || users_text.contains("counter_pin_hash")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 users list/hash leak: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/admin/users",
+            &serde_json::json!({"email":"clerk12@example.invalid","display_name":"Clerk Twelve",
+                "role":"Cashier","pin":"2468","active":true}),
+            Some(&token),
+        )
+        .expect("create user");
+        let clerk_id = v["id"].as_str().unwrap_or("").to_string();
+        if status != 201 || clerk_id.is_empty() || v["has_pin"].as_bool() != Some(true) {
+            eprintln!(
+                "SELFTEST FAIL slice12 create user: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            &format!("/admin/users/{clerk_id}"),
+            &serde_json::json!({"role":"SalesAssociate","active":false,"pin":"1357"}),
+            Some(&token),
+        )
+        .expect("update user");
+        if status != 200
+            || v["active"].as_bool() != Some(false)
+            || v["role"].as_str() != Some("SalesAssociate")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 update/deactivate user: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/admin/hardware", Some(&token)).expect("hardware");
+        if status != 200 || v["effective_terminal_provider"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice12 hardware get: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/admin/hardware",
+            &serde_json::json!({"receipt_printer_host":null,"receipt_printer_port":null,
+                "zpl_printer_host":null,"zpl_printer_port":null,
+                "terminal_provider":"standalone","terminal_reader_id":null,
+                "terminal_location_id":null}),
+            Some(&token),
+        )
+        .expect("hardware save");
+        if status != 200 || v["settings"]["terminal_provider"].as_str() != Some("standalone") {
+            eprintln!(
+                "SELFTEST FAIL slice12 hardware save: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_post(
+            &base,
+            "/pos/hardware/diagnostics",
+            &serde_json::json!({"scanner_samples":[]}),
+            Some(&token),
+        )
+        .expect("diagnostics");
+        if status != 200 || v["summary"].as_str().is_none() || v["terminal"].is_null() {
+            eprintln!(
+                "SELFTEST FAIL slice12 diagnostics: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pricing/levels", Some(&token)).expect("levels");
+        let levels_text = v.to_string();
+        if status != 200
+            || !levels_text.contains("Retail")
+            || !levels_text.contains("Gold")
+            || !levels_text.contains("Platinum")
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 price levels: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pricing/rules", Some(&token)).expect("rules");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 pricing rules: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        if let Some(rule) = v.as_array().and_then(|a| a.first()).cloned() {
+            let (status, v) = http_post(
+                &base,
+                "/pricing/rules",
+                &serde_json::json!({"rules":[{
+                    "id": rule["id"],
+                    "calc_method": rule["calc_method"],
+                    "calc_value": rule["calc_value"],
+                    "min_margin_floor": rule["min_margin_floor"],
+                }]}),
+                Some(&token),
+            )
+            .expect("rule save same value");
+            if status != 200 {
+                eprintln!(
+                    "SELFTEST FAIL slice12 rule save: {}",
+                    edge_error(status, &v)
+                );
+                return 1;
+            }
+        }
+        let (status, v) = http_get(&base, "/admin/backups", Some(&token)).expect("backups");
+        if status != 200 || !v["backups"].is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 backups list: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) =
+            http_get(&base, "/admin/audit-logs?limit=5", Some(&token)).expect("audit");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 audit logs: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pos/sync/state", Some(&token)).expect("sync");
+        if status != 200 || v["pending_count"].is_null() {
+            eprintln!(
+                "SELFTEST FAIL slice12 sync state: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, v) = http_get(&base, "/pos/email/log?limit=5", Some(&token)).expect("email");
+        if status != 200 || !v.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice12 email log: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        // MCP GUI config save/load round-trip on a temp config file,
+        // preserving unrelated lines.
+        let cfg = dir.join("slice12-config.toml");
+        std::fs::write(&cfg, "nav = \"left\"\ntheme = \"Clean\"\n").expect("seed config");
+        config_set_at(&cfg, "colorx_mcp", Some("/opt/demo/colorx-mcp")).expect("save colorx mcp");
+        config_set_at(&cfg, "sansin_mcp", Some("/opt/demo/tint-mcp --stdio"))
+            .expect("save sansin mcp");
+        if config_get_at(&cfg, "colorx_mcp").as_deref() != Some("/opt/demo/colorx-mcp")
+            || config_get_at(&cfg, "sansin_mcp").as_deref() != Some("/opt/demo/tint-mcp --stdio")
+            || config_get_at(&cfg, "nav").as_deref() != Some("left")
+            || config_get_at(&cfg, "theme").as_deref() != Some("Clean")
+        {
+            eprintln!("SELFTEST FAIL slice12 MCP config round-trip");
+            return 1;
+        }
+        config_set_at(&cfg, "colorx_mcp", None).expect("clear colorx mcp");
+        if config_get_at(&cfg, "colorx_mcp").is_some()
+            || config_get_at(&cfg, "sansin_mcp").is_none()
+        {
+            eprintln!("SELFTEST FAIL slice12 MCP config clear");
+            return 1;
+        }
+        eprintln!(
+            "SELFTEST slice12 settings(users/hardware/pricing/backups/audit/sync/email)+mcp-config+firstrun(fresh setup, 409 second, staged restore) ok"
+        );
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -3690,159 +3877,6 @@ fn selftest_checkout() -> i32 {
         db.display()
     );
     0
-}
-
-fn style(ctx: &egui::Context, theme: Theme) {
-    let mut v = egui::Visuals::light();
-    v.panel_fill = theme.bg;
-    v.window_fill = theme.panel;
-    v.extreme_bg_color = theme.panel;
-    v.faint_bg_color = theme.row_alt;
-    v.override_text_color = Some(theme.ink);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme.border);
-    v.widgets.inactive.bg_fill = theme.panel;
-    v.widgets.inactive.weak_bg_fill = theme.row_alt;
-    v.widgets.hovered.weak_bg_fill = theme.hover_bg;
-    v.widgets.active.weak_bg_fill = theme.active_bg;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.border);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, theme.ink);
-    v.widgets.hovered.bg_fill = theme.hover_bg;
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme.ink);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme.ink);
-    v.widgets.open.bg_fill = theme.panel;
-    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, theme.ink);
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
-    v.widgets.active.bg_fill = theme.active_bg;
-    v.selection.bg_fill = theme.selection_bg;
-    v.selection.stroke = egui::Stroke::new(1.0, theme.accent_dark);
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = egui::CornerRadius::same(theme.radius as u8);
-    }
-    ctx.set_visuals_of(egui::Theme::Light, v.clone());
-    ctx.set_visuals_of(egui::Theme::Dark, v);
-    let mut s = (*ctx.style_of(egui::Theme::Light)).clone();
-    s.text_styles.insert(
-        egui::TextStyle::Body,
-        egui::FontId::new(theme.font_body, egui::FontFamily::Proportional),
-    );
-    s.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::new(theme.font_body, egui::FontFamily::Proportional),
-    );
-    s.text_styles.insert(
-        egui::TextStyle::Heading,
-        egui::FontId::new(theme.font_heading, egui::FontFamily::Proportional),
-    );
-    s.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::new(theme.font_small, egui::FontFamily::Proportional),
-    );
-    s.text_styles.insert(
-        egui::TextStyle::Monospace,
-        egui::FontId::new(15.0, egui::FontFamily::Monospace),
-    );
-    s.spacing.item_spacing = egui::vec2(theme.spacing, 5.0);
-    s.spacing.button_padding = egui::vec2(12.0, 7.0);
-    s.spacing.interact_size.y = 34.0;
-    ctx.set_style_of(egui::Theme::Light, s.clone());
-    ctx.set_style_of(egui::Theme::Dark, s);
-    ctx.set_theme(egui::Theme::Light);
-}
-
-fn card<R>(theme: Theme, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(theme.panel)
-        .stroke(egui::Stroke::new(1.0, theme.border))
-        .corner_radius(theme.card_radius)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, add)
-        .inner
-}
-
-fn nav_item(theme: Theme, ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, 6.0, theme.accent);
-    } else if enabled && resp.hovered() {
-        painter.rect_filled(rect, 6.0, theme.nav_bg_dark);
-    }
-    let color = if enabled || selected {
-        theme.on_accent
-    } else {
-        theme.nav_muted
-    };
-    painter.text(
-        rect.left_center() + egui::vec2(14.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::new(15.0, egui::FontFamily::Proportional),
-        color,
-    );
-    enabled && resp.clicked()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn col_text(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    x: f32,
-    w: f32,
-    text: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-    right: bool,
-) {
-    let clip = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x + x, rect.min.y),
-        egui::vec2(w, rect.height()),
-    );
-    let painter = ui.painter().with_clip_rect(clip);
-    let pos = if right {
-        egui::pos2(clip.max.x, clip.center().y)
-    } else {
-        egui::pos2(clip.min.x, clip.center().y)
-    };
-    painter.text(
-        pos,
-        if right {
-            egui::Align2::RIGHT_CENTER
-        } else {
-            egui::Align2::LEFT_CENTER
-        },
-        text,
-        font,
-        color,
-    );
-}
-
-fn col_text_center(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    x: f32,
-    w: f32,
-    text: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-) {
-    let clip = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x + x, rect.min.y),
-        egui::vec2(w, rect.height()),
-    );
-    ui.painter().with_clip_rect(clip).text(
-        clip.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font,
-        color,
-    );
 }
 
 impl eframe::App for App {
@@ -4037,14 +4071,40 @@ impl eframe::App for App {
                     .fill(theme.bg)
                     .inner_margin(egui::Margin::same(12)),
             )
-            .show(ui, |ui| match self.screen {
+            .show(ui, |ui| {
+                if self.needs_setup && !self.setup_dismissed {
+                    self.setup_screen(ui);
+                    return;
+                }
+                if self.setup_banner && self.edge_base.is_none() {
+                    egui::Frame::new()
+                        .fill(theme.amber_bg)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "First-run setup is still needed (no users yet). Browsing stays read-only until you enable live mode and create the first admin.",
+                                    )
+                                    .color(theme.amber_text),
+                                );
+                                if ui.button("Enable live mode + set up").clicked() {
+                                    self.enable_live_mode();
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+                match self.screen {
                 Screen::DailyWork => self.daily_work_screen(ui),
                 Screen::Till => self.till(ui),
                 Screen::Inventory => self.inventory(ui),
                 Screen::Customers => self.customers_screen(ui),
                 Screen::Purchasing => self.purchasing_screen(ui),
                 Screen::Reports => self.reports_screen(ui),
-                Screen::Settings => self.settings_screen(ui),
+                    Screen::Settings => self.settings_screen(ui),
+                }
             });
         self.modals(&ctx);
         self.slice10_modals(&ctx);
@@ -4093,6 +4153,8 @@ impl App {
                     "Live mode on. Sign in on Till, then saving writes to the real store database."
                         .into(),
                 ));
+                self.setup_banner = false;
+                self.check_setup_status();
             }
             Err(e) => {
                 self.status_msg = Some((true, format!("Could not enable live mode: {e}")));
@@ -4153,6 +4215,7 @@ impl App {
                     .unwrap_or(&self.login_email)
                     .to_string();
                 self.session = Some((token, name.clone()));
+                self.settings_fetched = [false; 9];
                 self.login_password.clear();
                 self.status_msg = Some((false, format!("Signed in as {name}.")));
                 self.refresh_holds();
@@ -5068,7 +5131,7 @@ impl App {
                         "Customers — records, jobs, statements, charge accounts.",
                         "Purchasing — create POs, receive selected PO.",
                         "Reports — standard edge reports (day-end/GL pending).",
-                        "Settings — store, tax display, appearance, about.",
+                        "Settings — store, tax & eco, users, hardware, pricing, tint MCP, data/backup, appearance, about.",
                     ] {
                         ui.label(line);
                     }
@@ -8506,11 +8569,59 @@ impl App {
         self.header(
             ui,
             "Settings",
-            "Store setup, appearance, about — dead easy, all GUI",
+            "Store, users, hardware, pricing, tint, data — dead easy, all GUI",
         );
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(520.0);
+        // Sub-nav tabs (slice 12): one row, fits 1366 wide.
+        ui.horizontal(|ui| {
+            for (i, label) in SETTINGS_TABS.iter().enumerate() {
+                let selected = self.settings_tab == i;
+                let btn =
+                    egui::Button::new(egui::RichText::new(*label).size(15.0).color(if selected {
+                        theme.on_accent
+                    } else {
+                        theme.ink
+                    }))
+                    .fill(if selected { theme.accent } else { theme.panel })
+                    .stroke(egui::Stroke::new(1.0, theme.border))
+                    .min_size(egui::vec2(0.0, 38.0));
+                if ui.add(btn).clicked() {
+                    self.settings_tab = i;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        // First visit to a data tab while signed in loads it once;
+        // signed-out tabs explain themselves instead of erroring.
+        if self.session.is_some() && !self.settings_fetched[self.settings_tab] {
+            self.settings_fetched[self.settings_tab] = true;
+            match self.settings_tab {
+                0 | 1 => self.fetch_store_settings(),
+                2 => self.fetch_users(),
+                3 => self.fetch_hardware(),
+                4 => self.fetch_pricing(),
+                6 => {
+                    self.fetch_backups();
+                    self.fetch_audit();
+                    self.fetch_sync_email();
+                }
+                _ => {}
+            }
+        }
+        let signed_in = self.session.is_some();
+        let need_signin = |ui: &mut egui::Ui, what: &str| {
+            if !signed_in {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{what} needs COPY MODE or live mode plus an Admin sign-in (Till). \
+                         Default launch is read-only and never writes the real database."
+                    ))
+                    .size(15.0)
+                    .color(theme.muted),
+                );
+            }
+        };
+        match self.settings_tab {
+            0 => {
                 card(theme, ui, |ui| {
                     ui.label(
                         egui::RichText::new("Store")
@@ -8520,8 +8631,8 @@ impl App {
                     );
                     let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
                         ui.horizontal(|ui| {
-                            ui.add_sized([130.0, 34.0], egui::Label::new(label));
-                            ui.add_sized([300.0, 34.0], egui::TextEdit::singleline(buf));
+                            ui.add_sized([170.0, 34.0], egui::Label::new(label));
+                            ui.add_sized([360.0, 34.0], egui::TextEdit::singleline(buf));
                         });
                     };
                     field(ui, "Store name", &mut self.sf_name);
@@ -8529,7 +8640,7 @@ impl App {
                     field(ui, "Country (CA/US)", &mut self.sf_country);
                     field(ui, "Province/Region", &mut self.sf_region);
                     field(ui, "Postal code", &mut self.sf_postal);
-                    field(ui, "Currency", &mut self.sf_currency);
+                    field(ui, "Currency (CAD/USD)", &mut self.sf_currency);
                     field(ui, "Timezone", &mut self.sf_timezone);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -8548,23 +8659,18 @@ impl App {
                             self.save_store_settings();
                         }
                     });
-                    if !self.settings_tax_line.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&self.settings_tax_line)
-                                .size(15.0)
-                                .color(theme.muted),
-                        );
-                    }
+                    need_signin(ui, "Saving store setup");
                     ui.label(
                         egui::RichText::new(
-                            "Save goes through the edge (POST /admin/store, Admin) and needs \
-                         COPY MODE + sign-in in this build; the real DB is never written here.",
+                            "Country/region pick the backend tax + eco-fee preset (Tax & eco tab). \
+                             Save is POST /admin/store (Admin) through the embedded edge.",
                         )
                         .size(15.0)
                         .color(theme.muted),
                     );
                 });
-                ui.add_space(10.0);
+            }
+            1 => {
                 card(theme, ui, |ui| {
                     ui.label(
                         egui::RichText::new("Tax & eco fees")
@@ -8576,51 +8682,687 @@ impl App {
                         "Jurisdiction {} / {} · currency {} · timezone {}",
                         self.sf_country, self.sf_region, self.sf_currency, self.sf_timezone
                     ));
+                    if ui.button("Load from edge").clicked() {
+                        self.fetch_store_settings();
+                    }
+                    need_signin(ui, "Loading tax presets");
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            if self.tax_lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No preset loaded yet — sign in (Admin/Manager) and Load from edge.",
+                                    )
+                                    .size(15.0)
+                                    .color(theme.muted),
+                                );
+                            }
+                            for line in &self.tax_lines {
+                                ui.label(egui::RichText::new(line).size(15.0));
+                            }
+                        });
                     ui.label(
                         egui::RichText::new(
-                            "Active tax preset + eco-fee rules come from the edge with \
-                         Load from edge. Preset rates are labelled unverified in the backend.",
+                            "Honest limit: rates are backend presets, labelled unverified; \
+                             the BC EHF (eco handling fee) table is unverified. There is no \
+                             rate-edit endpoint yet, so nothing here invents or edits a rate — \
+                             jurisdiction is changed on the Store tab.",
                         )
                         .size(15.0)
                         .color(theme.muted),
                     );
                 });
-                ui.add_space(10.0);
-                card(theme, ui, |ui| {
-                    ui.label(egui::RichText::new("Payments & tint MCP")
-                        .strong().color(theme.accent).size(17.0));
-                    ui.label(egui::RichText::new(
-                        "Integrated payments: NOT configured (stub). Card = standalone terminal, amount keyed there; Stripe/Moneris need Kiel's credentials + terminal test. No card data ever in POS (P2PE).")
-                        .size(15.0).color(theme.muted));
-                    ui.label(egui::RichText::new(format!(
-                        "ColorX MCP: {}",
-                        mcp_cmd("Gennex").unwrap_or_else(|e| e)))
-                        .size(15.0).color(theme.muted));
-                    ui.label(egui::RichText::new(format!(
-                        "Sansin MCP: {}",
-                        mcp_cmd("Sansin").unwrap_or_else(|e| e)))
-                        .size(15.0).color(theme.muted));
-                    if ui.button("Test Sansin: 2003 CLOUD WHITE gallon").clicked() {
-                        self.status_msg = Some(match mcp_call("Sansin", "search_colours",
-                            serde_json::json!({"query": "Cloud Wh", "limit": 5})) {
-                            Ok(p) => {
-                                let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
-                                (false, format!("Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"))
+            }
+            2 => {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(560.0);
+                        card(theme, ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Users & roles")
+                                        .strong()
+                                        .color(theme.accent)
+                                        .size(17.0),
+                                );
+                                if ui.button("Load users").clicked() {
+                                    self.fetch_users();
+                                }
+                                if ui.button("+ New user").clicked() {
+                                    self.user_sel = None;
+                                    self.uf_email.clear();
+                                    self.uf_name.clear();
+                                    self.uf_role = 0;
+                                    self.uf_active = true;
+                                    self.uf_password.clear();
+                                    self.uf_pin.clear();
+                                }
+                            });
+                            need_signin(ui, "User management (Admin only)");
+                            egui::ScrollArea::vertical()
+                                .max_height(430.0)
+                                .show(ui, |ui| {
+                                    if self.admin_users.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No users loaded. Password/PIN hashes are never shown.",
+                                            )
+                                            .size(15.0)
+                                            .color(theme.muted),
+                                        );
+                                    }
+                                    let mut pick = None;
+                                    for (i, u) in self.admin_users.iter().enumerate() {
+                                        let label = format!(
+                                            "{} — {} · {}{}{}",
+                                            u.name,
+                                            u.email,
+                                            u.role,
+                                            if u.active { "" } else { " · INACTIVE" },
+                                            match (u.has_password, u.has_pin) {
+                                                (true, true) => " · password+PIN",
+                                                (true, false) => " · password",
+                                                (false, true) => " · PIN set",
+                                                (false, false) => "",
+                                            }
+                                        );
+                                        if ui
+                                            .selectable_label(self.user_sel == Some(i), label)
+                                            .clicked()
+                                        {
+                                            pick = Some(i);
+                                        }
+                                    }
+                                    if let Some(i) = pick {
+                                        self.select_user(i);
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 580.0).max(340.0));
+                        card(theme, ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(if self.user_sel.is_some() {
+                                    "Edit user"
+                                } else {
+                                    "New user"
+                                })
+                                .strong()
+                                .color(theme.accent)
+                                .size(17.0),
+                            );
+                            let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([130.0, 34.0], egui::Label::new(label));
+                                    ui.add_sized([300.0, 34.0], egui::TextEdit::singleline(buf));
+                                });
+                            };
+                            field(ui, "Name", &mut self.uf_name);
+                            if self.user_sel.is_none() {
+                                field(ui, "Email", &mut self.uf_email);
+                            } else {
+                                ui.label(format!("Email: {}", self.uf_email));
                             }
-                            Err(e) => (true, format!("Sansin test failed: {e}")),
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Role");
+                                for (i, r) in USER_ROLES.iter().enumerate() {
+                                    if ui.selectable_label(self.uf_role == i, *r).clicked() {
+                                        self.uf_role = i;
+                                    }
+                                }
+                            });
+                            ui.checkbox(&mut self.uf_active, "Active");
+                            ui.horizontal(|ui| {
+                                ui.add_sized([130.0, 34.0], egui::Label::new("Password"));
+                                ui.add_sized(
+                                    [300.0, 34.0],
+                                    egui::TextEdit::singleline(&mut self.uf_password)
+                                        .password(true)
+                                        .hint_text(if self.user_sel.is_some() {
+                                            "blank = keep current"
+                                        } else {
+                                            "at least 8 characters"
+                                        }),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([130.0, 34.0], egui::Label::new("Counter PIN"));
+                                ui.add_sized(
+                                    [300.0, 34.0],
+                                    egui::TextEdit::singleline(&mut self.uf_pin)
+                                        .password(true)
+                                        .hint_text("blank = keep / none"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if self.user_sel.is_some() {
+                                                "Save user"
+                                            } else {
+                                                "Create user"
+                                            })
+                                            .color(theme.on_accent),
+                                        )
+                                        .fill(theme.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    self.save_user();
+                                }
+                                if self.user_sel.is_some() {
+                                    if ui
+                                        .button(if self.uf_active {
+                                            "Deactivate"
+                                        } else {
+                                            "Reactivate"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.uf_active = !self.uf_active;
+                                        self.save_user();
+                                    }
+                                    if ui.button("Revoke sessions").clicked() {
+                                        self.revoke_user_sessions();
+                                    }
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "New users need a password or a counter PIN. You cannot \
+                                     deactivate or demote your own Admin account (edge enforces).",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
                         });
-                    }
-                    if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
-                        self.status_msg = Some(match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
-                            Ok(c) => (false, format!("ColorX OC-130 OK: {}", c.iter().map(|(a,b,d)| format!("{a} {b}x{d}")).collect::<Vec<_>>().join(" + "))),
-                            Err(e) => (true, format!("ColorX test failed: {e}")),
-                        });
-                    }
+                    });
                 });
-            });
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 540.0).max(320.0));
+            }
+            3 => {
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Hardware — printers & payment terminal")
+                            .strong()
+                            .color(theme.accent)
+                            .size(17.0),
+                    );
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(470.0);
+                            let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([190.0, 34.0], egui::Label::new(label));
+                                    ui.add_sized([240.0, 34.0], egui::TextEdit::singleline(buf));
+                                });
+                            };
+                            field(ui, "Receipt printer host", &mut self.hw_receipt_host);
+                            field(ui, "Receipt printer port", &mut self.hw_receipt_port);
+                            field(ui, "ZPL label printer host", &mut self.hw_zpl_host);
+                            field(ui, "ZPL label printer port", &mut self.hw_zpl_port);
+                            field(ui, "Terminal provider", &mut self.hw_provider);
+                            field(ui, "Terminal reader id", &mut self.hw_reader);
+                            field(ui, "Terminal location id", &mut self.hw_location);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Provider: standalone / mock / stripe_terminal / moneris. \
+                                     Blank = unset (defaults apply). Printer needs host + port together.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Load hardware").clicked() {
+                                    self.fetch_hardware();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Save hardware")
+                                                .color(theme.on_accent),
+                                        )
+                                        .fill(theme.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    self.save_hardware();
+                                }
+                                if ui.button("Run diagnostics").clicked() {
+                                    self.run_diagnostics();
+                                }
+                            });
+                            need_signin(ui, "Hardware settings (Admin save)");
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(600.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(380.0)
+                                .show(ui, |ui| {
+                                    if self.hw_lines.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Nothing loaded yet. Diagnostics runs the real \
+                                                 printer/drawer/scanner/label/terminal checks.",
+                                            )
+                                            .size(15.0)
+                                            .color(theme.muted),
+                                        );
+                                    }
+                                    for line in &self.hw_lines {
+                                        ui.label(egui::RichText::new(line).size(15.0));
+                                    }
+                                });
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Payments: integrated payments NOT configured (stub). Card = standalone \
+                             terminal, amount keyed there; Stripe/Moneris need Kiel's credentials + \
+                             terminal test. No card data ever in POS (P2PE). No separate test-print \
+                             endpoint exists in the backend — diagnostics above is the real check.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                });
+            }
+            4 => {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(560.0);
+                        card(theme, ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Price levels (from backend)")
+                                        .strong()
+                                        .color(theme.accent)
+                                        .size(17.0),
+                                );
+                                if ui.button("Load pricing").clicked() {
+                                    self.fetch_pricing();
+                                }
+                            });
+                            need_signin(ui, "Pricing");
+                            if self.price_level_lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No levels loaded yet.")
+                                        .size(15.0)
+                                        .color(theme.muted),
+                                );
+                            }
+                            for line in &self.price_level_lines {
+                                ui.label(egui::RichText::new(line).size(15.0));
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "Level percentages have no edit endpoint yet (GET only) — \
+                                     labelled, not faked. Rule values below are editable.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Pricing rules")
+                                    .strong()
+                                    .color(theme.accent),
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(300.0)
+                                .show(ui, |ui| {
+                                    let mut pick = None;
+                                    for (i, r) in self.pricing_rules.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.rule_sel == Some(i), &r.label)
+                                            .clicked()
+                                        {
+                                            pick = Some(i);
+                                        }
+                                    }
+                                    if let Some(i) = pick {
+                                        self.rule_sel = Some(i);
+                                        let r = self.pricing_rules[i].clone();
+                                        self.rule_method = r.calc_method;
+                                        self.rule_value = r.calc_value;
+                                        self.rule_margin = r.min_margin;
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 580.0).max(340.0));
+                        card(theme, ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Edit selected rule")
+                                    .strong()
+                                    .color(theme.accent)
+                                    .size(17.0),
+                            );
+                            let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([170.0, 34.0], egui::Label::new(label));
+                                    ui.add_sized([240.0, 34.0], egui::TextEdit::singleline(buf));
+                                });
+                            };
+                            field(ui, "Calc method", &mut self.rule_method);
+                            field(ui, "Calc value", &mut self.rule_value);
+                            field(ui, "Min margin floor", &mut self.rule_margin);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Save rule").color(theme.on_accent),
+                                    )
+                                    .fill(theme.accent),
+                                )
+                                .clicked()
+                            {
+                                self.save_pricing_rule();
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "Save is POST /pricing/rules (PricingManage); the edge \
+                                     min-margin guardrail can refuse a rule that prices below floor.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        });
+                    });
+                });
+            }
+            5 => {
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Tint MCP — ColorX (Gennex 32) & Sansin (48)")
+                            .strong()
+                            .color(theme.accent)
+                            .size(17.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Commands are saved in the GUI config file and beat autodiscovery; \
+                             an environment variable, if set, still overrides. Shots per fl oz \
+                             are never converted between systems.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                    let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([190.0, 36.0], egui::Label::new(label));
+                            ui.add_sized(
+                                [620.0, 36.0],
+                                egui::TextEdit::singleline(buf)
+                                    .hint_text("blank = autodiscover install"),
+                            );
+                        });
+                    };
+                    field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
+                    field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Save MCP commands")
+                                        .color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.save_mcp_commands();
+                        }
+                        if ui.button("Test Sansin: Cloud White search").clicked() {
+                            self.status_msg = Some(match mcp_call(
+                                "Sansin",
+                                "search_colours",
+                                serde_json::json!({"query": "Cloud Wh", "limit": 5}),
+                            ) {
+                                Ok(p) => {
+                                    let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
+                                    (
+                                        false,
+                                        format!(
+                                            "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
+                                        ),
+                                    )
+                                }
+                                Err(e) => (true, format!("Sansin test failed: {e}")),
+                            });
+                        }
+                        if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
+                            self.status_msg = Some(
+                                match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
+                                    Ok(c) => (
+                                        false,
+                                        format!(
+                                            "ColorX OC-130 OK: {}",
+                                            c.iter()
+                                                .map(|(a, b, d)| format!("{a} {b}x{d}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" + ")
+                                        ),
+                                    ),
+                                    Err(e) => (true, format!("ColorX test failed: {e}")),
+                                },
+                            );
+                        }
+                    });
+                    for (label, system, var) in [
+                        ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
+                        ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
+                    ] {
+                        let resolved = mcp_cmd(system).unwrap_or_else(|e| e);
+                        let env_note = if std::env::var(var)
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                        {
+                            format!(" (env {var} overrides the GUI value)")
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{label} resolved: {resolved}{env_note}"))
+                                .size(15.0)
+                                .color(theme.muted),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Config file: {}", config_path().display()))
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                });
+            }
+            6 => {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(560.0);
+                        card(theme, ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Backups")
+                                        .strong()
+                                        .color(theme.accent)
+                                        .size(17.0),
+                                );
+                                if ui.button("Load backups").clicked() {
+                                    self.fetch_backups();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Back up now")
+                                                .color(theme.on_accent),
+                                        )
+                                        .fill(theme.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    self.backup_now();
+                                }
+                            });
+                            need_signin(ui, "Backups (Admin only)");
+                            if !self.backups_dir.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("Folder: {}", self.backups_dir))
+                                        .size(15.0)
+                                        .color(theme.muted),
+                                );
+                            }
+                            if !self.pending_restore.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&self.pending_restore)
+                                        .size(15.0)
+                                        .color(theme.amber_text),
+                                );
+                            }
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    if self.backups.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No backups loaded.")
+                                                .size(15.0)
+                                                .color(theme.muted),
+                                        );
+                                    }
+                                    let mut restore = None;
+                                    for b in &self.backups {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {} · {} KB",
+                                                    b.name,
+                                                    b.created,
+                                                    b.size_bytes / 1024
+                                                ))
+                                                .size(15.0),
+                                            );
+                                            if ui.button("Restore…").clicked() {
+                                                restore = Some(b.name.clone());
+                                            }
+                                        });
+                                    }
+                                    if let Some(name) = restore {
+                                        self.restore_confirm = Some(name);
+                                    }
+                                });
+                            ui.label(
+                                egui::RichText::new(
+                                    "Restore is staged and applies on the next restart — \
+                                     never swapped live under the running database.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        card(theme, ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Sync & HQ / Email")
+                                    .strong()
+                                    .color(theme.accent)
+                                    .size(17.0),
+                            );
+                            if ui.button("Refresh status").clicked() {
+                                self.fetch_sync_email();
+                            }
+                            ui.label(
+                                egui::RichText::new(if self.sync_line.is_empty() {
+                                    "Sync: not loaded yet."
+                                } else {
+                                    &self.sync_line
+                                })
+                                .size(15.0),
+                            );
+                            ui.label(
+                                egui::RichText::new(if self.email_line.is_empty() {
+                                    "Email: not loaded yet."
+                                } else {
+                                    &self.email_line
+                                })
+                                .size(15.0),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 580.0).max(340.0));
+                        card(theme, ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Audit log (recent)")
+                                        .strong()
+                                        .color(theme.accent)
+                                        .size(17.0),
+                                );
+                                if ui.button("Load audit log").clicked() {
+                                    self.fetch_audit();
+                                }
+                            });
+                            need_signin(ui, "Audit log (Admin only)");
+                            egui::ScrollArea::vertical()
+                                .max_height(460.0)
+                                .show(ui, |ui| {
+                                    if self.audit_lines.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No audit entries loaded.")
+                                                .size(15.0)
+                                                .color(theme.muted),
+                                        );
+                                    }
+                                    for line in &self.audit_lines {
+                                        ui.label(egui::RichText::new(line).size(15.0));
+                                    }
+                                });
+                        });
+                    });
+                });
+                // Restore confirm dialog.
+                if let Some(name) = self.restore_confirm.clone() {
+                    let mut open = true;
+                    egui::Window::new("Restore backup?")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(false)
+                        .show(ui.ctx(), |ui| {
+                            ui.label(format!(
+                                "Stage {name} to replace the database on the next restart? \
+                                 The running database is untouched until then. \
+                                 Take a fresh backup first if unsure."
+                            ));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Stage restore")
+                                                .color(theme.on_accent),
+                                        )
+                                        .fill(theme.error),
+                                    )
+                                    .clicked()
+                                {
+                                    self.restore_confirm = None;
+                                    self.stage_restore(&name);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.restore_confirm = None;
+                                }
+                            });
+                        });
+                    if !open {
+                        self.restore_confirm = None;
+                    }
+                }
+            }
+            7 => {
                 card(theme, ui, |ui| {
                     ui.label(
                         egui::RichText::new("Appearance")
@@ -8653,8 +9395,16 @@ impl App {
                         "Fonts: body {} · small {} · heading {}",
                         theme.font_body, theme.font_small, theme.font_heading
                     ));
+                    ui.label(
+                        egui::RichText::new(
+                            "Nav, theme and tint MCP commands persist in the GUI config file.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
                 });
-                ui.add_space(10.0);
+            }
+            _ => {
                 card(theme, ui, |ui| {
                     ui.label(
                         egui::RichText::new("About")
@@ -8684,24 +9434,808 @@ impl App {
                         Some((_, who)) => format!("Signed in: {who}"),
                         None => "Signed in: no (sign in on Till in COPY MODE)".to_string(),
                     });
+                    ui.label(if self.needs_setup {
+                        "First-run setup: still needed (no users yet)"
+                    } else {
+                        "First-run setup: complete (users exist)"
+                    });
                     ui.label(format!("DB load {:.1} ms", self.db_load_ms));
                 });
-                ui.add_space(10.0);
+            }
+        }
+        if let Some((err, msg)) = &self.status_msg {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(msg).color(if *err {
+                theme.error
+            } else {
+                theme.accent_dark
+            }));
+        }
+    }
+
+    fn select_user(&mut self, i: usize) {
+        if let Some(u) = self.admin_users.get(i).cloned() {
+            self.user_sel = Some(i);
+            self.uf_email = u.email;
+            self.uf_name = u.name;
+            self.uf_role = USER_ROLES.iter().position(|r| *r == u.role).unwrap_or(0);
+            self.uf_active = u.active;
+            self.uf_password.clear();
+            self.uf_pin.clear();
+        }
+    }
+
+    fn fetch_users(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading users") else {
+            return;
+        };
+        match http_get(&base, "/admin/users", Some(&tok)) {
+            Ok((200, v)) => {
+                self.admin_users = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|u| AdminUserRow {
+                                id: u["id"].as_str().unwrap_or("").to_string(),
+                                email: u["email"].as_str().unwrap_or("").to_string(),
+                                name: u["display_name"].as_str().unwrap_or("").to_string(),
+                                role: u["role"].as_str().unwrap_or("").to_string(),
+                                active: u["active"].as_bool().unwrap_or(false),
+                                has_password: u["has_password"].as_bool().unwrap_or(false),
+                                has_pin: u["has_pin"].as_bool().unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.status_msg = Some((
+                    false,
+                    format!("{} users loaded (Admin).", self.admin_users.len()),
+                ));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Users: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn save_user(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Saving a user") else {
+            return;
+        };
+        let role = USER_ROLES[self.uf_role.min(USER_ROLES.len() - 1)];
+        let (path, body) = match self.user_sel.and_then(|i| self.admin_users.get(i)) {
+            Some(u) => {
+                let mut body = serde_json::json!({
+                    "display_name": self.uf_name.trim(),
+                    "role": role,
+                    "active": self.uf_active,
+                });
+                if !self.uf_password.is_empty() {
+                    body["password"] = serde_json::json!(self.uf_password);
+                }
+                if !self.uf_pin.trim().is_empty() {
+                    body["pin"] = serde_json::json!(self.uf_pin.trim());
+                }
+                (format!("/admin/users/{}", u.id), body)
+            }
+            None => {
+                if self.uf_email.trim().is_empty() {
+                    self.status_msg = Some((true, "New user needs an email.".into()));
+                    return;
+                }
+                if self.uf_password.is_empty() && self.uf_pin.trim().is_empty() {
+                    self.status_msg =
+                        Some((true, "New user needs a password or a counter PIN.".into()));
+                    return;
+                }
+                let mut body = serde_json::json!({
+                    "email": self.uf_email.trim(),
+                    "display_name": self.uf_name.trim(),
+                    "role": role,
+                    "active": self.uf_active,
+                });
+                if !self.uf_password.is_empty() {
+                    body["password"] = serde_json::json!(self.uf_password);
+                }
+                if !self.uf_pin.trim().is_empty() {
+                    body["pin"] = serde_json::json!(self.uf_pin.trim());
+                }
+                ("/admin/users".to_string(), body)
+            }
+        };
+        match http_post(&base, &path, &body, Some(&tok)) {
+            Ok((200, _)) | Ok((201, _)) => {
+                self.uf_password.clear();
+                self.uf_pin.clear();
+                self.status_msg = Some((false, "User saved.".into()));
+                self.fetch_users();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("User: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn revoke_user_sessions(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Revoking sessions") else {
+            return;
+        };
+        let Some(u) = self.user_sel.and_then(|i| self.admin_users.get(i)).cloned() else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/admin/users/{}/revoke-sessions", u.id),
+            &serde_json::json!({}),
+            Some(&tok),
+        ) {
+            Ok((200, v)) => {
+                self.status_msg = Some((
+                    false,
+                    format!("Revoked {} session(s) for {}.", v["revoked_count"], u.name),
+                ))
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Revoke: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn fetch_hardware(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading hardware") else {
+            return;
+        };
+        match http_get(&base, "/admin/hardware", Some(&tok)) {
+            Ok((200, v)) => {
+                let s = &v["settings"];
+                let text = |k: &str| s[k].as_str().unwrap_or("").to_string();
+                let port = |k: &str| s[k].as_i64().map(|n| n.to_string()).unwrap_or_default();
+                self.hw_receipt_host = text("receipt_printer_host");
+                self.hw_receipt_port = port("receipt_printer_port");
+                self.hw_zpl_host = text("zpl_printer_host");
+                self.hw_zpl_port = port("zpl_printer_port");
+                self.hw_provider = text("terminal_provider");
+                self.hw_reader = text("terminal_reader_id");
+                self.hw_location = text("terminal_location_id");
+                self.hw_lines = vec![
+                    format!(
+                        "Effective terminal: {} (from {})",
+                        v["effective_terminal_provider"].as_str().unwrap_or("?"),
+                        v["terminal_provider_source"].as_str().unwrap_or("?")
+                    ),
+                    format!(
+                        "Reader: {} (from {}) · Location: {} (from {})",
+                        v["effective_terminal_reader_id"].as_str().unwrap_or("—"),
+                        v["terminal_reader_source"].as_str().unwrap_or("?"),
+                        v["effective_terminal_location_id"].as_str().unwrap_or("—"),
+                        v["terminal_location_source"].as_str().unwrap_or("?")
+                    ),
+                    format!(
+                        "Stripe secret configured on edge: {} (secret itself never shown)",
+                        if v["stripe_secret_configured"].as_bool() == Some(true) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ),
+                ];
+                self.status_msg = Some((false, "Hardware settings loaded.".into()));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Hardware: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn save_hardware(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Saving hardware") else {
+            return;
+        };
+        let opt_text = |t: &str| {
+            let t = t.trim();
+            if t.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(t)
+            }
+        };
+        let opt_port = |t: &str| match t.trim().parse::<i64>() {
+            Ok(n) => serde_json::json!(n),
+            Err(_) => serde_json::Value::Null,
+        };
+        for (label, port) in [
+            ("Receipt printer port", &self.hw_receipt_port),
+            ("ZPL printer port", &self.hw_zpl_port),
+        ] {
+            if !port.trim().is_empty() && port.trim().parse::<i64>().is_err() {
+                self.status_msg = Some((true, format!("{label} must be a number (1-65535).")));
+                return;
+            }
+        }
+        let body = serde_json::json!({
+            "receipt_printer_host": opt_text(&self.hw_receipt_host),
+            "receipt_printer_port": opt_port(&self.hw_receipt_port),
+            "zpl_printer_host": opt_text(&self.hw_zpl_host),
+            "zpl_printer_port": opt_port(&self.hw_zpl_port),
+            "terminal_provider": opt_text(&self.hw_provider),
+            "terminal_reader_id": opt_text(&self.hw_reader),
+            "terminal_location_id": opt_text(&self.hw_location),
+        });
+        match http_post(&base, "/admin/hardware", &body, Some(&tok)) {
+            Ok((200, v)) => {
+                let applied = &v["applied"];
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Hardware saved and applied: terminal {}, receipt printer {}, label printer {}.{}",
+                        applied["terminal_provider"].as_str().unwrap_or("?"),
+                        applied["receipt_printer"].as_str().unwrap_or("not installed"),
+                        applied["zpl_printer"].as_str().unwrap_or("not installed"),
+                        applied["note"]
+                            .as_str()
+                            .filter(|n| !n.is_empty())
+                            .map(|n| format!(" {n}"))
+                            .unwrap_or_default()
+                    ),
+                ));
+                self.fetch_hardware();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Hardware: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn run_diagnostics(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Hardware diagnostics") else {
+            return;
+        };
+        match http_post(
+            &base,
+            "/pos/hardware/diagnostics",
+            &serde_json::json!({"scanner_samples": []}),
+            Some(&tok),
+        ) {
+            Ok((200, v)) => {
+                let mut lines = vec![format!(
+                    "Diagnostics: {}",
+                    v["summary"].as_str().unwrap_or("")
+                )];
+                for group in ["printer", "scanner", "labels"] {
+                    if let Some(checks) = v[group].as_array() {
+                        for c in checks {
+                            lines.push(format!(
+                                "{} {} — {}",
+                                if c["passed"].as_bool() == Some(true) {
+                                    "PASS"
+                                } else {
+                                    "FAIL"
+                                },
+                                c["name"].as_str().unwrap_or(group),
+                                c["detail"].as_str().unwrap_or("")
+                            ));
+                        }
+                    }
+                }
+                let t = &v["terminal"];
+                lines.push(format!(
+                    "{} {} — {}",
+                    if t["passed"].as_bool() == Some(true) {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    },
+                    t["name"].as_str().unwrap_or("terminal"),
+                    t["detail"].as_str().unwrap_or("")
+                ));
+                self.hw_lines = lines;
+                self.status_msg = Some((false, "Diagnostics finished (see panel).".into()));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Diagnostics: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn fetch_pricing(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading pricing") else {
+            return;
+        };
+        match http_get(&base, "/pricing/levels", Some(&tok)) {
+            Ok((200, v)) => {
+                self.price_level_lines = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|l| {
+                                let frac = match &l["discount_pct"] {
+                                    serde_json::Value::String(t) => t.clone(),
+                                    other => other.to_string(),
+                                };
+                                let pct = frac
+                                    .parse::<rust_decimal::Decimal>()
+                                    .map(|d| {
+                                        (d * rust_decimal::Decimal::from(100))
+                                            .normalize()
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|_| "?".into());
+                                format!(
+                                    "{} ({}) — {}% off list",
+                                    l["name"].as_str().unwrap_or("?"),
+                                    l["code"].as_str().unwrap_or("?"),
+                                    pct
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Pricing: {}", plain_edge_error(st, &v))));
+                return;
+            }
+            Err(e) => {
+                self.status_msg = Some((true, e));
+                return;
+            }
+        }
+        match http_get(&base, "/pricing/rules", Some(&tok)) {
+            Ok((200, v)) => {
+                self.pricing_rules = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|r| {
+                                let scope = [
+                                    ("level", "price_level_id"),
+                                    ("customer", "customer_id"),
+                                    ("product", "product_id"),
+                                    ("vendor", "vendor_id"),
+                                    ("dept", "department_id"),
+                                    ("class", "class_id"),
+                                    ("line", "product_line_id"),
+                                    ("job", "job_id"),
+                                ]
+                                .iter()
+                                .filter_map(|(label, k)| {
+                                    r[k].as_str()
+                                        .map(|id| format!("{label} {}…", &id[..id.len().min(8)]))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                                let dec = |k: &str| match &r[k] {
+                                    serde_json::Value::String(t) => t.clone(),
+                                    serde_json::Value::Null => String::new(),
+                                    other => other.to_string(),
+                                };
+                                PricingRuleLite {
+                                    id: r["id"].as_str().unwrap_or("").to_string(),
+                                    label: format!(
+                                        "#{} {} = {} · min qty {} · {}",
+                                        r["priority"],
+                                        r["calc_method"].as_str().unwrap_or("?"),
+                                        dec("calc_value"),
+                                        dec("min_qty"),
+                                        if scope.is_empty() {
+                                            "all".to_string()
+                                        } else {
+                                            scope
+                                        }
+                                    ),
+                                    calc_method: r["calc_method"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    calc_value: dec("calc_value"),
+                                    min_margin: dec("min_margin_floor"),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "{} price levels, {} pricing rules loaded.",
+                        self.price_level_lines.len(),
+                        self.pricing_rules.len()
+                    ),
+                ));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Rules: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn save_pricing_rule(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Saving a pricing rule") else {
+            return;
+        };
+        let Some(rule) = self
+            .rule_sel
+            .and_then(|i| self.pricing_rules.get(i))
+            .cloned()
+        else {
+            self.status_msg = Some((true, "Pick a pricing rule first.".into()));
+            return;
+        };
+        if self
+            .rule_value
+            .trim()
+            .parse::<rust_decimal::Decimal>()
+            .is_err()
+        {
+            self.status_msg = Some((true, "Calc value must be a number.".into()));
+            return;
+        }
+        let margin = if self.rule_margin.trim().is_empty() {
+            serde_json::Value::Null
+        } else if self
+            .rule_margin
+            .trim()
+            .parse::<rust_decimal::Decimal>()
+            .is_ok()
+        {
+            serde_json::json!(self.rule_margin.trim())
+        } else {
+            self.status_msg = Some((true, "Min margin floor must be a number or blank.".into()));
+            return;
+        };
+        let body = serde_json::json!({"rules": [{
+            "id": rule.id,
+            "calc_method": self.rule_method.trim(),
+            "calc_value": self.rule_value.trim(),
+            "min_margin_floor": margin,
+        }]});
+        match http_post(&base, "/pricing/rules", &body, Some(&tok)) {
+            Ok((200, _)) => {
+                self.status_msg = Some((false, "Pricing rule saved.".into()));
+                self.fetch_pricing();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Rule: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn save_mcp_commands(&mut self) {
+        for (label, text) in [
+            ("ColorX", &self.mcp_colorx_text),
+            ("Sansin", &self.mcp_sansin_text),
+        ] {
+            let prog = text.split_whitespace().next().unwrap_or("");
+            if prog.contains('/') && !std::path::Path::new(prog).exists() {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "{label} MCP command not saved: {prog} does not exist on this machine."
+                    ),
+                ));
+                return;
+            }
+        }
+        let save = |key: &str, text: &str| {
+            let t = text.trim();
+            config_set(key, if t.is_empty() { None } else { Some(t) })
+        };
+        match save("colorx_mcp", &self.mcp_colorx_text)
+            .and_then(|_| save("sansin_mcp", &self.mcp_sansin_text))
+        {
+            Ok(()) => {
+                // Long-lived Sansin child must respawn on the new command.
+                self.sansin_mcp = None;
+                self.sansin_mcp_failed = false;
+                self.status_msg = Some((
+                    false,
+                    "MCP commands saved to the GUI config (blank = autodiscover).".into(),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("MCP config: {e}"))),
+        }
+    }
+
+    fn fetch_backups(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading backups") else {
+            return;
+        };
+        match http_get(&base, "/admin/backups", Some(&tok)) {
+            Ok((200, v)) => {
+                self.backups_dir = v["backups_dir"].as_str().unwrap_or("").to_string();
+                self.pending_restore = match v["pending_restore"].as_object() {
+                    Some(p) => format!(
+                        "Restore staged: {} (staged {}) — applies on next restart.",
+                        p["backup_name"].as_str().unwrap_or("?"),
+                        p["staged_at"].as_str().unwrap_or("?")
+                    ),
+                    None => String::new(),
+                };
+                self.backups = v["backups"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| BackupRow {
+                                name: b["file_name"].as_str().unwrap_or("").to_string(),
+                                created: b["created_at"].as_str().unwrap_or("").to_string(),
+                                size_bytes: b["size_bytes"].as_u64().unwrap_or(0),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let replica = match v["replication"].as_object() {
+                    Some(r) => format!(
+                        " Off-machine replication last attempt: {}.",
+                        r["last_attempt_at"].as_str().unwrap_or("never")
+                    ),
+                    None => " No off-machine replication configured/recorded.".to_string(),
+                };
+                self.status_msg = Some((
+                    false,
+                    format!("{} backups listed.{replica}", self.backups.len()),
+                ));
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Backups: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn backup_now(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Backing up") else {
+            return;
+        };
+        match http_post(&base, "/admin/backups", &serde_json::json!({}), Some(&tok)) {
+            Ok((201, v)) | Ok((200, v)) => {
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Backup taken: {} ({} KB).",
+                        v["file_name"].as_str().unwrap_or("?"),
+                        v["size_bytes"].as_u64().unwrap_or(0) / 1024
+                    ),
+                ));
+                self.fetch_backups();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Backup: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn stage_restore(&mut self, name: &str) {
+        let Some((base, tok)) = self.edge_auth("Restoring a backup") else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/admin/backups/{name}/restore"),
+            &serde_json::json!({}),
+            Some(&tok),
+        ) {
+            Ok((202, v)) | Ok((200, v)) => {
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Restore staged: {} — restart the POS to apply it. Live database untouched until then.",
+                        v["backup_name"].as_str().unwrap_or(name)
+                    ),
+                ));
+                self.fetch_backups();
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Restore: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn fetch_audit(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Loading the audit log") else {
+            return;
+        };
+        match http_get(&base, "/admin/audit-logs?limit=50", Some(&tok)) {
+            Ok((200, v)) => {
+                self.audit_lines = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|e| {
+                                format!(
+                                    "{} · {} · {} {} · by {}{}",
+                                    e["created_at"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(16)
+                                        .collect::<String>(),
+                                    e["action"].as_str().unwrap_or("?"),
+                                    e["entity_type"].as_str().unwrap_or(""),
+                                    e["entity_id"].as_str().unwrap_or(""),
+                                    e["actor_name"]
+                                        .as_str()
+                                        .or_else(|| e["actor_email"].as_str())
+                                        .unwrap_or("?"),
+                                    e["reason_code"]
+                                        .as_str()
+                                        .map(|r| format!(" · {r}"))
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if self.audit_lines.is_empty() {
+                    self.audit_lines = vec!["(no audit entries yet)".into()];
+                }
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Audit: {}", plain_edge_error(st, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn fetch_sync_email(&mut self) {
+        let Some((base, tok)) = self.edge_auth("Sync/email status") else {
+            return;
+        };
+        self.sync_line = match http_get(&base, "/pos/sync/state", Some(&tok)) {
+            Ok((200, v)) => format!(
+                "Sync & HQ: {} pending, {} dead-letter, last synced {}.",
+                v["pending_count"],
+                v["dead_letter_count"],
+                v["last_synced_at"].as_str().unwrap_or("never")
+            ),
+            Ok((st, v)) => format!("Sync & HQ: {}", plain_edge_error(st, &v)),
+            Err(e) => format!("Sync & HQ: {e}"),
+        };
+        self.email_line = match http_get(&base, "/pos/email/log?limit=5", Some(&tok)) {
+            Ok((200, v)) => {
+                let rows = v.as_array().cloned().unwrap_or_default();
+                match rows.first() {
+                    Some(r) => format!(
+                        "Email: {} recent in sent log; latest {} to {} ({}). SMTP config is edge-side; no settings endpoint.",
+                        rows.len(),
+                        r["status"].as_str().unwrap_or("?"),
+                        r["recipient"].as_str().unwrap_or("?"),
+                        r["subject"].as_str().unwrap_or("")
+                    ),
+                    None => "Email: sent log empty. SMTP config is edge-side; no settings endpoint.".into(),
+                }
+            }
+            Ok((st, v)) => format!("Email: {}", plain_edge_error(st, &v)),
+            Err(e) => format!("Email: {e}"),
+        };
+    }
+
+    /// Edge setup-status is truth: needs_setup exactly when the
+    /// users table is empty. A DB with users never triggers setup.
+    fn check_setup_status(&mut self) {
+        let Some(base) = self.edge_base.clone() else {
+            return;
+        };
+        if let Ok((200, v)) = http_get(&base, "/pos/auth/setup-status", None) {
+            self.needs_setup = v["needs_setup"].as_bool().unwrap_or(false);
+            if self.needs_setup {
+                self.setup_dismissed = false;
+            }
+        }
+    }
+
+    fn setup_screen(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        self.header(
+            ui,
+            "First-run setup",
+            if self.setup_demo {
+                "DEMO preview of the setup screen (seed data)"
+            } else {
+                "New store — create the first admin, all in the GUI"
+            },
+        );
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(520.0);
                 card(theme, ui, |ui| {
                     ui.label(
-                        egui::RichText::new("More sections")
+                        egui::RichText::new("Store")
                             .strong()
                             .color(theme.accent)
                             .size(17.0),
                     );
+                    let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([150.0, 36.0], egui::Label::new(label));
+                            ui.add_sized([320.0, 36.0], egui::TextEdit::singleline(buf));
+                        });
+                    };
+                    field(ui, "Store name", &mut self.su_store_name);
+                    field(ui, "Store code", &mut self.su_store_code);
+                    field(ui, "Country (CA/US)", &mut self.su_country);
+                    field(ui, "Province/Region", &mut self.su_region);
+                    field(ui, "Currency", &mut self.su_currency);
+                    field(ui, "Timezone", &mut self.su_timezone);
+                    ui.label(
+                        egui::RichText::new(format!("Database: {}", self.db_path))
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 540.0).max(360.0));
+                card(theme, ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("First admin (you)")
+                            .strong()
+                            .color(theme.accent)
+                            .size(17.0),
+                    );
+                    let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([150.0, 36.0], egui::Label::new(label));
+                            ui.add_sized([320.0, 36.0], egui::TextEdit::singleline(buf));
+                        });
+                    };
+                    field(ui, "Your name", &mut self.su_admin_name);
+                    field(ui, "Email", &mut self.su_admin_email);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([150.0, 36.0], egui::Label::new("Password"));
+                        ui.add_sized(
+                            [320.0, 36.0],
+                            egui::TextEdit::singleline(&mut self.su_password)
+                                .password(true)
+                                .hint_text("at least 8 characters"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([150.0, 36.0], egui::Label::new("Confirm password"));
+                        ui.add_sized(
+                            [320.0, 36.0],
+                            egui::TextEdit::singleline(&mut self.su_password2).password(true),
+                        );
+                    });
                     ui.label(
                         egui::RichText::new(
-                            "Payments, Hardware, Users & roles, Pricing rules, Sync & HQ, \
-                         Email, Data — backend endpoints exist (/admin/hardware, \
-                         /admin/users, /pricing/*, /pos/sync/*); screens land in later slices.",
+                            "Your password is hashed by the edge (Argon2id) and never \
+                             logged or stored in plaintext. No CLI or env steps.",
                         )
+                        .size(15.0)
                         .color(theme.muted),
                     );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [220.0, 44.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Create store + admin")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.do_setup();
+                        }
+                        if ui.button("Browse read-only first").clicked() {
+                            self.setup_dismissed = true;
+                            self.setup_banner = self.edge_base.is_none();
+                        }
+                    });
                 });
             });
         });
@@ -8713,6 +10247,187 @@ impl App {
                 theme.accent_dark
             }));
         }
+    }
+
+    fn do_setup(&mut self) {
+        if self.setup_demo {
+            self.status_msg = Some((
+                true,
+                "DEMO preview only — setup runs for real on a fresh database.".into(),
+            ));
+            return;
+        }
+        let Some(base) = self.edge_base.clone() else {
+            self.status_msg = Some((
+                true,
+                "Setup needs the embedded edge: enable live mode (or COPY MODE) first.".into(),
+            ));
+            return;
+        };
+        if self.su_store_name.trim().is_empty() {
+            self.status_msg = Some((true, "Store name is required.".into()));
+            return;
+        }
+        if self.su_admin_email.trim().is_empty() || !self.su_admin_email.contains('@') {
+            self.status_msg = Some((true, "Admin email looks wrong.".into()));
+            return;
+        }
+        if self.su_password.chars().count() < 8 {
+            self.status_msg = Some((true, "Password must be at least 8 characters.".into()));
+            return;
+        }
+        if self.su_password != self.su_password2 {
+            self.status_msg = Some((true, "Passwords do not match.".into()));
+            return;
+        }
+        let body = serde_json::json!({
+            "email": self.su_admin_email.trim(),
+            "display_name": self.su_admin_name.trim(),
+            "password": self.su_password,
+        });
+        match http_post(&base, "/pos/auth/setup", &body, None) {
+            Ok((201, v)) | Ok((200, v)) => {
+                let token = v["token"].as_str().unwrap_or_default().to_string();
+                let name = v["display_name"]
+                    .as_str()
+                    .unwrap_or(&self.su_admin_name)
+                    .to_string();
+                self.su_password.clear();
+                self.su_password2.clear();
+                self.session = Some((token.clone(), name.clone()));
+                self.settings_fetched = [false; 9];
+                self.needs_setup = false;
+                self.setup_banner = false;
+                // Store identity through the real admin endpoint,
+                // now that the new admin is signed in.
+                let store_body = serde_json::json!({
+                    "name": self.su_store_name.trim(),
+                    "code": self.su_store_code.trim(),
+                    "country_code": self.su_country.trim(),
+                    "region_code": self.su_region.trim(),
+                    "currency": self.su_currency.trim(),
+                    "timezone": self.su_timezone.trim(),
+                });
+                match http_post(&base, "/admin/store", &store_body, Some(&token)) {
+                    Ok((200, sv)) => {
+                        self.store_name = sv["store"]["name"]
+                            .as_str()
+                            .unwrap_or(&self.su_store_name)
+                            .to_string();
+                        self.sf_name = self.store_name.clone();
+                        self.status_msg = Some((
+                            false,
+                            format!(
+                                "Welcome, {name}. Store + admin created and you are signed in. \
+                                 Add products/customers next, or set printers in Settings -> Hardware."
+                            ),
+                        ));
+                    }
+                    Ok((st, sv)) => {
+                        self.status_msg = Some((
+                            true,
+                            format!(
+                                "Admin created and signed in, but store save failed: {} — fix it in Settings -> Store.",
+                                plain_edge_error(st, &sv)
+                            ),
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((
+                            true,
+                            format!("Admin created; store save failed: {e} — fix it in Settings -> Store."),
+                        ));
+                    }
+                }
+                self.screen = Screen::Settings;
+                self.settings_tab = 0;
+            }
+            Ok((st, v)) => {
+                self.status_msg = Some((true, format!("Setup: {}", plain_edge_error(st, &v))));
+                if st == 409 {
+                    self.needs_setup = false;
+                }
+            }
+            Err(e) => self.status_msg = Some((true, format!("Setup failed: {e}"))),
+        }
+    }
+
+    /// Labelled demo rows for Settings screenshots only
+    /// (--demo-settings, seed DB); never presented as real data.
+    fn demo_settings_rows(&mut self) {
+        self.status_msg = Some((
+            false,
+            "DEMO rows (seed data) for layout preview — Load pulls the real edge data.".into(),
+        ));
+        self.admin_users = vec![
+            AdminUserRow {
+                id: "demo-1".into(),
+                email: "admin@example.invalid".into(),
+                name: "Demo Admin".into(),
+                role: "Admin".into(),
+                active: true,
+                has_password: true,
+                has_pin: true,
+            },
+            AdminUserRow {
+                id: "demo-2".into(),
+                email: "counter@example.invalid".into(),
+                name: "Demo Counter".into(),
+                role: "Cashier".into(),
+                active: true,
+                has_password: false,
+                has_pin: true,
+            },
+            AdminUserRow {
+                id: "demo-3".into(),
+                email: "old@example.invalid".into(),
+                name: "Demo Former Staff".into(),
+                role: "SalesAssociate".into(),
+                active: false,
+                has_password: true,
+                has_pin: false,
+            },
+        ];
+        self.select_user(0);
+        self.hw_lines = vec![
+            "DEMO: Effective terminal: standalone (from default)".into(),
+            "DEMO: Reader: — · Location: —".into(),
+            "DEMO diagnostics: printer FAIL (no printer on seed), terminal PASS".into(),
+        ];
+        self.price_level_lines = vec![
+            "Retail (RETAIL) — 0% off list".into(),
+            "Gold (GOLD) — 20% off list".into(),
+            "WS (WS) — 25% off list".into(),
+            "Platinum (PLATINUM) — 30% off list".into(),
+        ];
+        self.pricing_rules = vec![PricingRuleLite {
+            id: "demo-rule".into(),
+            label: "#10 pct_off_list = 20 · min qty 1 · level demo… (DEMO)".into(),
+            calc_method: "pct_off_list".into(),
+            calc_value: "20".into(),
+            min_margin: String::new(),
+        }];
+        self.rule_sel = Some(0);
+        self.rule_method = "pct_off_list".into();
+        self.rule_value = "20".into();
+        self.backups = vec![BackupRow {
+            name: "rust-pos-backup-DEMO.db".into(),
+            created: "2026-12-25T00:00:00Z".into(),
+            size_bytes: 12_345_678,
+        }];
+        self.backups_dir = "(demo) backups folder".into();
+        self.audit_lines = vec![
+            "2026-12-25T00:00 · sale.complete · transaction DEMO · by Demo Admin".into(),
+            "2026-12-25T00:01 · price.edit · pricing_rules DEMO · by Demo Admin".into(),
+        ];
+        self.sync_line = "Sync & HQ: 0 pending, 0 dead-letter, last synced never. (DEMO)".into();
+        self.email_line = "Email: sent log empty. (DEMO)".into();
+        self.tax_lines = vec![
+            "Active preset CA / BC: total 0.12".into(),
+            "  GST 0.05".into(),
+            "  PST 0.07".into(),
+            "Eco-fee rules for CA / BC: (demo count)".into(),
+        ];
     }
 
     fn fetch_store_settings(&mut self) {
@@ -8740,6 +10455,38 @@ impl App {
                     ),
                     None => "No built-in tax preset for this jurisdiction (tax = 0).".into(),
                 };
+                // Tax & eco tab detail (slice 12): active preset
+                // components + eco count + available presets, all
+                // from the same /admin/store response.
+                let mut lines = vec![self.settings_tax_line.clone()];
+                if let Some(t) = v["active_tax_preset"].as_object() {
+                    if let Some(comps) = t["components"].as_array() {
+                        for c in comps {
+                            lines.push(format!(
+                                "  {} rate {}",
+                                c["kind"].as_str().unwrap_or("?"),
+                                c["rate"].as_str().unwrap_or("?")
+                            ));
+                        }
+                    }
+                }
+                lines.push(format!(
+                    "Eco-fee rules matching {} / {}: {}",
+                    self.sf_country, self.sf_region, v["active_eco_fee_rule_count"]
+                ));
+                if let Some(presets) = v["available_presets"].as_array() {
+                    lines.push(format!("Available presets ({}):", presets.len()));
+                    for pr in presets {
+                        lines.push(format!(
+                            "  {} / {} total {} · eco rules {}",
+                            pr["country_code"].as_str().unwrap_or("?"),
+                            pr["region_code"].as_str().unwrap_or("?"),
+                            pr["total_rate"].as_str().unwrap_or("?"),
+                            pr["eco_fee_rule_count"]
+                        ));
+                    }
+                }
+                self.tax_lines = lines;
                 self.status_msg = Some((false, "Store settings loaded from edge.".into()));
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
@@ -9872,7 +11619,10 @@ fn main() -> eframe::Result {
                 i += 1; // value read by App::new
             }
             "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
-            | "--demo-help" | "--demo-layaway-pay" => {}
+            | "--demo-help" | "--demo-layaway-pay" | "--demo-settings" | "--demo-firstrun" => {}
+            "--settings-tab" => {
+                i += 1; // value read by App::new
+            }
             "--nav" | "--theme" => {
                 i += 1; // value read by load_nav_top / load_theme
             }

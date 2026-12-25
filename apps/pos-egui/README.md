@@ -96,3 +96,30 @@ Actions need edge + sign-in like every write; read-only clicks
 say so plainly. F1 Help overlay (F-keys + screens; F3/F10
 labelled not wired) and a cart-line BACKORDER warning when qty
 exceeds available fold in.
+Slice 12 (v0.14.0) "Settings depth + first-run setup": Settings
+is nine tabs (Store, Tax & eco, Users & roles, Hardware,
+Pricing, Tint MCP, Data/backup, Appearance, About) replacing
+the "More sections" placeholder, wired to the real edge admin
+endpoints: users list/create/edit/deactivate/counter-PIN/revoke
+sessions (hashes never shown), hardware printer/terminal config
+save + diagnostics (no test-print endpoint exists — labelled),
+price levels from the backend + pricing-rule edit (level
+percentages are GET-only — labelled), backups + back-up-now +
+staged restore behind a confirm (applies on restart, never
+live), audit-log viewer, sync/email status lines. Tint MCP
+commands are GUI-editable in Settings and persist to
+`~/.config/rust-pos-egui/config.toml` (env still overrides, GUI
+beats autodiscovery; missing path refused plainly). Tax/eco
+rates are backend presets with no edit endpoint — shown with
+components/eco counts and labelled unverified (BC EHF table
+unverified), never invented. First run: a fresh DB path, or a
+COPY/live edge reporting `needs_setup` (users table empty),
+shows a GUI setup screen (store name/code, CA/BC/CAD/
+America/Vancouver defaults editable, first admin name/email/
+password+confirm typed by the user; password hashed by the
+edge, never logged/stored in plaintext), then signs the admin
+in and saves the store via `POST /admin/store`. A DB with users
+never triggers it; read-only launch with no edge only shows a
+banner and never blocks browsing. Writes still need COPY
+MODE/live mode + Admin sign-in; default launch is read-only
+against the real DB.
