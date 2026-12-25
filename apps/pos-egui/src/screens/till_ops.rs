@@ -34,7 +34,7 @@ impl App {
             self.till_customer.map(|i| i as i64).unwrap_or(-1),
             self.cart
                 .iter()
-                .map(|l| (l.product, l.qty))
+                .map(|l| (l.product, l.qty, l.misc.clone()))
                 .collect::<Vec<_>>(),
             self.tender_kind
         );
@@ -122,6 +122,7 @@ impl App {
             Ok((status, v)) if status == 200 || status == 201 => {
                 let id = v["hold_id"].as_str().unwrap_or("?").to_string();
                 self.cart.clear();
+                self.order_type = 0;
                 clear_draft_file();
                 self.draft_sig = self.ticket_sig();
                 self.selected_line = None;
@@ -168,6 +169,7 @@ impl App {
             Ok((status, v)) if status == 200 || status == 201 => {
                 let id = v["transaction_id"].as_str().unwrap_or("?").to_string();
                 self.cart.clear();
+                self.order_type = 0;
                 clear_draft_file();
                 self.draft_sig = self.ticket_sig();
                 self.selected_line = None;
@@ -262,6 +264,7 @@ impl App {
                                 product: i,
                                 qty: qty.max(1),
                                 note: Some(format!("Return of {doc}")),
+                                misc: None,
                             });
                         }
                     }
@@ -625,6 +628,65 @@ impl App {
             Err(e) => self.status_msg = Some((true, format!("Checkout failed: {e}"))),
         }
     }
+    /// Slice 20 Order Type routing: the Complete button / F4
+    /// runs Sale, Quote, or Hold per the selector; a loaded
+    /// return always wins. Quote/Hold reuse the existing
+    /// record_quote / park_hold actions (and reset to Sale).
+    pub(crate) fn primary_action(&mut self) {
+        match till_primary_action(self.order_type, self.return_tx.is_some()) {
+            "quote" => self.record_quote(),
+            "hold" => self.park_hold(),
+            _ => self.complete_sale(),
+        }
+    }
+
+    /// Slice 20 F3 Misc: add the entered line on the catalog
+    /// MISC item. No MISC item = clear refusal with the fix,
+    /// never a fake product id (the edge would decrement stock
+    /// for a product that does not exist).
+    pub(crate) fn add_misc_line(&mut self) {
+        let Some(product) = self.misc_product() else {
+            self.status_msg = Some((
+                true,
+                "No MISC item in the catalog — create an item with SKU MISC in Inventory first, then F3 can add miscellaneous lines on it.".into(),
+            ));
+            return;
+        };
+        match misc_entry(&self.misc_desc, &self.misc_qty, &self.misc_price) {
+            Ok((desc, qty, cents)) => {
+                self.cart.push(CartLine {
+                    product,
+                    qty,
+                    note: Some("Miscellaneous".into()),
+                    misc: Some((desc.clone(), cents)),
+                });
+                self.selected_line = Some(self.cart.len() - 1);
+                self.misc_open = false;
+                self.misc_desc.clear();
+                self.misc_qty = "1".into();
+                self.misc_price.clear();
+                self.status_msg = Some((
+                    false,
+                    format!("Misc line added: {qty} x {desc} @ {}.", money(cents)),
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some((true, e));
+            }
+        }
+    }
+
+    /// Slice 20 F10 Map: open with the attached customer's job
+    /// site addresses loaded read-only. No customer = the dialog
+    /// still opens and says so plainly.
+    pub(crate) fn open_map(&mut self) {
+        self.map_job_rows = match self.till_customer.and_then(|i| self.customers.get(i)) {
+            Some(c) => load_customer_job_addresses(&self.view_db_path(), &c.id),
+            None => Vec::new(),
+        };
+        self.map_open = true;
+    }
+
     /// Slice 17 post-sale CRM/colour-room note prompt.
     pub(crate) fn save_crm_note(&mut self) {
         let note = self.crm_note_text.trim().to_string();

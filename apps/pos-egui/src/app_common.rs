@@ -81,6 +81,16 @@ impl App {
         self.vendors = vendors;
         self.daily = load_daily_work(&path);
         self.colours = load_colours(&path);
+        // Slice 20: reps + AR callout follow the reloaded DB.
+        self.salespeople = load_salespeople(&path);
+        if self
+            .salesperson_pick
+            .map(|i| i >= self.salespeople.len())
+            .unwrap_or(false)
+        {
+            self.salesperson_pick = None;
+        }
+        self.ar_cache = None;
         self.colour_query_cached.clear();
         self.inv_dirty = true;
         self.cust_dirty = true;

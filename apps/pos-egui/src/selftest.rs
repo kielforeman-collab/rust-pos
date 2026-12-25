@@ -549,6 +549,8 @@ pub(crate) fn selftest_checkout() -> i32 {
                 sku: "SELFTEST-1".into(),
                 qty: 3,
                 note: Some("Gennex 32 shots/fl oz · OC-130".into()),
+                misc_desc: None,
+                misc_unit_cents: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -557,6 +559,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             po_number: "PO-9".into(),
             tender_kind: 2,
             cash_text: String::new(),
+            salesperson_id: None,
+            order_type: 0,
         };
         let draft_file = dir.join("ticket-draft-selftest.json");
         save_draft_to(&draft_file, &draft).expect("save draft");
@@ -593,6 +597,15 @@ pub(crate) fn selftest_checkout() -> i32 {
             require_job: true,
             notes: String::new(),
             search_text: String::new(),
+            address2: String::new(),
+            ship_name: String::new(),
+            ship_address: String::new(),
+            ship_address2: String::new(),
+            ship_city: String::new(),
+            ship_province: String::new(),
+            ship_postal: String::new(),
+            ship_phone: String::new(),
+            ship_instructions: String::new(),
         };
         if level_index_for_customer(&cust) != 1
             || price_level_uuid(1).map(|u| u.to_string()).as_deref() != Some(PRICE_LEVELS[1].2)
@@ -2223,6 +2236,298 @@ pub(crate) fn selftest_checkout() -> i32 {
             return 1;
         }
         eprintln!("SELFTEST slice19 price-import+labels+edi ok");
+    }
+
+    // Slice 20: F3 Misc line sale, salesperson_id in body,
+    // order-type routing, AR balance/overdue on seed data,
+    // F10 address loaders, cash denominations.
+    {
+        // Pure helpers first.
+        if till_primary_action(0, false) != "sale"
+            || till_primary_action(1, false) != "quote"
+            || till_primary_action(2, false) != "hold"
+            || till_primary_action(1, true) != "return"
+            || ORDER_TYPES != ["Sale", "Quote", "Hold"]
+            || CASH_DENOMS
+                != [
+                    ("$5", 500),
+                    ("$10", 1000),
+                    ("$20", 2000),
+                    ("$50", 5000),
+                    ("$100", 10000),
+                ]
+            || misc_entry(" Delivery ", "2", "25.00") != Ok(("Delivery".to_string(), 2, 2500))
+            || misc_entry("", "1", "5.00").is_ok()
+            || misc_entry("x", "0", "5.00").is_ok()
+            || misc_entry("x", "1", "0").is_ok()
+            || misc_entry("x", "1.5", "5.00").is_ok()
+            || date_days("1970-01-01") != Some(0)
+            || date_days("2026-12-25").map(|d| d - date_days("2026-11-24").unwrap()) != Some(31)
+            || format_site_address(
+                r#"{"address_line1":"12 Site Rd","city":"Vancouver","province":"BC","postal_code":"V6B 1A1"}"#,
+            ) != "12 Site Rd, Vancouver, BC, V6B 1A1"
+            || !format_site_address("{}").is_empty()
+            || join_address(&[" 1 Main St ", "", "Vancouver"]) != "1 Main St, Vancouver"
+        {
+            eprintln!("SELFTEST FAIL slice20 pure helpers");
+            return 1;
+        }
+        // Seed MISC item + salesperson + AR + addresses in the
+        // disposable DB (never a real store DB).
+        let misc_id = uuid::Uuid::now_v7().to_string();
+        let rep_id = uuid::Uuid::now_v7().to_string();
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 20");
+            conn.execute(
+                "INSERT INTO products (id, org_id, sku, name, department_id, product_type, \
+                 base_uom, list_price, standard_cost, avg_cost, tax_class_id, is_active) \
+                 VALUES (?1, ?2, 'MISC', 'Miscellaneous', ?3, 'service', 'Each', \
+                 '0.0000', '0.0000', '0.0000', ?4, 1)",
+                rusqlite::params![
+                    misc_id,
+                    org_id,
+                    uuid::Uuid::now_v7().to_string(),
+                    uuid::Uuid::now_v7().to_string()
+                ],
+            )
+            .expect("seed MISC");
+            conn.execute(
+                "INSERT INTO salespeople (id, org_id, display_name, commission_rate_pct, active, created_at) \
+                 VALUES (?1, ?2, 'Selftest Rep', '5', 1, '2026-12-25T00:00:00Z')",
+                rusqlite::params![rep_id, org_id],
+            )
+            .expect("seed salesperson");
+            // AR: old charge $200 (due 2026-01-01, overdue),
+            // recent charge $50 (due 2099), payment -$80 allocated
+            // to the old charge, credit memo -$20 (FIFO oldest).
+            // Balance $150, overdue open $100, 2 open charges.
+            let old_charge = uuid::Uuid::now_v7().to_string();
+            let pay_id = uuid::Uuid::now_v7().to_string();
+            for (id, kind, amount, due) in [
+                (old_charge.clone(), "charge", "200.0000", Some("2026-01-01")),
+                (
+                    uuid::Uuid::now_v7().to_string(),
+                    "charge",
+                    "50.0000",
+                    Some("2099-01-01"),
+                ),
+                (pay_id.clone(), "payment", "-80.0000", None),
+                (
+                    uuid::Uuid::now_v7().to_string(),
+                    "credit_memo",
+                    "-20.0000",
+                    None,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO ar_ledger (id, org_id, store_id, customer_id, entry_type, \
+                     reference_type, reference_id, amount, due_date, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'selftest', ?1, ?6, ?7, '2026-12-25T00:00:00Z')",
+                    rusqlite::params![id, org_id, store_id, cust_id, kind, amount, due],
+                )
+                .expect("seed ar");
+            }
+            conn.execute(
+                "INSERT INTO ar_allocations (id, payment_entry_id, charge_entry_id, allocated_amount, created_at) \
+                 VALUES (?1, ?2, ?3, '80.0000', '2026-12-25T00:00:00Z')",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), pay_id, old_charge],
+            )
+            .expect("seed allocation");
+            conn.execute(
+                "UPDATE customers SET address_line1='1 Main St', city='Vancouver', \
+                 province='BC', postal_code='V6B 1A1', ship_to_name='Site Gate', \
+                 ship_to_address_line1='9 Dock Way', ship_to_city='Burnaby', \
+                 ship_to_province='BC', ship_to_postal_code='V5A 1A1' WHERE id=?1",
+                rusqlite::params![cust_id],
+            )
+            .expect("seed addresses");
+            conn.execute(
+                "UPDATE customer_jobs SET site_address_json=?1 WHERE customer_id=?2",
+                rusqlite::params![
+                    r#"{"address_line1":"12 Site Rd","city":"Vancouver","province":"BC","postal_code":"V6B 1A1"}"#,
+                    cust_id
+                ],
+            )
+            .expect("seed job address");
+        }
+        // Loaders against the seed DB (read-only paths the GUI uses).
+        let db_str = db.to_string_lossy().to_string();
+        let reps = load_salespeople(&db_str);
+        if reps.len() != 1 || reps[0].0 != rep_id || reps[0].1 != "Selftest Rep" {
+            eprintln!("SELFTEST FAIL slice20 salespeople load: {reps:?}");
+            return 1;
+        }
+        match load_customer_ar(&db_str, &cust_id) {
+            Some((15000, 10000, 2)) => {}
+            other => {
+                eprintln!("SELFTEST FAIL slice20 AR balance/overdue: {other:?}");
+                return 1;
+            }
+        }
+        let jobs = load_customer_job_addresses(&db_str, &cust_id);
+        if jobs.len() != 1 || !jobs[0].1.contains("12 Site Rd") {
+            eprintln!("SELFTEST FAIL slice20 job addresses: {jobs:?}");
+            return 1;
+        }
+        let (products20, customers20, ..) = load_db(&db_str);
+        if misc_product_index(&products20).map(|i| products20[i].sku.as_str()) != Some("MISC")
+            || customers20.iter().find(|c| c.id == cust_id).map(|c| {
+                (
+                    c.address.as_str(),
+                    c.ship_address.as_str(),
+                    c.ship_city.as_str(),
+                )
+            }) != Some(("1 Main St", "9 Dock Way", "Burnaby"))
+        {
+            eprintln!("SELFTEST FAIL slice20 MISC/ship-to load");
+            return 1;
+        }
+        // Misc line sale with salesperson: 2 x $25 misc, cash
+        // $60. Retail level, BC tax 12% on $50 = $6, grand $56,
+        // change $4. Body shape is sale_body's (entered price as
+        // list, description entered, salesperson_id set).
+        let misc_body = serde_json::json!({
+            "customer_id": cust_id,
+            "job_id": null,
+            "price_level_id": null,
+            "job_name": null,
+            "salesperson_id": rep_id,
+            "lines": [{
+                "product_id": misc_id,
+                "sku": "MISC",
+                "description": "Delivery charge (selftest)",
+                "qty": "2",
+                "uom": "Each",
+                "unit_price": {"amount": "25.00", "currency": "Cad"},
+                "unit_cost": {"amount": "0.00", "currency": "Cad"},
+                "list_unit_price": null,
+                "manual_discount_pct": null,
+                "prompt_answers": []
+            }],
+            "tenders": [{
+                "kind": "Cash",
+                "amount": {"amount": "60.00", "currency": "Cad"},
+                "reference": null
+            }],
+            "po_number": null,
+            "signature": null,
+            "fulfilment_mode": null,
+            "required_by": null,
+            "ship_to": null,
+            "discount_card_number": null
+        });
+        if misc_body["salesperson_id"].as_str() != Some(rep_id.as_str()) {
+            eprintln!("SELFTEST FAIL slice20 salesperson_id in body");
+            return 1;
+        }
+        let (status, prev) = http_post(&base, "/pos/carts/price-preview", &misc_body, Some(&token))
+            .expect("misc preview");
+        if status != 200
+            || money_cents(&prev["subtotal"]) != 5000
+            || money_cents(&prev["tax_total"]) != 600
+            || money_cents(&prev["grand_total"]) != 5600
+        {
+            eprintln!(
+                "SELFTEST FAIL slice20 misc preview sub={} tax={} grand={} {}",
+                prev["subtotal"],
+                prev["tax_total"],
+                prev["grand_total"],
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        let (status, sale20) =
+            http_post(&base, "/pos/transactions", &misc_body, Some(&token)).expect("misc sale");
+        if status != 200 && status != 201 {
+            eprintln!(
+                "SELFTEST FAIL slice20 misc sale: {}",
+                edge_error(status, &sale20)
+            );
+            return 1;
+        }
+        if money_cents(&sale20["grand_total"]) != 5600 || money_cents(&sale20["change_due"]) != 400
+        {
+            eprintln!(
+                "SELFTEST FAIL slice20 misc totals grand={} change={}",
+                sale20["grand_total"], sale20["change_due"]
+            );
+            return 1;
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 20 verify");
+            let (rep_on_tx, desc, tax): (Option<String>, String, String) = conn
+                .query_row(
+                    "SELECT t.salesperson_id, tl.description, tl.tax_amount \
+                     FROM transactions t JOIN transaction_lines tl ON tl.transaction_id = t.id \
+                     WHERE t.id = ?1",
+                    rusqlite::params![sale20["transaction_id"].as_str().unwrap_or("")],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("read misc tx");
+            if rep_on_tx.as_deref() != Some(rep_id.as_str())
+                || desc != "Delivery charge (selftest)"
+                || parse_cents(&tax) != 600
+            {
+                eprintln!("SELFTEST FAIL slice20 misc tx rep={rep_on_tx:?} desc={desc} tax={tax}");
+                return 1;
+            }
+        }
+        // Order-type routing endpoints with the same body shape:
+        // Quote and Hold both accept salesperson + misc line.
+        let mut no_tender = misc_body.clone();
+        no_tender["tenders"] = serde_json::json!([]);
+        let (status, quote20) =
+            http_post(&base, "/pos/quotes", &no_tender, Some(&token)).expect("misc quote");
+        if (status != 200 && status != 201) || quote20["transaction_id"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice20 quote route: {}",
+                edge_error(status, &quote20)
+            );
+            return 1;
+        }
+        let (status, hold20) =
+            http_post(&base, "/pos/holds", &no_tender, Some(&token)).expect("misc hold");
+        if (status != 200 && status != 201) || hold20["hold_id"].as_str().is_none() {
+            eprintln!(
+                "SELFTEST FAIL slice20 hold route: {}",
+                edge_error(status, &hold20)
+            );
+            return 1;
+        }
+        // Draft round-trip keeps misc + salesperson + order type.
+        let draft20 = DraftTicket {
+            version: 1,
+            saved_unix: 2,
+            lines: vec![DraftLine {
+                product_id: misc_id.clone(),
+                sku: "MISC".into(),
+                qty: 2,
+                note: Some("Miscellaneous".into()),
+                misc_desc: Some("Delivery charge (selftest)".into()),
+                misc_unit_cents: Some(2500),
+            }],
+            customer_id: Some(cust_id.clone()),
+            customer_label: "Selftest Painters".into(),
+            price_level: 0,
+            job_name: String::new(),
+            po_number: String::new(),
+            tender_kind: 0,
+            cash_text: "60.00".into(),
+            salesperson_id: Some(rep_id.clone()),
+            order_type: 1,
+        };
+        let draft20_file = dir.join("ticket-draft-selftest20.json");
+        save_draft_to(&draft20_file, &draft20).expect("save draft20");
+        let back20 = load_draft_from(&draft20_file).expect("load draft20");
+        if back20.lines[0].misc_desc.as_deref() != Some("Delivery charge (selftest)")
+            || back20.lines[0].misc_unit_cents != Some(2500)
+            || back20.salesperson_id.as_deref() != Some(rep_id.as_str())
+            || back20.order_type != 1
+        {
+            eprintln!("SELFTEST FAIL slice20 draft round-trip");
+            return 1;
+        }
+        eprintln!("SELFTEST slice20 misc+salesperson+order-type+AR+map ok");
     }
 
     println!(

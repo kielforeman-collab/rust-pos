@@ -94,7 +94,9 @@ impl App {
                     self.deposit_open = true;
                 }
             }
-            Some(4) => self.complete_sale(),
+            Some(3) => self.misc_open = true,
+            Some(10) => self.open_map(),
+            Some(4) => self.primary_action(),
             Some(5) => self.park_hold(),
             Some(6) => self.open_void(),
             Some(7) => self.fetch_doc(true),
@@ -121,7 +123,17 @@ impl App {
                             .size(15.0)
                             .color(theme.muted),
                     );
-                    ui.add_sized([110.0, 34.0], egui::Button::new("Sale"));
+                    // Slice 20: Sale / Quote / Hold routes the
+                    // primary action (Complete button + F4).
+                    egui::ComboBox::from_id_salt("order_type")
+                        .width(110.0)
+                        .height(34.0)
+                        .selected_text(egui::RichText::new(ORDER_TYPES[self.order_type]).size(15.0))
+                        .show_ui(ui, |ui| {
+                            for (i, name) in ORDER_TYPES.iter().enumerate() {
+                                ui.selectable_value(&mut self.order_type, i, *name);
+                            }
+                        });
                 });
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
@@ -137,7 +149,7 @@ impl App {
                             .map(|c| format!("{} — {}", c.account, c.name))
                             .unwrap_or_else(|| "CASH — Walk-in".to_string());
                         ui.add_sized(
-                            [230.0, 34.0],
+                            [205.0, 34.0],
                             egui::Label::new(egui::RichText::new(who).strong()),
                         );
                         if self.till_customer.is_some() && ui.button("Clear").clicked() {
@@ -154,7 +166,7 @@ impl App {
                             .color(theme.muted),
                     );
                     ui.add_sized(
-                        [190.0, 34.0],
+                        [155.0, 34.0],
                         egui::TextEdit::singleline(&mut self.job_name)
                             .hint_text("Temp - for this order only"),
                     );
@@ -167,7 +179,7 @@ impl App {
                             .color(theme.muted),
                     );
                     ui.add_sized(
-                        [120.0, 34.0],
+                        [100.0, 34.0],
                         egui::TextEdit::singleline(&mut self.po_number),
                     );
                 });
@@ -179,7 +191,7 @@ impl App {
                             .color(theme.muted),
                     );
                     egui::ComboBox::from_id_salt("price_level")
-                        .width(140.0)
+                        .width(128.0)
                         .height(34.0)
                         .selected_text(
                             egui::RichText::new(PRICE_LEVELS[self.price_level].0).size(15.0),
@@ -187,6 +199,54 @@ impl App {
                         .show_ui(ui, |ui| {
                             for (i, (name, _, _)) in PRICE_LEVELS.iter().enumerate() {
                                 ui.selectable_value(&mut self.price_level, i, *name);
+                            }
+                        });
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Salesperson")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    // Slice 20: real reps from salespeople; the
+                    // default sends no salesperson_id and the edge
+                    // falls back to the cashier's linked rep.
+                    let current = self
+                        .salesperson_pick
+                        .and_then(|i| self.salespeople.get(i))
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| "Cashier (default)".to_string());
+                    egui::ComboBox::from_id_salt("salesperson")
+                        .width(160.0)
+                        .height(34.0)
+                        .selected_text(egui::RichText::new(current).size(15.0))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.salesperson_pick.is_none(),
+                                    "Cashier (default)",
+                                )
+                                .clicked()
+                            {
+                                self.salesperson_pick = None;
+                            }
+                            for (i, (_, label)) in self.salespeople.iter().enumerate() {
+                                if ui
+                                    .selectable_label(self.salesperson_pick == Some(i), label)
+                                    .clicked()
+                                {
+                                    self.salesperson_pick = Some(i);
+                                }
+                            }
+                            if self.salespeople.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No salespeople on file — cashier fallback applies.",
+                                    )
+                                    .size(15.0)
+                                    .color(theme.muted),
+                                );
                             }
                         });
                 });
@@ -224,6 +284,56 @@ impl App {
                         .size(15.0)
                         .color(theme.error),
                 );
+            }
+            // Slice 20 balance/overdue callout: ar_ledger +
+            // ar_allocations, read-only, cached per customer.
+            // Refreshed only when the attached customer changes.
+            let stale = self
+                .ar_cache
+                .as_ref()
+                .map(|(id, _)| id != &c.id)
+                .unwrap_or(true);
+            if stale {
+                let ar = load_customer_ar(&self.view_db_path(), &c.id);
+                self.ar_cache = Some((c.id.clone(), ar));
+            }
+            let ar = self.ar_cache.as_ref().and_then(|(_, ar)| *ar);
+            match ar {
+                Some((balance, overdue, open)) => {
+                    let (text, color) = if overdue > 0 {
+                        (
+                            format!(
+                                "Balance owing {} · OVERDUE (31+ days) {} · {open} open charge(s) — AR ledger",
+                                money(balance),
+                                money(overdue)
+                            ),
+                            theme.error,
+                        )
+                    } else if balance > 0 {
+                        (
+                            format!(
+                                "Balance owing {} · nothing overdue · {open} open charge(s) — AR ledger",
+                                money(balance)
+                            ),
+                            theme.accent_dark,
+                        )
+                    } else {
+                        (
+                            "Balance $0.00 · nothing overdue — AR ledger".to_string(),
+                            theme.muted,
+                        )
+                    };
+                    ui.label(egui::RichText::new(text).strong().size(15.0).color(color));
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Balance unavailable — AR ledger not readable in this database.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                }
             }
         }
         ui.add_space(8.0);
@@ -371,6 +481,7 @@ impl App {
                                                 product: i,
                                                 qty: 1,
                                                 note: None,
+                                                misc: None,
                                             });
                                             self.selected_line = Some(self.cart.len() - 1);
                                         }
@@ -478,6 +589,7 @@ impl App {
                                     product: i,
                                     qty: 1,
                                     note: None,
+                                    misc: None,
                                 });
                                 self.selected_line = Some(self.cart.len() - 1);
                                 self.till_search.clear();
@@ -737,14 +849,15 @@ impl App {
                             .show(ui, |ui| {
                                 for idx in 0..self.cart.len() {
                                     let (sku, name, vendor, uom, list, unit, available) = {
-                                        let pr = &self.products[self.cart[idx].product];
+                                        let line = &self.cart[idx];
+                                        let pr = &self.products[line.product];
                                         (
                                             pr.sku.clone(),
-                                            pr.name.clone(),
+                                            self.line_name(line),
                                             pr.vendor.clone(),
                                             pr.uom.clone(),
-                                            pr.list_cents,
-                                            self.unit_cents(pr),
+                                            self.line_list_cents(line),
+                                            self.line_unit_cents(line),
                                             pr.available.clone(),
                                         )
                                     };
@@ -789,7 +902,15 @@ impl App {
                                             q.to_i64().unwrap_or(0)
                                         })
                                         .unwrap_or(0);
-                                    let (sub_line, sub_color) = if qty > avail_qty {
+                                    let is_misc = self.cart[idx].misc.is_some();
+                                    let (sub_line, sub_color) = if is_misc {
+                                        // F3 line: stock warning does
+                                        // not apply to a misc charge.
+                                        (
+                                            "Miscellaneous (F3)".to_string(),
+                                            theme.muted,
+                                        )
+                                    } else if qty > avail_qty {
                                         (
                                             format!(
                                                 "{} · BACKORDER — only {available} available",
@@ -1081,22 +1202,53 @@ impl App {
                                         .hint_text("0.00"),
                                 );
                             });
-                            ui.horizontal(|ui| {
-                                for (label, cents) in
-                                    [("$20", 2000), ("$50", 5000), ("$100", 10000)]
-                                {
-                                    if ui
-                                        .add_sized([52.0, 30.0], egui::Button::new(label))
-                                        .clicked()
+                            // Slice 20 denominations grid (2x3,
+                            // fits the tender card at 1366):
+                            // $5/$10/$20, then $50/$100/Exact.
+                            for row in [0usize, 3] {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (label, cents) in
+                                        CASH_DENOMS.iter().skip(row).take(3)
                                     {
-                                        self.cash_text = format!("{}.00", cents / 100);
+                                        if ui
+                                            .add_sized(
+                                                [64.0, 30.0],
+                                                egui::Button::new(*label),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.cash_text =
+                                                format!("{}.00", cents / 100);
+                                        }
                                     }
-                                }
-                                if ui
-                                    .add_sized([58.0, 30.0], egui::Button::new("Exact"))
-                                    .clicked()
-                                {
-                                    self.cash_text = format!("{}.{:02}", total / 100, total % 100);
+                                    if row == 3
+                                        && ui
+                                            .add_sized(
+                                                [64.0, 30.0],
+                                                egui::Button::new("Exact"),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.cash_text = format!(
+                                            "{}.{:02}",
+                                            total / 100,
+                                            (total % 100).abs()
+                                        );
+                                    }
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                let tendered_now = parse_cents(&self.cash_text);
+                                if tendered_now > 0 && tendered_now < total {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} still due",
+                                            money(total - tendered_now)
+                                        ))
+                                        .size(15.0)
+                                        .color(theme.error),
+                                    );
                                 }
                             });
                             let tendered = parse_cents(&self.cash_text);
@@ -1271,10 +1423,14 @@ impl App {
                             && self.session.is_some()
                             && !self.cart.is_empty();
                         let complete = egui::Button::new(
-                            egui::RichText::new(if self.return_tx.is_some() {
-                                "Process Return  (F4)"
-                            } else {
-                                "Complete  (F4)"
+                            egui::RichText::new(match till_primary_action(
+                                self.order_type,
+                                self.return_tx.is_some(),
+                            ) {
+                                "return" => "Process Return  (F4)",
+                                "quote" => "Save Quote  (F4)",
+                                "hold" => "Hold Sale  (F4)",
+                                _ => "Complete  (F4)",
                             })
                             .size(17.0)
                             .strong()
@@ -1344,6 +1500,8 @@ impl App {
                                 12 => rail_msg = Some("email".into()),
                                 1 => rail_msg = Some("help".into()),
                                 2 => rail_msg = Some("search".into()),
+                                3 => rail_msg = Some("misc".into()),
+                                10 => rail_msg = Some("map".into()),
                                 n => {
                                     rail_msg = Some(format!("F{n} is not wired in this slice yet."))
                                 }
@@ -1355,7 +1513,7 @@ impl App {
             );
         });
         if complete_clicked {
-            self.complete_sale();
+            self.primary_action();
         }
         if void_clicked {
             self.open_void();
@@ -1378,6 +1536,10 @@ impl App {
                 self.help_open = true;
             } else if msg == "email" {
                 self.email_last();
+            } else if msg == "misc" {
+                self.misc_open = true;
+            } else if msg == "map" {
+                self.open_map();
             } else if msg == "search" {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
