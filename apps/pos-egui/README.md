@@ -23,3 +23,16 @@ cargo run -p pos-egui --release -- --selftest-checkout
 Nav switchable top/left (default left), persisted in
 `~/.config/rust-pos-egui/config.toml`. Money is Decimal/integer
 cents, never float. Layout target 1366x768, no page scroll.
+
+Slice 2 (v0.4.0): larger fonts, edge price-preview totals,
+holds/quotes/returns on Till.
+Slice 3 (v0.5.0): Customers create/edit + live tabs, Purchasing/PO
+create+receive, store-local daily-usage date fix, CI draft-skip.
+Slice 4 (v0.6.0): Reports screen (16 standard edge reports; day-end
+cash summary + GL ledger labelled pending Kiel's screenshots, not
+invented), Settings screen (store setup via `/admin/store`,
+appearance/nav, about/version), Inventory stock filters + on-hand
+column + vendor summary, obvious "+ New Customer" with plain-language
+read-only banner and explicit in-GUI "Enable live mode" (default
+launch stays read-only; live writes need enable + sign-in), smallest
+font tier up again (small 15, body 16, version footer 15).
