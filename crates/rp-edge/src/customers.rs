@@ -18,7 +18,7 @@
 
 use chrono::NaiveDate;
 use rp_ar::Statement;
-use rp_db::models::{Customer, CustomerJob, StatementRow};
+use rp_db::models::{Customer, CustomerContact, CustomerJob, StatementRow};
 use rp_domain::Money;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -416,6 +416,18 @@ pub struct CustomerJobUpdate {
     pub is_active: Option<bool>,
 }
 
+/// Body of contact create/update (slice 17).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomerContactInput {
+    pub name: String,
+    pub role: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub is_primary: bool,
+    pub notes: Option<String>,
+}
+
 /// One statement in a [`StatementRunSummary`]: the frozen figures
 /// plus the PDF outcome. `pdf_bytes` / `pdf_sha256` are `None`
 /// when the Typst render failed for that account (the statement
@@ -596,6 +608,72 @@ impl Edge {
             )));
         }
         rp_db::delete_customer_job(self.pool(), id).await?;
+        Ok(())
+    }
+
+    // --- customer contacts (slice 17) -----------------------------------
+    pub async fn list_customer_contacts(
+        &self,
+        customer_id: Uuid,
+    ) -> Result<Vec<CustomerContact>, EdgeError> {
+        self.customer_in_org(customer_id).await?;
+        Ok(rp_db::list_contacts_for_customer(self.pool(), customer_id).await?)
+    }
+    fn contact_from_input(
+        customer_id: Uuid,
+        input: CustomerContactInput,
+        id: Uuid,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<CustomerContact, EdgeError> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(EdgeError::InvalidInput("contact name is required".into()));
+        }
+        let email = clean(input.email);
+        if let Some(e) = &email {
+            if !e.contains('@') {
+                return Err(EdgeError::InvalidInput(
+                    "contact email must contain @".into(),
+                ));
+            }
+        }
+        Ok(CustomerContact {
+            id,
+            customer_id,
+            name,
+            role: input.role.trim().to_string(),
+            email,
+            phone: clean(input.phone),
+            is_primary: input.is_primary,
+            notes: clean(input.notes),
+            created_at,
+        })
+    }
+    pub async fn create_customer_contact(
+        &self,
+        customer_id: Uuid,
+        input: CustomerContactInput,
+    ) -> Result<CustomerContact, EdgeError> {
+        self.customer_in_org(customer_id).await?;
+        let c = Self::contact_from_input(customer_id, input, Uuid::now_v7(), chrono::Utc::now())?;
+        rp_db::insert_customer_contact(self.pool(), &c).await?;
+        Ok(rp_db::get_customer_contact(self.pool(), c.id).await?)
+    }
+    pub async fn update_customer_contact(
+        &self,
+        id: Uuid,
+        input: CustomerContactInput,
+    ) -> Result<CustomerContact, EdgeError> {
+        let old = rp_db::get_customer_contact(self.pool(), id).await?;
+        self.customer_in_org(old.customer_id).await?;
+        let c = Self::contact_from_input(old.customer_id, input, id, old.created_at)?;
+        rp_db::update_customer_contact(self.pool(), &c).await?;
+        Ok(rp_db::get_customer_contact(self.pool(), id).await?)
+    }
+    pub async fn delete_customer_contact(&self, id: Uuid) -> Result<(), EdgeError> {
+        let old = rp_db::get_customer_contact(self.pool(), id).await?;
+        self.customer_in_org(old.customer_id).await?;
+        rp_db::delete_customer_contact(self.pool(), id).await?;
         Ok(())
     }
 

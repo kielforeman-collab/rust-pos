@@ -453,6 +453,58 @@ impl App {
                 self.layaway_pay_error = None;
             }
         }
+
+        if self.crm_note_open {
+            let mut save = false;
+            let mut skip = false;
+            let who = self
+                .last_txn
+                .as_ref()
+                .map(|t| format!("{} ({})", t.customer_name, t.doc))
+                .unwrap_or_else(|| "this customer".into());
+            egui::Window::new("Customer note?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!(
+                        "Anything to remember for {who}? Saved to contact activity."
+                    ));
+                    ui.add_sized(
+                        [440.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.crm_note_text)
+                            .hint_text("e.g. colour-room: Cloud White OC-130, eggshell"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Save note").color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Skip"))
+                            .clicked()
+                        {
+                            skip = true;
+                        }
+                    });
+                });
+            if save {
+                self.save_crm_note();
+            }
+            if skip {
+                self.crm_note_open = false;
+                self.crm_note_text.clear();
+            }
+        }
         if self.help_open {
             let mut open = true;
             egui::Window::new("Help — F1")

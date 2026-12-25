@@ -111,6 +111,7 @@ pub const CUSTOMER_REFERENCES: &[(&str, &str)] = &[
     ("ar_ledger", "customer_id"),
     ("crm_activities", "customer_id"),
     ("customer_jobs", "customer_id"),
+    ("customer_contacts", "customer_id"),
     ("deliveries", "customer_id"),
     ("discount_cards", "customer_id"),
     ("email_sent_log", "customer_id"),

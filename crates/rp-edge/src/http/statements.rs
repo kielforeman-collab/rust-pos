@@ -24,13 +24,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rp_ar::Statement;
-use rp_db::models::{CustomerJob, StatementRow};
+use rp_db::models::{CustomerContact, CustomerJob, StatementRow};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::crm::DeletedResponse;
 use super::{ErrorResponse, HandlerResult, err_response};
-use crate::customers::{CustomerJobInput, CustomerJobUpdate, StatementRunSummary};
+use crate::customers::{
+    CustomerContactInput, CustomerJobInput, CustomerJobUpdate, StatementRunSummary,
+};
 use crate::edge::Edge;
 
 /// `{"period": "YYYY-MM"}` for `POST /ar/statements/run`.
@@ -103,6 +105,46 @@ pub(super) async fn delete_customer_job(
                 deleted: true,
             })
         })
+        .map_err(err_response)
+}
+
+// --- customer contacts (slice 17) ---
+pub(super) async fn list_customer_contacts(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+) -> HandlerResult<Vec<CustomerContact>> {
+    edge.list_customer_contacts(id)
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+pub(super) async fn create_customer_contact(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CustomerContactInput>,
+) -> HandlerResult<CustomerContact> {
+    edge.create_customer_contact(id, body)
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+pub(super) async fn update_customer_contact(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CustomerContactInput>,
+) -> HandlerResult<CustomerContact> {
+    edge.update_customer_contact(id, body)
+        .await
+        .map(Json)
+        .map_err(err_response)
+}
+pub(super) async fn delete_customer_contact(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+) -> HandlerResult<DeletedResponse> {
+    edge.delete_customer_contact(id)
+        .await
+        .map(|()| Json(DeletedResponse { id, deleted: true }))
         .map_err(err_response)
 }
 

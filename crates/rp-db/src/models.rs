@@ -399,6 +399,21 @@ pub struct CustomerJob {
     pub is_active: bool,
 }
 
+/// One row of `customer_contacts` (slice 17): an additional
+/// person on a customer account beyond the primary contact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomerContact {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub name: String,
+    pub role: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub is_primary: bool,
+    pub notes: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// One row of `ar_allocations` (spec §5.4): part of one payment
 /// entry applied to one charge entry (FIFO — see `rp-ar`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

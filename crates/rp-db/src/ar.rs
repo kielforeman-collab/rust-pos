@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::codec::*;
 use crate::error::DbError;
 use crate::models::{
-    ArAllocation, ArLedgerEntry, CountLine, CountSnapshot, Customer, CustomerJob,
+    ArAllocation, ArLedgerEntry, CountLine, CountSnapshot, Customer, CustomerContact, CustomerJob,
     InventoryTransfer, PhysicalCount, ReorderPoint, StatementRow, TransferLine,
 };
 use rp_ar::{Allocation, LedgerEntry};
@@ -36,6 +36,20 @@ fn customer_job_from_row(row: &sqlx::any::AnyRow) -> Result<CustomerJob, DbError
         site_address_json: json_col(row, "site_address_json")?,
         tax_zone_override: opt_uuid_col(row, "tax_zone_override")?,
         is_active: bool_col(row, "is_active")?,
+    })
+}
+
+fn customer_contact_from_row(row: &sqlx::any::AnyRow) -> Result<CustomerContact, DbError> {
+    Ok(CustomerContact {
+        id: uuid_col(row, "id")?,
+        customer_id: uuid_col(row, "customer_id")?,
+        name: text_col(row, "name")?,
+        role: text_col(row, "role")?,
+        email: opt_text_col(row, "email")?,
+        phone: opt_text_col(row, "phone")?,
+        is_primary: bool_col(row, "is_primary")?,
+        notes: opt_text_col(row, "notes")?,
+        created_at: dt_col(row, "created_at")?,
     })
 }
 
@@ -274,6 +288,64 @@ pub async fn job_has_ar_entries(pool: &AnyPool, job_id: Uuid) -> Result<bool, Db
         .fetch_optional(pool)
         .await?;
     Ok(row.is_some())
+}
+
+// --- customer contacts (slice 17) ------------------------------------------
+
+pub async fn insert_customer_contact(pool: &AnyPool, c: &CustomerContact) -> Result<(), DbError> {
+    if c.is_primary {
+        sqlx::query("UPDATE customer_contacts SET is_primary = 0 WHERE customer_id = $1")
+            .bind(uuid_str(c.customer_id))
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("INSERT INTO customer_contacts (id, customer_id, name, role, email, phone, is_primary, notes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(uuid_str(c.id)).bind(uuid_str(c.customer_id)).bind(&c.name).bind(&c.role)
+        .bind(&c.email).bind(&c.phone).bind(c.is_primary).bind(&c.notes)
+        .bind(dt_str(c.created_at)).execute(pool).await?;
+    Ok(())
+}
+pub async fn get_customer_contact(pool: &AnyPool, id: Uuid) -> Result<CustomerContact, DbError> {
+    let row = sqlx::query("SELECT * FROM customer_contacts WHERE id = $1")
+        .bind(uuid_str(id))
+        .fetch_one(pool)
+        .await
+        .map_err(not_found(&format!("customer contact {id}")))?;
+    customer_contact_from_row(&row)
+}
+pub async fn list_contacts_for_customer(
+    pool: &AnyPool,
+    customer_id: Uuid,
+) -> Result<Vec<CustomerContact>, DbError> {
+    let rows = sqlx::query(
+        "SELECT * FROM customer_contacts WHERE customer_id = $1 ORDER BY is_primary DESC, name ASC",
+    )
+    .bind(uuid_str(customer_id))
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(customer_contact_from_row).collect()
+}
+pub async fn update_customer_contact(pool: &AnyPool, c: &CustomerContact) -> Result<(), DbError> {
+    if c.is_primary {
+        sqlx::query(
+            "UPDATE customer_contacts SET is_primary = 0 WHERE customer_id = $1 AND id <> $2",
+        )
+        .bind(uuid_str(c.customer_id))
+        .bind(uuid_str(c.id))
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query("UPDATE customer_contacts SET name=$1, role=$2, email=$3, phone=$4, is_primary=$5, notes=$6 WHERE id=$7")
+        .bind(&c.name).bind(&c.role).bind(&c.email).bind(&c.phone).bind(c.is_primary).bind(&c.notes)
+        .bind(uuid_str(c.id)).execute(pool).await?;
+    Ok(())
+}
+pub async fn delete_customer_contact(pool: &AnyPool, id: Uuid) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM customer_contacts WHERE id = $1")
+        .bind(uuid_str(id))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 // --- AR ledger: domain views + allocations ----------------------------------
