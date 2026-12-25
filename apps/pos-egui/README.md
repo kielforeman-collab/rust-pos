@@ -36,3 +36,12 @@ column + vendor summary, obvious "+ New Customer" with plain-language
 read-only banner and explicit in-GUI "Enable live mode" (default
 launch stays read-only; live writes need enable + sign-in), smallest
 font tier up again (small 15, body 16, version footer 15).
+Slice 5 (v0.7.0): Daily Work queues (holds/quotes/layaways/
+will-call-delivery-pickup/purchase orders, nav count badge),
+real allocated/on-order/available stock states (ledger committed
++ open layaways; open PO remaining), customer Contacts/Special
+Pricing/Email History from crm_activities/pricing_rules/
+email_sent_log, unified colour search stub in the Till field
+(local color_catalog + formula-history index, (system, code)
+rows, Gennex 32 / Sansin 48, sub-5 ms target shown; ColorX/Sansin
+MCP formula fetch labelled pending, not faked).

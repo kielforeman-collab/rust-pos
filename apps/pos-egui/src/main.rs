@@ -1,7 +1,12 @@
-//! Rust POS — egui interface (Till, Inventory, Customers,
-//! Purchasing, Reports, Settings). Slice 4 adds Reports + Settings;
-//! day-end cash summary / GL ledger layouts await Kiel's screenshots
-//! and are labelled pending, never invented.
+//! Rust POS — egui interface (Daily Work, Till, Inventory,
+//! Customers, Purchasing, Reports, Settings). Slice 5 adds Daily
+//! Work queues, real allocated/on-order stock states, customer
+//! Contacts/Special Pricing/Email History from the real tables
+//! (crm_activities / pricing_rules / email_sent_log), and a unified
+//! colour-search stub in the Till search field (local colour index,
+//! sub-5 ms target; ColorX/Sansin MCP formula fetch not wired yet —
+//! labelled, never faked). Day-end cash summary / GL ledger layouts
+//! await Kiel's screenshots and are labelled pending, never invented.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -99,7 +104,64 @@ struct Product {
     color_name: String,
     size_code: String,
     on_hand: String,
+    // Real stock states (slice 5): allocated = ledger committed +
+    // open layaway lines; on_order = ledger on-order + open PO
+    // remaining (ordered - po_receive ledger); available =
+    // on_hand - allocated. Will-call/delivery sales already deduct
+    // on_hand at checkout, so they are NOT counted in allocated
+    // (that would double-subtract); they live in Daily Work.
+    allocated: String,
+    on_order: String,
+    available: String,
     search_text: String,
+}
+
+/// One row of the unified colour index. Identity is (system, code),
+/// never name alone (three BM "Cloud White"s + Sansin 2003).
+/// Shots-per-fluid-ounce travels with the system: Gennex 32,
+/// Sansin 48 — never silently converted.
+#[derive(Clone)]
+struct Colour {
+    system: String,
+    code: String,
+    name: String,
+    collection: String,
+    // Carried for the MCP formula fetch / swatch rendering step.
+    #[allow(dead_code)]
+    rgb_hex: String,
+    #[allow(dead_code)]
+    base: String,
+    shots_per_fl_oz: i64, // 0 = unknown system, labelled as such
+    search_text: String,
+}
+
+#[derive(Clone)]
+struct QueueRow {
+    doc: String,
+    detail: String,
+    amount_cents: i64,
+    when: String,
+}
+
+/// Daily Work queues, read-only from the store DB (Decor Daily Work
+/// takeaway: pending work is always visible, never buried).
+#[derive(Clone, Default)]
+struct DailyWork {
+    holds: Vec<QueueRow>,
+    quotes: Vec<QueueRow>,
+    layaways: Vec<QueueRow>,
+    fulfilment: Vec<QueueRow>, // will-call / delivery / pickup, open
+    purchase_orders: Vec<QueueRow>,
+}
+
+impl DailyWork {
+    fn total(&self) -> usize {
+        self.holds.len()
+            + self.quotes.len()
+            + self.layaways.len()
+            + self.fulfilment.len()
+            + self.purchase_orders.len()
+    }
 }
 
 #[derive(Clone)]
@@ -135,6 +197,7 @@ struct CartLine {
 
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
+    DailyWork,
     Till,
     Inventory,
     Customers,
@@ -244,6 +307,12 @@ struct App {
     inv_edit_uom: String,
     nav_top: bool,
     theme: Theme,
+    // slice 5: Daily Work + unified colour index
+    daily: DailyWork,
+    colours: Vec<Colour>,
+    colour_query_cached: String,
+    colour_hits: Vec<usize>,
+    colour_ms: f64,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -287,6 +356,14 @@ fn money(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let a = cents.abs();
     format!("{}${}.{:02}", sign, a / 100, a % 100)
+}
+
+fn qty_str(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
 }
 
 fn load_db(
@@ -415,15 +492,59 @@ fn load_db(
             paint_base,
             color_name,
             size_code,
-            on_hand: if on_hand.fract() == 0.0 {
-                format!("{}", on_hand as i64)
-            } else {
-                format!("{on_hand}")
-            },
+            on_hand: qty_str(on_hand),
+            allocated: "0".into(),
+            on_order: "0".into(),
+            available: qty_str(on_hand),
             search_text,
         });
     }
     vendors.sort();
+    // Real allocated / on-order (slice 5). Each aggregate is
+    // best-effort: a DB predating a table yields zeros, not a crash.
+    {
+        use std::collections::HashMap;
+        let agg = |sql: &str| -> HashMap<String, f64> {
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+                {
+                    for row in rows.flatten() {
+                        *map.entry(row.0).or_insert(0.0) += row.1;
+                    }
+                }
+            }
+            map
+        };
+        // Allocated: ledger committed (portal/BOPIS reservations)
+        // + open layaway lines (layaway posts no ledger entry).
+        let committed = agg(
+            "SELECT product_id, SUM(CAST(delta_committed AS REAL))              FROM inventory_ledger GROUP BY product_id",
+        );
+        let layaway = agg(
+            "SELECT tl.product_id, SUM(CAST(tl.qty AS REAL))              FROM transaction_lines tl              JOIN transactions t ON t.id = tl.transaction_id              WHERE t.doc_type = 'layaway' AND t.status = 'open'              GROUP BY tl.product_id",
+        );
+        // On order: ledger on-order + open PO remaining. Received
+        // qty is ledger-derived (po_receive), matching rp-db
+        // po_received_by_product, so the two can never disagree.
+        let ledger_on_order = agg(
+            "SELECT product_id, SUM(CAST(delta_on_order AS REAL))              FROM inventory_ledger GROUP BY product_id",
+        );
+        let po_remaining = agg(
+            "SELECT pol.product_id, SUM(CAST(pol.qty AS REAL) - COALESCE((                SELECT SUM(CAST(l.delta_on_hand AS REAL)) FROM inventory_ledger l                WHERE l.reference_id = po.id AND l.reason_type = 'po_receive'                  AND l.product_id = pol.product_id), 0))              FROM purchase_order_lines pol              JOIN purchase_orders po ON po.id = pol.po_id              WHERE po.status NOT IN ('received', 'cancelled')              GROUP BY pol.product_id",
+        );
+        for pr in products.iter_mut() {
+            let allocated = committed.get(&pr.id).copied().unwrap_or(0.0)
+                + layaway.get(&pr.id).copied().unwrap_or(0.0);
+            let on_order = ledger_on_order.get(&pr.id).copied().unwrap_or(0.0)
+                + po_remaining.get(&pr.id).copied().unwrap_or(0.0);
+            let on_hand: f64 = pr.on_hand.parse().unwrap_or(0.0);
+            pr.allocated = qty_str(allocated);
+            pr.on_order = qty_str(on_order);
+            pr.available = qty_str(on_hand - allocated);
+        }
+    }
     // Customers (read-only). Real DB may legitimately have none.
     let mut customers = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
@@ -529,6 +650,232 @@ fn load_db(
     )
 }
 
+fn open_ro(path: &str) -> Option<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(
+        format!("file:{path}?mode=ro"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()
+}
+
+/// Unified colour index (slice 5 stub): color_catalog rows +
+/// distinct tint_formulas snapshots, deduped by (system, code).
+/// The production index merges ColorX MCP (BM/Gennex 32) and Open
+/// Sansin Tint (48) at rp-edge startup; this local index is the
+/// GUI stub that proves the one-field search + ranking + timing.
+fn load_colours(path: &str) -> Vec<Colour> {
+    let mut out: Vec<Colour> = Vec::new();
+    let Some(conn) = open_ro(path) else {
+        return out;
+    };
+    let push = |c: Colour, out: &mut Vec<Colour>| {
+        let key = (c.system.to_lowercase(), c.code.to_lowercase());
+        if !out
+            .iter()
+            .any(|x| (x.system.to_lowercase(), x.code.to_lowercase()) == key)
+        {
+            out.push(c);
+        }
+    };
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT manufacturer, color_code, color_name, COALESCE(collection,''),          COALESCE(rgb_hex,''), COALESCE(recommended_base,'') FROM color_catalog          ORDER BY manufacturer, color_code",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for (mfr, code, name, collection, rgb, base) in rows.flatten() {
+                let lower = mfr.to_lowercase();
+                let (system, shots) = if lower.contains("sansin") {
+                    ("Sansin".to_string(), 48)
+                } else if lower.contains("benjamin")
+                    || lower.contains("moore")
+                    || lower.contains("gennex")
+                {
+                    ("Benjamin Moore · Gennex".to_string(), 32)
+                } else {
+                    (mfr.clone(), 0)
+                };
+                let search_text =
+                    format!("{code} {name} {system} {collection}").to_lowercase();
+                push(
+                    Colour {
+                        system,
+                        code,
+                        name,
+                        collection,
+                        rgb_hex: rgb,
+                        base,
+                        shots_per_fl_oz: shots,
+                        search_text,
+                    },
+                    &mut out,
+                );
+            }
+        }
+    }
+    // Formula history snapshots carry their own system + shots
+    // (migration 0043); older DBs without the columns just skip.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT color_code_snapshot, color_name_snapshot,          tint_system, shots_per_fl_oz FROM tint_formulas          ORDER BY color_code_snapshot",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for (code, name, system, shots) in rows.flatten() {
+                let search_text = format!("{code} {name} {system}").to_lowercase();
+                push(
+                    Colour {
+                        system,
+                        code,
+                        name,
+                        collection: "formula history".into(),
+                        rgb_hex: String::new(),
+                        base: String::new(),
+                        shots_per_fl_oz: shots,
+                        search_text,
+                    },
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Daily Work queues (slice 5), read-only. Every queue is a real
+/// table: pos_holds, open quote/layaway transactions, open
+/// will-call/delivery/pickup fulfilment, open purchase orders.
+fn load_daily_work(path: &str) -> DailyWork {
+    let mut dw = DailyWork::default();
+    let Some(conn) = open_ro(path) else {
+        return dw;
+    };
+    let cust_name = "COALESCE(NULLIF(c.company_name,''),         TRIM(COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')),         'Walk-in')";
+    // Holds: payload_json is the parked SaleInput cart.
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT id, payload_json, created_at FROM pos_holds ORDER BY created_at")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (id, payload, created) in rows.flatten() {
+                let v: serde_json::Value =
+                    serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+                let lines = v["lines"].as_array().map(|a| a.len()).unwrap_or(0);
+                dw.holds.push(QueueRow {
+                    doc: format!("Hold {}…", &id[..id.len().min(8)]),
+                    detail: format!("{lines} lines parked"),
+                    amount_cents: 0,
+                    when: created.chars().take(16).collect(),
+                });
+            }
+        }
+    }
+    let tx_queue = |doc_type: &str| -> Vec<QueueRow> {
+        let sql = format!(
+            "SELECT t.doc_number, {cust_name}, COALESCE(t.job_name,''),              t.grand_total, t.created_at FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.doc_type = '{doc_type}' AND t.status = 'open'              ORDER BY t.created_at"
+        );
+        let mut rows_out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (doc, who, job, total, created) in rows.flatten() {
+                    rows_out.push(QueueRow {
+                        doc,
+                        detail: if job.is_empty() {
+                            who
+                        } else {
+                            format!("{who} · {job}")
+                        },
+                        amount_cents: parse_cents(&total),
+                        when: created.chars().take(10).collect(),
+                    });
+                }
+            }
+        }
+        rows_out
+    };
+    dw.quotes = tx_queue("quote");
+    dw.layaways = tx_queue("layaway");
+    // Fulfilment: will-call / delivery / pickup still open,
+    // dated orders first (required_by), undated after.
+    {
+        let sql = format!(
+            "SELECT t.doc_number, {cust_name}, t.fulfillment_mode,              COALESCE(t.required_by,''), t.grand_total FROM transactions t              LEFT JOIN customers c ON c.id = t.customer_id              WHERE t.fulfilment_state = 'open'                AND t.fulfillment_mode IN ('will_call','delivery','pickup')                AND t.doc_type IN ('sale','order') AND t.status != 'voided'              ORDER BY (t.required_by IS NULL), t.required_by, t.created_at"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (doc, who, mode, required_by, total) in rows.flatten() {
+                    dw.fulfilment.push(QueueRow {
+                        doc,
+                        detail: format!("{who} · {}", mode.replace('_', "-")),
+                        amount_cents: parse_cents(&total),
+                        when: if required_by.is_empty() {
+                            "no date".into()
+                        } else {
+                            format!("by {required_by}")
+                        },
+                    });
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT po.po_number, COALESCE(v.name, po.vendor_id), po.status,          po.total, po.created_at FROM purchase_orders po          LEFT JOIN vendors v ON v.id = po.vendor_id          WHERE po.status NOT IN ('received','cancelled')          ORDER BY po.created_at",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            for (doc, vendor, status, total, created) in rows.flatten() {
+                dw.purchase_orders.push(QueueRow {
+                    doc,
+                    detail: format!("{vendor} · {}", status.replace('_', " ")),
+                    amount_cents: parse_cents(&total),
+                    when: created.chars().take(10).collect(),
+                });
+            }
+        }
+    }
+    dw
+}
+
 impl App {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -600,6 +947,8 @@ impl App {
         } else {
             None
         };
+        let daily = load_daily_work(&db_path);
+        let colours = load_colours(&db_path);
         Self {
             products,
             customers,
@@ -687,6 +1036,11 @@ impl App {
             inv_edit_upc: String::new(),
             inv_edit_category: String::new(),
             inv_edit_uom: String::new(),
+            daily,
+            colours,
+            colour_query_cached: String::new(),
+            colour_hits: Vec::new(),
+            colour_ms: 0.0,
             nav_top: load_nav_top(),
             theme: CLEAN_THEME,
             screenshot_out,
@@ -1303,6 +1657,138 @@ fn selftest_checkout() -> i32 {
         }
     }
     eprintln!("SELFTEST slice4 store settings + 6 reports ok");
+    // Slice 5: Daily Work queues, real allocated/on-order,
+    // customer local tabs, unified colour index. Seed colour
+    // catalog (3 BM Cloud Whites + Sansin 2003), a contract
+    // pricing rule, an email-log row and a CRM activity for the
+    // selftest customer; park a hold, record a layaway, leave a
+    // second PO unreceived.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open selftest db slice5");
+        for (mfr, code, name) in [
+            ("Benjamin Moore", "OC-130", "Cloud White"),
+            ("Benjamin Moore", "CC-40", "Cloud White"),
+            ("Benjamin Moore", "967", "Cloud White"),
+            ("Sansin", "2003", "CLOUD WHITE"),
+        ] {
+            conn.execute(
+                "INSERT INTO color_catalog (id, org_id, manufacturer, color_code, color_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, mfr, code, name],
+            )
+            .expect("seed colour");
+        }
+        conn.execute(
+            "INSERT INTO pricing_rules (id, org_id, priority, customer_id, product_id, \
+             min_qty, calc_method, calc_value) VALUES (?1, ?2, 1, ?3, ?4, '1', 'fixed', '88.00')",
+            rusqlite::params![
+                uuid::Uuid::now_v7().to_string(),
+                org_id,
+                cust_id,
+                product_id
+            ],
+        )
+        .expect("seed pricing rule");
+        conn.execute(
+            "INSERT INTO email_sent_log (id, org_id, customer_id, recipient, subject, body, \
+             status, created_at) VALUES (?1, ?2, ?3, 'crew@example.invalid', \
+             'Selftest invoice', 'body', 'queued', '2026-12-24T00:00:00Z')",
+            rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, cust_id],
+        )
+        .expect("seed email log");
+        conn.execute(
+            "INSERT INTO crm_activities (id, org_id, store_id, customer_id, activity_type, \
+             subject, created_at) VALUES (?1, ?2, ?3, ?4, 'call', 'Selftest call', \
+             '2026-12-24T00:00:00Z')",
+            rusqlite::params![uuid::Uuid::now_v7().to_string(), org_id, store_id, cust_id],
+        )
+        .expect("seed crm activity");
+    }
+    let (status, hold2) = http_post(&base, "/pos/holds", &body, Some(&token)).expect("hold2");
+    if (status != 200 && status != 201) || hold2["hold_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL hold2: {}", edge_error(status, &hold2));
+        return 1;
+    }
+    let mut layaway_sale = body.clone();
+    layaway_sale["tenders"] = serde_json::json!([]);
+    layaway_sale["customer_id"] = serde_json::json!(cust_id);
+    let mut deposit = body["tenders"][0].clone();
+    deposit["amount"]["amount"] = serde_json::json!("20.0000");
+    let (status, lay) = http_post(
+        &base,
+        "/pos/layaways",
+        &serde_json::json!({"sale": layaway_sale, "deposit": deposit}),
+        Some(&token),
+    )
+    .expect("layaway");
+    if (status != 200 && status != 201) || lay["transaction_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL layaway: {}", edge_error(status, &lay));
+        return 1;
+    }
+    let (status, po2) = http_post(
+        &base,
+        "/purchasing/orders",
+        &serde_json::json!({"vendor_id":"Benjamin Moore","lines":[
+            {"product_id":product_id,"qty":"3","uom":"gal","unit_cost":"50.00"}]}),
+        Some(&token),
+    )
+    .expect("po2");
+    if (status != 200 && status != 201) || po2["id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL po2: {}", edge_error(status, &po2));
+        return 1;
+    }
+    let dw = load_daily_work(&db.to_string_lossy());
+    if dw.holds.len() != 1
+        || dw.quotes.len() != 1
+        || dw.layaways.len() != 1
+        || dw.purchase_orders.len() != 1
+    {
+        eprintln!(
+            "SELFTEST FAIL daily queues holds={} quotes={} layaways={} fulfilment={} pos={}",
+            dw.holds.len(),
+            dw.quotes.len(),
+            dw.layaways.len(),
+            dw.fulfilment.len(),
+            dw.purchase_orders.len()
+        );
+        return 1;
+    }
+    let colours = load_colours(&db.to_string_lossy());
+    let cloud: Vec<&Colour> = colours
+        .iter()
+        .filter(|c| c.search_text.contains("cloud wh"))
+        .collect();
+    if colours.len() != 4
+        || cloud.len() != 4
+        || !cloud
+            .iter()
+            .any(|c| c.code == "OC-130" && c.shots_per_fl_oz == 32)
+        || !cloud
+            .iter()
+            .any(|c| c.code == "2003" && c.shots_per_fl_oz == 48)
+    {
+        eprintln!(
+            "SELFTEST FAIL colours n={} cloud={}",
+            colours.len(),
+            cloud.len()
+        );
+        return 1;
+    }
+    let (products, _, _, _, _, _, _, _) = load_db(&db.to_string_lossy());
+    let pr = products
+        .iter()
+        .find(|x| x.sku == "SELFTEST-1")
+        .expect("selftest product reload");
+    // On hand: -1 sale +1 return +2 PO receive = 2. Allocated:
+    // 1 layaway. On order: 3 unreceived PO. Available: 2-1 = 1.
+    if pr.on_hand != "2" || pr.allocated != "1" || pr.on_order != "3" || pr.available != "1" {
+        eprintln!(
+            "SELFTEST FAIL stock states on_hand={} allocated={} on_order={} available={}",
+            pr.on_hand, pr.allocated, pr.on_order, pr.available
+        );
+        return 1;
+    }
+    eprintln!("SELFTEST slice5 daily queues + colours(4, 32/48) + stock states ok");
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -1505,13 +1991,22 @@ impl eframe::App for App {
         }
 
         // ---- nav: left rail (default) or top bar; toggle persisted ----
-        let nav_items: [(&str, Option<Screen>); 6] = [
-            ("Point of Sale", Some(Screen::Till)),
-            ("Inventory", Some(Screen::Inventory)),
-            ("Customers", Some(Screen::Customers)),
-            ("Purchasing", Some(Screen::Purchasing)),
-            ("Reports", Some(Screen::Reports)),
-            ("Settings", Some(Screen::Settings)),
+        let daily_total = self.daily.total();
+        let nav_items: [(String, Option<Screen>); 7] = [
+            (
+                if daily_total > 0 {
+                    format!("Daily Work ({daily_total})")
+                } else {
+                    "Daily Work".to_string()
+                },
+                Some(Screen::DailyWork),
+            ),
+            ("Point of Sale".into(), Some(Screen::Till)),
+            ("Inventory".into(), Some(Screen::Inventory)),
+            ("Customers".into(), Some(Screen::Customers)),
+            ("Purchasing".into(), Some(Screen::Purchasing)),
+            ("Reports".into(), Some(Screen::Reports)),
+            ("Settings".into(), Some(Screen::Settings)),
         ];
         if self.nav_top {
             egui::Panel::top(egui::Id::new("nav_top"))
@@ -1531,8 +2026,8 @@ impl eframe::App for App {
                                 .color(theme.on_accent),
                         );
                         ui.add_space(14.0);
-                        for (label, target) in nav_items {
-                            let selected = target == Some(self.screen);
+                        for (label, target) in &nav_items {
+                            let selected = *target == Some(self.screen);
                             let btn =
                                 egui::Button::new(egui::RichText::new(label).size(15.0).color(
                                     if target.is_some() || selected {
@@ -1543,10 +2038,10 @@ impl eframe::App for App {
                                 ))
                                 .fill(if selected { theme.accent } else { theme.nav_bg })
                                 .stroke(egui::Stroke::NONE)
-                                .min_size(egui::vec2(118.0, 40.0));
+                                .min_size(egui::vec2(106.0, 40.0));
                             if ui.add_enabled(target.is_some(), btn).clicked() {
                                 if let Some(t) = target {
-                                    self.screen = t;
+                                    self.screen = *t;
                                 }
                             }
                         }
@@ -1590,16 +2085,16 @@ impl eframe::App for App {
                             .color(theme.nav_text_muted),
                     );
                     ui.add_space(18.0);
-                    for (label, target) in nav_items {
+                    for (label, target) in &nav_items {
                         if nav_item(
                             theme,
                             ui,
                             label,
-                            target == Some(self.screen),
+                            *target == Some(self.screen),
                             target.is_some(),
                         ) {
                             if let Some(t) = target {
-                                self.screen = t;
+                                self.screen = *t;
                             }
                         }
                     }
@@ -1638,6 +2133,7 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| match self.screen {
+                Screen::DailyWork => self.daily_work_screen(ui),
                 Screen::Till => self.till(ui),
                 Screen::Inventory => self.inventory(ui),
                 Screen::Customers => self.customers_screen(ui),
@@ -1709,6 +2205,9 @@ impl App {
         self.products = products;
         self.customers = customers;
         self.vendors = vendors;
+        self.daily = load_daily_work(&path);
+        self.colours = load_colours(&path);
+        self.colour_query_cached.clear();
         self.inv_dirty = true;
         self.cust_dirty = true;
     }
@@ -2371,6 +2870,190 @@ impl App {
         }
     }
 
+    /// Daily Work (slice 5): pending queues pinned in the nav with
+    /// a count badge. Read-only view of real tables; acting on a
+    /// queue goes through its own screen (Till resume, Purchasing
+    /// receive), so nothing here can write behind the edge's back.
+    fn daily_work_screen(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        self.header(ui, "Daily Work", "Pending queues — nothing buried");
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} open items across holds, quotes, layaways,                      will-call/delivery/pickup and purchase orders.",
+                    self.daily.total()
+                ))
+                .color(theme.muted),
+            );
+            if ui.button("Refresh queues").clicked() {
+                let path = if self.live_mode || self.edge_base.is_none() {
+                    self.db_path.clone()
+                } else {
+                    self.checkout_db_label
+                        .clone()
+                        .unwrap_or_else(|| self.db_path.clone())
+                };
+                self.daily = load_daily_work(&path);
+                self.status_msg = Some((false, "Daily Work queues refreshed.".into()));
+            }
+        });
+        ui.add_space(8.0);
+        let queues: [(&str, &Vec<QueueRow>, Screen, &str); 5] = [
+            ("Holds", &self.daily.holds, Screen::Till, "Resume on Till"),
+            ("Quotes", &self.daily.quotes, Screen::Till, "Open Till"),
+            ("Layaways", &self.daily.layaways, Screen::Till, "Open Till"),
+            (
+                "Will-Call / Delivery / Pickup",
+                &self.daily.fulfilment,
+                Screen::Till,
+                "Open Till",
+            ),
+            (
+                "Purchase Orders",
+                &self.daily.purchase_orders,
+                Screen::Purchasing,
+                "Open Purchasing",
+            ),
+        ];
+        let mut go: Option<Screen> = None;
+        // Two columns of queue cards; lists scroll internally only.
+        ui.horizontal_top(|ui| {
+            let col_w = (ui.available_width() - 12.0) / 2.0;
+            for col in 0..2 {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        for (qi, (title, rows, target, action)) in queues.iter().enumerate() {
+                            if qi % 2 != col {
+                                continue;
+                            }
+                            card(theme, ui, |ui| {
+                                ui.set_width(col_w - 24.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{title} ({})", rows.len()))
+                                            .strong()
+                                            .color(theme.nav_bg),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button(*action).clicked() {
+                                                go = Some(*target);
+                                            }
+                                        },
+                                    );
+                                });
+                                if rows.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Nothing pending.").color(theme.muted),
+                                    );
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt(format!("daily_{qi}"))
+                                    .auto_shrink([false, false])
+                                    .max_height(118.0)
+                                    .show(ui, |ui| {
+                                        for r in rows.iter() {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [118.0, 20.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&r.doc).strong(),
+                                                    ),
+                                                );
+                                                ui.add_sized(
+                                                    [col_w - 330.0, 20.0],
+                                                    egui::Label::new(&r.detail),
+                                                );
+                                                ui.add_sized(
+                                                    [86.0, 20.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&r.when)
+                                                            .color(theme.muted),
+                                                    ),
+                                                );
+                                                if r.amount_cents != 0 {
+                                                    ui.label(money(r.amount_cents));
+                                                }
+                                            });
+                                        }
+                                    });
+                            });
+                            ui.add_space(8.0);
+                        }
+                    },
+                );
+                if col == 0 {
+                    ui.add_space(12.0);
+                }
+            }
+        });
+        if let Some(t) = go {
+            self.screen = t;
+        }
+        if let Some((is_err, msg)) = &self.status_msg {
+            ui.label(egui::RichText::new(msg).size(15.0).color(if *is_err {
+                theme.error
+            } else {
+                theme.success
+            }));
+        }
+    }
+
+    /// Unified colour search (slice 5 stub): one Till search field
+    /// answers products AND colours. Ranking: code/name prefix
+    /// first, then the selected line's tint system (Sansin base ->
+    /// Sansin 48 first, BM base -> Gennex 32 first), never
+    /// auto-picking by name. Timed against the sub-5 ms target.
+    fn refresh_colour_hits(&mut self) {
+        let q = self.till_search.trim().to_lowercase();
+        if q == self.colour_query_cached {
+            return;
+        }
+        self.colour_query_cached = q.clone();
+        let t = Instant::now();
+        if q.len() < 2 {
+            self.colour_hits.clear();
+            self.colour_ms = 0.0;
+            return;
+        }
+        let prefer_sansin = self
+            .selected_line
+            .and_then(|i| self.cart.get(i))
+            .map(|l| {
+                self.products[l.product]
+                    .vendor
+                    .to_lowercase()
+                    .contains("sansin")
+            })
+            .unwrap_or(false);
+        let mut scored: Vec<(i64, usize)> = self
+            .colours
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.search_text.contains(&q))
+            .map(|(i, c)| {
+                let mut score = 0i64;
+                if c.code.to_lowercase().starts_with(&q) {
+                    score -= 4;
+                }
+                if c.name.to_lowercase().starts_with(&q) {
+                    score -= 3;
+                }
+                let is_sansin = c.system.to_lowercase().contains("sansin");
+                if is_sansin == prefer_sansin {
+                    score -= 2;
+                }
+                (score, i)
+            })
+            .collect();
+        scored.sort();
+        self.colour_hits = scored.into_iter().take(4).map(|(_, i)| i).collect();
+        self.colour_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+
     fn till(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
         // F-keys mirror the right rail.
@@ -2501,11 +3184,12 @@ impl App {
                     [ui.available_width() - 150.0, 36.0],
                     egui::TextEdit::singleline(&mut self.till_search)
                         .id(egui::Id::new("till_search"))
-                        .hint_text("SKU, UPC, or product name…")
+                        .hint_text("SKU, UPC, product or colour name/code…")
                         .font(egui::FontId::new(16.0, egui::FontFamily::Proportional)),
                 );
             });
             ui.add_space(6.0);
+            self.refresh_colour_hits();
             let q = self.till_search.trim().to_lowercase();
             let hits: Vec<usize> = if q.len() >= 2 {
                 self.products
@@ -2525,7 +3209,15 @@ impl App {
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_height(28.0);
+                    // Fixed panel, sized to content: product row +
+                    // colour header + up to 4 colour rows. The grid
+                    // below shrinks internally (available_height).
+                    let panel_h = if q.len() < 2 {
+                        28.0
+                    } else {
+                        38.0 + 30.0 + (self.colour_hits.len().max(1) as f32) * 32.0
+                    };
+                    ui.set_height(panel_h);
                     if q.len() < 2 {
                         ui.label(
                             egui::RichText::new(
@@ -2534,7 +3226,7 @@ impl App {
                             )
                             .color(theme.muted),
                         );
-                    } else if hits.is_empty() {
+                    } else if hits.is_empty() && self.colour_hits.is_empty() {
                         ui.label(egui::RichText::new("No matches.").color(theme.muted));
                     } else {
                         egui::ScrollArea::vertical()
@@ -2611,6 +3303,97 @@ impl App {
                                     }
                                 }
                             });
+                    }
+                    // Unified colour results (slice 5 stub): same
+                    // field, (system, code) rows. Click attaches
+                    // the colour to the selected cart line as a
+                    // tint note; formula fetch via ColorX/Sansin
+                    // MCP is the next step, labelled not faked.
+                    if q.len() >= 2 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Colours — local index {} · search {:.2} ms                                  (target sub-5) · ColorX/Sansin MCP formula                                  fetch not wired yet",
+                                self.colours.len(),
+                                self.colour_ms
+                            ))
+                            .size(15.0)
+                            .color(theme.muted),
+                        );
+                        if self.colour_hits.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No colours in local index for that search.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        let mut attach: Option<usize> = None;
+                        for ci in self.colour_hits.clone() {
+                            let c = &self.colours[ci];
+                            let shots = if c.shots_per_fl_oz > 0 {
+                                format!(" · {} shots/fl oz", c.shots_per_fl_oz)
+                            } else {
+                                " · shots unknown".to_string()
+                            };
+                            let label = if c.collection.is_empty() {
+                                format!("{} · {} · {}{}", c.code, c.name, c.system, shots)
+                            } else {
+                                format!(
+                                    "{} · {} · {} · {}{}",
+                                    c.code, c.name, c.collection, c.system, shots
+                                )
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(label).size(15.0),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                attach = Some(ci);
+                            }
+                        }
+                        if let Some(ci) = attach {
+                            let c = self.colours[ci].clone();
+                            let note = format!(
+                                "Tint: {} {} · {}{} — formula via MCP pending",
+                                c.code,
+                                c.name,
+                                c.system,
+                                if c.shots_per_fl_oz > 0 {
+                                    format!(" · {} shots/fl oz", c.shots_per_fl_oz)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            match self
+                                .selected_line
+                                .filter(|i| *i < self.cart.len())
+                            {
+                                Some(li) => {
+                                    self.cart[li].note = Some(note);
+                                    self.status_msg = Some((
+                                        false,
+                                        format!(
+                                            "Colour {} {} attached to selected                                              line (formula fetch pending MCP).",
+                                            c.code, c.name
+                                        ),
+                                    ));
+                                    self.till_search.clear();
+                                }
+                                None => {
+                                    self.status_msg = Some((
+                                        true,
+                                        "Add a base paint line first, select                                          it, then pick the colour."
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 });
         });
@@ -2975,10 +3758,19 @@ impl App {
                                 ),
                                 (
                                     "Available",
-                                    sel.map(|p| p.on_hand.clone()).unwrap_or_else(|| "—".into()),
+                                    sel.map(|p| p.available.clone())
+                                        .unwrap_or_else(|| "—".into()),
                                 ),
-                                ("Allocated", "—".to_string()),
-                                ("On Order", "—".to_string()),
+                                (
+                                    "Allocated",
+                                    sel.map(|p| p.allocated.clone())
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
+                                (
+                                    "On Order",
+                                    sel.map(|p| p.on_order.clone())
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
                             ] {
                                 ui.label(egui::RichText::new(label).size(15.0).color(theme.muted));
                                 ui.label(egui::RichText::new(val).strong().size(16.0));
@@ -3442,6 +4234,15 @@ impl App {
     }
 
     fn cust_fetch_tab(&mut self, c: &Customer) {
+        // Slice 5: Contacts / Special Pricing / Email History read
+        // the real tables directly (crm_activities, pricing_rules,
+        // email_sent_log all carry customer_id) — no edge route
+        // needed, works read-only. Multi-contact *records* are
+        // still a backend gap; contact activity is real.
+        if matches!(self.cust_tab, 1 | 6 | 9) {
+            self.cust_tab_lines = self.cust_tab_local(c);
+            return;
+        }
         let Some((base, tok)) = self.edge_auth("Loading customer tab") else {
             return;
         };
@@ -3492,6 +4293,83 @@ impl App {
             }
             Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
             Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    fn cust_tab_local(&self, c: &Customer) -> Vec<String> {
+        let path = if self.live_mode || self.edge_base.is_none() {
+            self.db_path.clone()
+        } else {
+            self.checkout_db_label
+                .clone()
+                .unwrap_or_else(|| self.db_path.clone())
+        };
+        let Some(conn) = open_ro(&path) else {
+            return vec!["Could not open store DB read-only.".into()];
+        };
+        let query = |sql: &str| -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let cols = stmt.column_count();
+                if let Ok(rows) = stmt.query_map([&c.id], |r| {
+                    let mut row = Vec::new();
+                    for i in 0..cols {
+                        row.push(r.get::<_, Option<String>>(i)?.unwrap_or_default());
+                    }
+                    Ok(row)
+                }) {
+                    out = rows.flatten().collect();
+                }
+            }
+            out
+        };
+        match self.cust_tab {
+            1 => query(
+                "SELECT substr(created_at,1,10), activity_type, subject,                  COALESCE(notes,'') FROM crm_activities                  WHERE customer_id = ?1 ORDER BY created_at DESC LIMIT 20",
+            )
+            .iter()
+            .map(|r| {
+                if r[3].is_empty() {
+                    format!("{} · {} · {}", r[0], r[1], r[2])
+                } else {
+                    format!("{} · {} · {} — {}", r[0], r[1], r[2], r[3])
+                }
+            })
+            .collect(),
+            6 => query(
+                "SELECT COALESCE(p.sku,'all products'), COALESCE(p.name,''),                  COALESCE(j.job_code,''), pr.calc_method, pr.calc_value,                  pr.min_qty, COALESCE(pr.effective_from,''),                  COALESCE(pr.effective_to,'') FROM pricing_rules pr                  LEFT JOIN products p ON p.id = pr.product_id                  LEFT JOIN customer_jobs j ON j.id = pr.job_id                  WHERE pr.customer_id = ?1 ORDER BY pr.priority LIMIT 20",
+            )
+            .iter()
+            .map(|r| {
+                let job = if r[2].is_empty() {
+                    String::new()
+                } else {
+                    format!(" · job {}", r[2])
+                };
+                let eff = if r[6].is_empty() && r[7].is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}..{}", r[6], r[7])
+                };
+                format!(
+                    "{} {} — {} {}{} · min qty {}{}",
+                    r[0], r[1], r[3], r[4], job, r[5], eff
+                )
+            })
+            .collect(),
+            _ => query(
+                "SELECT substr(created_at,1,16), recipient, subject, status,                  attachment_type, COALESCE(attachment_ref,'')                  FROM email_sent_log WHERE customer_id = ?1                  ORDER BY created_at DESC LIMIT 20",
+            )
+            .iter()
+            .map(|r| {
+                let att = if r[4] == "none" {
+                    String::new()
+                } else {
+                    format!(" · {} {}", r[4], r[5])
+                };
+                format!("{} · {} · {} [{}]{}", r[0], r[1], r[2], r[3], att)
+            })
+            .collect(),
         }
     }
 
@@ -4625,10 +5503,19 @@ impl App {
                     });
                     if self.cust_tab == 1 {
                         ui.label(format!(
-                            "Contact: {} · {} · {}",
+                            "Primary contact: {} · {} · {}",
                             c.contact, c.phone, c.email
                         ));
-                        ui.label(egui::RichText::new("Multi-contact table is a backend gap — single contact shown, not faked.").color(theme.muted));
+                        ui.label(egui::RichText::new("Contact activity (crm_activities). Multi-contact records are still a backend gap — not faked.").color(theme.muted));
+                        if self.cust_tab_lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No contact activity recorded.")
+                                    .color(theme.muted),
+                            );
+                        }
+                        for line in self.cust_tab_lines.iter().take(6) {
+                            ui.label(line);
+                        }
                     } else if self.cust_tab == 6 {
                         ui.label(format!(
                             "Price level: {}",
@@ -4638,9 +5525,34 @@ impl App {
                                 &c.price_level
                             }
                         ));
-                        ui.label(egui::RichText::new("Per-customer contract prices are a backend gap; price levels + discount cards apply.").color(theme.muted));
+                        ui.label(
+                            egui::RichText::new(
+                                "Contract pricing rules for this customer (pricing_rules):",
+                            )
+                            .color(theme.muted),
+                        );
+                        if self.cust_tab_lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No contract rules — price level + discount cards apply.",
+                                )
+                                .color(theme.muted),
+                            );
+                        }
+                        for line in self.cust_tab_lines.iter().take(6) {
+                            ui.label(line);
+                        }
                     } else if self.cust_tab == 9 {
-                        ui.label(egui::RichText::new("Email History: no per-customer route in backend yet — gap mapped, nothing faked.").color(theme.muted));
+                        ui.label(egui::RichText::new("Email history (email_sent_log — queued/sent/failed as recorded, never fake-sent):").color(theme.muted));
+                        if self.cust_tab_lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No emails recorded for this customer.")
+                                    .color(theme.muted),
+                            );
+                        }
+                        for line in self.cust_tab_lines.iter().take(6) {
+                            ui.label(line);
+                        }
                     } else if self.cust_tab > 0 {
                         if self.cust_tab == 2 {
                             ui.horizontal(|ui| {
@@ -4989,6 +5901,9 @@ impl App {
                             &format!("{} {}", pr.sheen, pr.paint_base),
                         );
                         field(ui, "On Hand", &pr.on_hand);
+                        field(ui, "Available", &pr.available);
+                        field(ui, "Allocated", &pr.allocated);
+                        field(ui, "On Order", &pr.on_order);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         ui.vertical(|ui| {
@@ -5219,6 +6134,7 @@ fn main() -> eframe::Result {
                     Some("purchasing") => screen = Screen::Purchasing,
                     Some("reports") => screen = Screen::Reports,
                     Some("settings") => screen = Screen::Settings,
+                    Some("daily") => screen = Screen::DailyWork,
                     _ => {}
                 }
             }
