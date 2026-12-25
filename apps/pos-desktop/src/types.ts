@@ -51,6 +51,13 @@ export interface SaleLineInput {
    * (decimal string, 10 = 10%), or `null` when none. A completed
    * sale with a pct > 0 records a price exception server-side. */
   manual_discount_pct: string | null
+  /** Slice 21: why the clerk discounted (recorded on the price
+   * exception). Optional — this till sends none yet. */
+  manual_discount_reason?: string | null
+  /** Slice 21 explicit manual unit price: when present it IS
+   * the final price (no level/contract stacking), unlike the
+   * audit-only pair above. This till does not send it yet. */
+  manual_unit_price?: Money | null
   /** Item-prompt answers for this line (Wave 8 #28),
    * collected by the till modal on add-to-cart. Required
    * prompts block checkout server-side until answered. */
@@ -131,6 +138,9 @@ export interface SaleInput {
    * the till (Wave 8 #15). Pricing is min(level, promo,
    * card); a bad card is rejected with a clear error. */
   discount_card_number?: string | null
+  /** Slice 21: manager who PIN-approved a below-cost manual
+   * discount; the edge validates against the override audit. */
+  price_override_approver_id?: string | null
 }
 
 // --- Spiffs and commission (GET /pos/spiffs/*, /pos/commission/*) ----------

@@ -210,6 +210,8 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
             unit_cost: usd("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![],
@@ -219,6 +221,7 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
         price_level_id: None,
         job_name: None,
     };
@@ -284,6 +287,8 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
             unit_cost: cad("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![],
@@ -293,6 +298,7 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
         price_level_id: None,
         job_name: None,
     };

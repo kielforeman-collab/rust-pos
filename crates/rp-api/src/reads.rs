@@ -85,8 +85,10 @@ pub async fn ar_aging(
 ) -> ApiResult<AgingResponse> {
     let pool = pool(&state)?;
     let store = store_id(query.store_id, &state)?;
-    let as_of = report_date(query.as_of)?;
     let store_row = rp_db::get_store(&pool, store).await.map_err(db_err)?;
+    // Store-local default (slice 21), like the report handlers.
+    let (_, tz) = rp_reports::parse_timezone(&store_row.timezone);
+    let as_of = report_date(query.as_of, rp_reports::local_today(tz))?;
     let currency = Currency::from_str(&store_row.currency)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let entries = rp_db::list_ar_entries_for_store(&pool, store)

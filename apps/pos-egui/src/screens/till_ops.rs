@@ -25,18 +25,27 @@ impl App {
     pub(crate) fn refresh_preview(&mut self) {
         if self.cart.is_empty() || self.return_tx.is_some() {
             self.preview = None;
+            self.preview_lines.clear();
             self.preview_sig.clear();
             return;
         }
         let sig = format!(
-            "{}|{}|{:?}|{}",
+            "{}|{}|{:?}|{}|{:?}",
             self.price_level,
             self.till_customer.map(|i| i as i64).unwrap_or(-1),
             self.cart
                 .iter()
-                .map(|l| (l.product, l.qty, l.misc.clone()))
+                .map(|l| {
+                    (
+                        l.product,
+                        l.qty,
+                        l.misc.clone(),
+                        l.disc.as_ref().map(|d| d.unit_cents),
+                    )
+                })
                 .collect::<Vec<_>>(),
-            self.tender_kind
+            self.tender_kind,
+            self.job_pick
         );
         if sig == self.preview_sig {
             return;
@@ -44,6 +53,7 @@ impl App {
         self.preview_sig = sig;
         let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
             self.preview = None;
+            self.preview_lines.clear();
             return;
         };
         let body = self.sale_body(true);
@@ -52,12 +62,32 @@ impl App {
                 self.preview = Some((
                     money_cents(&v["subtotal"]),
                     money_cents(&v["tax_total"]),
-                    money_cents(&v["eco_fee_total"]) + money_cents(&v["pos_fee_total"]),
+                    money_cents(&v["eco_fee_total"]),
+                    money_cents(&v["pos_fee_total"]),
                     money_cents(&v["grand_total"]),
                 ));
+                // Slice 21: per-line edge prices, so a contract
+                // (or promo/manual) unit price shows on the line
+                // instead of the local level estimate.
+                self.preview_lines = v["lines"]
+                    .as_array()
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .map(|l| {
+                                (
+                                    money_cents(&l["unit_price"]),
+                                    !l["rule_id"].is_null(),
+                                    l["manual_price_applied"].as_bool().unwrap_or(false),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             }
             Ok((status, v)) => {
                 self.preview = None;
+                self.preview_lines.clear();
                 self.status_msg = Some((
                     true,
                     format!("Price preview failed: {}", edge_error(status, &v)),
@@ -65,6 +95,7 @@ impl App {
             }
             Err(e) => {
                 self.preview = None;
+                self.preview_lines.clear();
                 self.status_msg = Some((true, format!("Price preview failed: {e}")));
             }
         }
@@ -265,6 +296,7 @@ impl App {
                                 qty: qty.max(1),
                                 note: Some(format!("Return of {doc}")),
                                 misc: None,
+                                disc: None,
                             });
                         }
                     }
@@ -395,8 +427,11 @@ impl App {
             self.status_msg = Some((true, "Cart is empty — nothing to take a deposit on.".into()));
             return;
         }
+        if self.below_cost_blocked() {
+            return;
+        }
         let cents = parse_cents(&self.deposit_text);
-        let (_, _, _, total) = self.totals();
+        let total = self.tender_base_cents();
         if cents <= 0 || cents > total {
             self.status_msg = Some((
                 true,
@@ -427,6 +462,7 @@ impl App {
                 self.split_on = false;
                 self.split_rows.clear();
                 self.override_approved = None;
+                self.override_approver_id = None;
                 self.preview = None;
                 clear_draft_file();
                 self.draft_sig = self.ticket_sig();
@@ -497,6 +533,7 @@ impl App {
             Ok((status, _v)) if status == 200 || status == 201 => {
                 self.override_open = false;
                 self.override_approved = Some(label.clone());
+                self.override_approver_id = Some(user_id.clone());
                 self.status_msg = Some((
                     false,
                     format!("Manager override approved by {label} — this ticket only. Complete the sale now."),
@@ -510,6 +547,40 @@ impl App {
             }
             Err(e) => self.status_msg = Some((true, format!("Override failed: {e}"))),
         }
+    }
+
+    /// Slice 21 below-cost guard shared by Complete and
+    /// Deposit: a manual price under cost needs a verified
+    /// manager override PIN for this ticket. Returns true when
+    /// blocked (override dialog opened). The edge enforces the
+    /// same rule server-side, so this is the plain-language
+    /// front door.
+    pub(crate) fn below_cost_blocked(&mut self) -> bool {
+        if self.override_approved.is_some() {
+            return false;
+        }
+        let below: Vec<String> = self
+            .cart
+            .iter()
+            .filter(|l| {
+                l.disc
+                    .as_ref()
+                    .is_some_and(|d| d.unit_cents < self.products[l.product].cost_cents)
+            })
+            .map(|l| self.products[l.product].sku.clone())
+            .collect();
+        if below.is_empty() {
+            return false;
+        }
+        let msg = format!(
+            "Manual price below cost on {} — manager override PIN required.",
+            below.join(", ")
+        );
+        self.guardrail_blocked = Some(msg.clone());
+        self.override_reason = format!("Below-cost line discount: {}", below.join(", "));
+        self.status_msg = Some((true, msg));
+        self.open_override();
+        true
     }
 
     pub(crate) fn complete_sale(&mut self) {
@@ -528,7 +599,12 @@ impl App {
             self.status_msg = Some((true, "Cart is empty.".into()));
             return;
         }
-        let (_, _, _, total) = self.totals();
+        // Slice 21: split/guardrail checks run against the
+        // edge preview total when present (contract/manual).
+        let total = self.tender_base_cents();
+        if self.below_cost_blocked() {
+            return;
+        }
         // Slice 10 split tender: validate before anything posts.
         if self.split_on {
             let rows: Vec<(usize, i64)> = self
@@ -599,6 +675,7 @@ impl App {
                 self.split_on = false;
                 self.split_rows.clear();
                 self.override_approved = None;
+                self.override_approver_id = None;
                 self.guardrail_blocked = None;
                 self.selected_line = None;
                 self.preview = None;
@@ -659,6 +736,7 @@ impl App {
                     qty,
                     note: Some("Miscellaneous".into()),
                     misc: Some((desc.clone(), cents)),
+                    disc: None,
                 });
                 self.selected_line = Some(self.cart.len() - 1);
                 self.misc_open = false;

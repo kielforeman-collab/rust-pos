@@ -660,6 +660,8 @@ fn price_exception_from_row(row: &sqlx::any::AnyRow) -> Result<PriceException, D
         margin_amount: dec_col(row, "margin_amount")?,
         margin_pct: opt_dec_col(row, "margin_pct")?,
         discount_pct: dec_col(row, "discount_pct")?,
+        reason: opt_text_col(row, "reason")?,
+        approved_by_user_id: opt_uuid_col(row, "approved_by_user_id")?,
         created_at: dt_col(row, "created_at")?,
     })
 }
@@ -676,7 +678,7 @@ where
     E: Executor<'e, Database = sqlx::Any>,
 {
     sqlx::query(
-        "INSERT INTO price_exceptions (id, org_id, store_id, transaction_id, doc_number, cashier_id, cashier_name, product_id, sku, description, qty, original_unit_price, edited_unit_price, final_unit_price, unit_cost, margin_amount, margin_pct, discount_pct, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        "INSERT INTO price_exceptions (id, org_id, store_id, transaction_id, doc_number, cashier_id, cashier_name, product_id, sku, description, qty, original_unit_price, edited_unit_price, final_unit_price, unit_cost, margin_amount, margin_pct, discount_pct, reason, approved_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(uuid_str(exception.id))
     .bind(uuid_str(exception.org_id))
@@ -696,6 +698,8 @@ where
     .bind(dec_str(exception.margin_amount))
     .bind(opt_dec_str(exception.margin_pct))
     .bind(dec_str(exception.discount_pct))
+    .bind(&exception.reason)
+    .bind(opt_uuid_str(exception.approved_by_user_id))
     .bind(dt_str(exception.created_at))
     .execute(executor)
     .await?;

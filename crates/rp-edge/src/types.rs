@@ -86,6 +86,23 @@ pub struct SaleLineInput {
     /// row for the line; `None` / zero records nothing.
     #[serde(default)]
     pub manual_discount_pct: Option<Decimal>,
+    /// Why the clerk discounted this line (slice 21), free text
+    /// from the till, stored on the `price_exceptions` row.
+    /// Optional on the wire so older tills (which send no
+    /// reason) keep working; the egui till requires one.
+    #[serde(default)]
+    pub manual_discount_reason: Option<String>,
+    /// Explicit manual unit price (slice 21): when present this
+    /// IS the final unit price — matrix / contract / promo /
+    /// discount-card pricing does not stack on or replace it,
+    /// unlike the Wave 5 audit-only pair where the till folds
+    /// the discount into `unit_price` and the matrix may still
+    /// move the price. `unit_price` / `list_unit_price` then
+    /// carry the pre-discount list price for the exception row.
+    /// Below cost it needs the same manager authority as a
+    /// below-cost manual discount.
+    #[serde(default)]
+    pub manual_unit_price: Option<Money>,
     /// Item-prompt answers for this line (Wave 8 #28),
     /// collected by the till modal on add-to-cart. Checkout
     /// validates them against the prompts that apply to the
@@ -234,6 +251,16 @@ pub struct SaleInput {
     /// raised, and never a #18 price exception.
     #[serde(default)]
     pub discount_card_number: Option<String>,
+    /// Manager/Admin who approved a below-cost manual discount
+    /// for this ticket via the override-PIN flow (slice 21).
+    /// Naming someone is not enough: checkout honours it only
+    /// when that user holds `PosPriceOverride` AND a successful
+    /// `override` audit row for them exists from the last
+    /// 15 minutes (the PIN was actually verified server-side).
+    /// The validated approver is stamped on each
+    /// `price_exceptions` row; an unvalidated id stamps nothing.
+    #[serde(default)]
+    pub price_override_approver_id: Option<Uuid>,
 }
 
 /// One returned line: a quantity of a product from the original sale.
@@ -319,6 +346,16 @@ pub struct PricePreviewLine {
     /// promotion naming the line — the lowest wins).
     #[serde(default)]
     pub discount_card_applied: bool,
+    /// The pricing rule that set this line's price (level /
+    /// contract / job), when one won (slice 21) — lets the till
+    /// label a contract price instead of showing its local
+    /// level estimate. `None` = list, promo, card, or manual.
+    #[serde(default)]
+    pub rule_id: Option<Uuid>,
+    /// True when an explicit manual unit price set this line
+    /// (slice 21); it replaced matrix/promo/card pricing.
+    #[serde(default)]
+    pub manual_price_applied: bool,
 }
 
 /// Totals for a cart, computed without persisting anything.

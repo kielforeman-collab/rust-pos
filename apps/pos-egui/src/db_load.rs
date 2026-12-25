@@ -892,6 +892,33 @@ pub(crate) fn load_customer_job_addresses(path: &str, customer_id: &str) -> Vec<
     out
 }
 
+/// Slice 21: a customer's active jobs (id, "CODE — Name") for
+/// the Till job picker — picking one sends job_id so job
+/// contract pricing rules apply. Read-only; empty when none.
+pub(crate) fn load_customer_jobs(path: &str, customer_id: &str) -> Vec<(String, String)> {
+    let Some(conn) = open_ro(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, job_code, job_name FROM customer_jobs \
+         WHERE customer_id = ?1 AND is_active = 1 ORDER BY job_code",
+    ) {
+        if let Ok(rows) = stmt.query_map([customer_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (id, code, name) in rows.flatten() {
+                out.push((id, format!("{code} — {name}")));
+            }
+        }
+    }
+    out
+}
+
 /// Join a site_address_json blob into one address line. Pure
 /// for selftest: known address keys in order, else the raw
 /// text (trimmed), else empty.

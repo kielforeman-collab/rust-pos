@@ -102,6 +102,8 @@ fn cad_sale() -> SaleInput {
             unit_cost: cad("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![],
@@ -111,6 +113,7 @@ fn cad_sale() -> SaleInput {
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
     }
 }
 

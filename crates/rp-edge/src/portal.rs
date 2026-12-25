@@ -400,6 +400,8 @@ impl Edge {
                 unit_cost: Money::new(product.standard_cost, self.currency()),
                 list_unit_price: None,
                 manual_discount_pct: None,
+                manual_discount_reason: None,
+                manual_unit_price: None,
                 prompt_answers: Vec::new(),
             });
         }
@@ -817,6 +819,8 @@ fn formula_line(
         unit_cost: Money::new(product.standard_cost, currency),
         list_unit_price: None,
         manual_discount_pct: None,
+        manual_discount_reason: None,
+        manual_unit_price: None,
         prompt_answers: Vec::new(),
     }
 }

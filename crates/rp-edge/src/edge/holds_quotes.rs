@@ -265,6 +265,11 @@ impl Edge {
             &input.lines,
         )
         .await?;
+        // Slice 21: a layaway takes money at the manual price,
+        // so the below-cost gate runs here too, not only at
+        // checkout — otherwise deposit-then-payoff bypasses it.
+        self.enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
+            .await?;
         let pre_surcharge = priced
             .subtotal
             .checked_add(priced.tax_total)?

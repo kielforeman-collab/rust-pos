@@ -41,6 +41,7 @@ impl App {
                                 qty: qty.max(1),
                                 note: None,
                                 misc: None,
+                                disc: None,
                             }),
                             None => missing += 1,
                         }
@@ -149,6 +150,7 @@ impl App {
                                 qty: qty.max(1),
                                 note: None,
                                 misc: None,
+                                disc: None,
                             }),
                             None => missing += 1,
                         }

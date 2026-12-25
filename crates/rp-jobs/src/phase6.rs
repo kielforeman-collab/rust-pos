@@ -143,7 +143,7 @@ pub fn register_phase6_jobs(runner: &JobRunner) {
                             .to_string(),
                     ));
                 }
-                let date = ctx.report_date();
+                let date = ctx.report_date().await;
                 let month_start =
                     chrono::NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap();
                 let org = rp_db::get_organization(&ctx.pool, ctx.org_id)
@@ -253,7 +253,7 @@ pub fn register_phase6_jobs(runner: &JobRunner) {
         },
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
-                let from_date = ctx.report_date();
+                let from_date = ctx.report_date().await;
                 let report =
                     refresh_labor_forecast(&ctx.pool, ctx.store_id, from_date).await?;
                 match report {

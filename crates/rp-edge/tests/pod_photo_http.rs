@@ -198,6 +198,8 @@ async fn out_for_delivery(edge: &Edge) -> Uuid {
                     unit_cost: money("50.0000"),
                     list_unit_price: None,
                     manual_discount_pct: None,
+                    manual_discount_reason: None,
+                    manual_unit_price: None,
                     prompt_answers: Vec::new(),
                 }],
                 tenders: vec![TenderInput {
@@ -211,6 +213,7 @@ async fn out_for_delivery(edge: &Edge) -> Uuid {
                 required_by: None,
                 ship_to: None,
                 discount_card_number: None,
+                price_override_approver_id: None,
                 job_name: None,
                 price_level_id: None,
             },

@@ -146,6 +146,8 @@ fn sale_line(qty: &str, unit_price: &str, unit_cost: &str) -> SaleLineInput {
         unit_cost: money(unit_cost),
         list_unit_price: None,
         manual_discount_pct: None,
+        manual_discount_reason: None,
+        manual_unit_price: None,
         prompt_answers: Vec::new(),
     }
 }
@@ -163,6 +165,7 @@ fn sale_input(lines: Vec<SaleLineInput>, tenders: Vec<TenderInput>) -> SaleInput
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
         job_name: None,
         price_level_id: None,
     }

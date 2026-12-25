@@ -196,6 +196,8 @@ fn cash_sale_for(customer_id: Uuid) -> SaleInput {
             unit_cost: money("50.0000"),
             list_unit_price: None,
             manual_discount_pct: None,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![TenderInput {
@@ -209,6 +211,7 @@ fn cash_sale_for(customer_id: Uuid) -> SaleInput {
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
         job_name: None,
         price_level_id: None,
     }

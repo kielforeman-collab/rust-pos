@@ -32,7 +32,7 @@ pub fn register_phase2_jobs(runner: &JobRunner) {
         },
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
-                let date = ctx.report_date();
+                let date = ctx.report_date().await;
                 let report = daily_usage_report(
                     &ctx.pool,
                     ctx.org_id,
@@ -64,7 +64,7 @@ pub fn register_phase2_jobs(runner: &JobRunner) {
         },
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
-                let date = ctx.report_date();
+                let date = ctx.report_date().await;
                 let report =
                     low_stock_report(&ctx.pool, ctx.store_id, date, &ctx.product_thresholds)
                         .await

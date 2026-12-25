@@ -881,6 +881,15 @@ pub struct PriceException {
     pub margin_pct: Option<Decimal>,
     /// The manual discount percent the till reported (10 = 10%).
     pub discount_pct: Decimal,
+    /// Clerk-entered reason (slice 21, migration `0046`);
+    /// `None` from tills that send none.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Manager/Admin whose override PIN approved this price
+    /// (slice 21), validated at checkout against the override
+    /// audit trail; `None` when no approval was needed/given.
+    #[serde(default)]
+    pub approved_by_user_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 

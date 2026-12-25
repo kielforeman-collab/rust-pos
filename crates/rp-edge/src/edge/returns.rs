@@ -243,6 +243,8 @@ impl Edge {
                 promotion_name: None,
                 // ...and no discount card (#15).
                 discount_card_applied: false,
+                // ...and no manual price (slice 21).
+                manual_price_applied: false,
             });
         }
         let grand_total = subtotal
