@@ -1197,3 +1197,57 @@ table.ticket { table-layout: fixed; }
 .qty-stepper button { min-width: 24px; min-height: 26px; padding: 0 4px; }
 .manual-entry .entry { gap: 5px; margin: 5px 0 0; }
 .manual-entry .entry input, .manual-entry .entry button { min-height: 32px; padding: 4px 7px; font-size: 13.5px; min-width: 0; }
+
+/* =====================================================================
+   UI Phase 4 — loosen vertical squeeze (Kiel, Dec 24 2026: font
+   looked squeezed, compression went overboard; dropdown text cut
+   off when closed). Roomier rows/type/padding, still no page
+   scroll at 1366x768 — only list regions scroll internally.
+   ===================================================================== */
+body { line-height: 1.45; }
+.sidebar { padding: 8px; gap: 3px; }
+.nav-group { gap: 2px; margin-bottom: 7px; }
+.nav-group-title { font-size: 11px; line-height: 1.35; padding: 1px 8px; }
+.nav-item { min-height: 32px; padding: 5px 10px; font-size: 14px; line-height: 1.4; }
+:root[data-theme="lcars"] .nav-item { min-height: 32px; padding: 5px 18px; font-size: 13.5px; }
+.side-foot-btn { min-height: 31px; padding: 5px 6px; font-size: 13px; line-height: 1.4; }
+.screen { padding: 12px 14px; gap: 9px; }
+.screen-head h2 { font-size: 19px; line-height: 1.35; }
+.screen-panel { padding: 12px 14px; gap: 8px; }
+.screen-panel h3 { font-size: 16px; line-height: 1.4; }
+.screen-table { font-size: 14px; line-height: 1.45; }
+.screen-table th, .screen-table td { padding: 5px 8px; }
+.screen-tabs button { min-height: 32px; padding: 5px 12px; font-size: 13.5px; line-height: 1.4; }
+.screen-btn { min-height: 34px; padding: 5px 12px; font-size: 13.5px; line-height: 1.4; }
+.settings-nav button { min-height: 32px; padding: 5px 10px; font-size: 14px; line-height: 1.4; }
+table.ticket { font-size: 14px; line-height: 1.45; }
+.ticket td { padding: 4px 6px; }
+.ticket .lrow { min-height: 31px; }
+.total-row { padding: 3px 0; font-size: 14px; min-height: 29px; line-height: 1.45; }
+.actions-grid button { min-height: 40px; padding: 5px 6px; font-size: 14px; line-height: 1.4; }
+.actions-grid .complete-btn { min-height: 47px; font-size: 15.5px; }
+.hint { font-size: 13px; line-height: 1.45; }
+
+/* Closed dropdowns must never clip their text: explicit
+   line-height + block padding + enough min-height. */
+select, .screen-input, input, textarea { line-height: 1.45; }
+select { min-height: 34px; padding-top: 5px; padding-bottom: 5px; }
+.screen-form-row select, .screen-form-row input,
+.cust-search input, .till-section select, .till-section input { min-height: 36px; padding: 6px 9px; }
+.price-level select, .fulfilment-select { min-height: 34px; height: auto; padding: 5px 8px; }
+
+@media (max-height: 850px) {
+  .nav-item { min-height: 26px; padding: 3px 10px; font-size: 13.5px; }
+  :root[data-theme="lcars"] .nav-item { min-height: 26px; }
+  .nav-group { margin-bottom: 4px; gap: 1px; }
+  .nav-group-title { padding: 0 8px; }
+  .side-foot-btn { min-height: 26px; padding: 3px 6px; }
+  .sidebar { padding: 6px 8px; }
+  .screen { padding: 9px 11px; gap: 7px; }
+  .screen-panel { padding: 9px 11px; }
+  .screen-table th, .screen-table td { padding: 4px 8px; }
+  .actions-grid button { min-height: 37px; }
+  .actions-grid .complete-btn { min-height: 44px; }
+  .total-row { min-height: 26px; }
+  select { min-height: 32px; padding-top: 4px; padding-bottom: 4px; }
+}

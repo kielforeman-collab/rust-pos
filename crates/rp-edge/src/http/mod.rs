@@ -501,12 +501,13 @@ use inventory::count_variance;
 use inventory::{
     apply_bulk_matrix_update, ar_aging, ar_collections, ar_customer_summary, bulk_pricing,
     bulk_set_reorder_points, create_product, create_purchase_order, create_transfer, create_vendor,
-    get_balances, get_price_matrix, get_product, get_vendor, import_products, list_counts,
-    list_pricing_rules, list_purchase_orders, list_reorder_points, list_stores, list_transfers,
-    list_vendors, min_max_levels, open_charges, post_ar_payment, preview_barcode_labels,
-    preview_bulk_matrix_update, print_barcode_labels, receive_purchase_order, receive_transfer,
-    reconcile_count, scan_count, set_reorder_point, shelf_tag, ship_transfer, start_count,
-    suggest_replenishment, update_matrix_product, update_product, update_vendor,
+    get_balances, get_balances_page, get_price_matrix, get_product, get_vendor, import_products,
+    list_counts, list_pricing_rules, list_purchase_orders, list_reorder_points, list_stores,
+    list_transfers, list_vendors, min_max_levels, open_charges, post_ar_payment,
+    preview_barcode_labels, preview_bulk_matrix_update, print_barcode_labels,
+    receive_purchase_order, receive_transfer, reconcile_count, scan_count, set_reorder_point,
+    shelf_tag, ship_transfer, start_count, suggest_replenishment, update_matrix_product,
+    update_product, update_vendor,
 };
 use item_prompts::{
     applicable_item_prompts, create_item_prompt, create_prompt_assignment, create_prompt_group,
@@ -1165,6 +1166,7 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
 
     let inventory_view_routes = Router::new()
         .route("/inventory/balances", get(get_balances))
+        .route("/inventory/balances/page", get(get_balances_page))
         .route("/pos/inventory/products/{id}", get(get_product))
         .route("/pricing/matrix", get(get_price_matrix))
         .route("/inventory/reorder-points", get(list_reorder_points))

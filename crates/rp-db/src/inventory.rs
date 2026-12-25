@@ -11,7 +11,7 @@
 //! balance (spec §5).
 
 use rust_decimal::Decimal;
-use sqlx::{AnyPool, Executor};
+use sqlx::{AnyPool, Executor, Row as _};
 use uuid::Uuid;
 
 use crate::codec::*;
@@ -249,6 +249,179 @@ pub async fn inventory_balances(
     }
     balances.sort_by(|a, b| a.sku.cmp(&b.sku));
     Ok(balances)
+}
+
+/// One page of inventory balances for the back-office browser,
+/// plus the filtered total and per-vendor counts for the filter
+/// dropdown. Lean by design (Kiel, Dec 24 2026: 3,515 products
+/// must open sub-10 ms): only the columns the list/detail header
+/// shows, the vendor name extracted in SQL instead of shipping
+/// every row's full `source_metadata_json` (megabytes), and
+/// ledger sums only for the page's products. The full metadata
+/// still arrives via product search when a row is picked.
+/// `source_metadata` on page rows therefore carries only
+/// `{"Vendor": ...}` when present.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InventoryBalancesPage {
+    pub rows: Vec<InventoryBalance>,
+    pub total: i64,
+    pub vendor_counts: Vec<VendorCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VendorCount {
+    pub vendor: String,
+    pub count: i64,
+}
+
+fn vendor_expr(pool: &AnyPool) -> &'static str {
+    // source_metadata_json is TEXT in both dialects.
+    if pool
+        .connect_options()
+        .database_url
+        .scheme()
+        .starts_with("postgres")
+    {
+        "(source_metadata_json::jsonb ->> 'Vendor')"
+    } else {
+        "json_extract(source_metadata_json, '$.Vendor')"
+    }
+}
+
+pub async fn inventory_balances_page(
+    pool: &AnyPool,
+    org_id: Uuid,
+    store_id: Uuid,
+    q: Option<&str>,
+    vendor: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<InventoryBalancesPage, DbError> {
+    let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
+    let vendor_expr = vendor_expr(pool);
+    let needle = q.map(str::trim).filter(|v| !v.is_empty()).map(|v| {
+        format!(
+            "%{}%",
+            v.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        )
+    });
+    let vendor = vendor.map(str::trim).filter(|v| !v.is_empty());
+    // $2 needle, $3 vendor; NULL disables the clause (both dialects).
+    let where_sql = format!(
+        "WHERE org_id = $1 \
+         AND ($2 IS NULL OR LOWER(sku) LIKE LOWER($2) ESCAPE '\\' \
+              OR LOWER(name) LIKE LOWER($2) ESCAPE '\\' \
+              OR LOWER(COALESCE(upc, '')) LIKE LOWER($2) ESCAPE '\\' \
+              OR LOWER(COALESCE(category, '')) LIKE LOWER($2) ESCAPE '\\' \
+              OR LOWER(COALESCE(line_code, '')) LIKE LOWER($2) ESCAPE '\\' \
+              OR LOWER(COALESCE(color_name, '')) LIKE LOWER($2) ESCAPE '\\') \
+         AND ($3 IS NULL OR {vendor_expr} = $3 OR ($3 = 'No vendor' AND {vendor_expr} IS NULL))"
+    );
+    let total_row = sqlx::query(&format!("SELECT COUNT(*) AS n FROM products {where_sql}"))
+        .bind(uuid_str(org_id))
+        .bind(needle.clone())
+        .bind(vendor)
+        .fetch_one(pool)
+        .await?;
+    let total = i64_col(&total_row, "n")?;
+
+    let count_rows = sqlx::query(&format!(
+        "SELECT {vendor_expr} AS vendor, COUNT(*) AS n \
+         FROM products WHERE org_id = $1 GROUP BY vendor ORDER BY vendor ASC"
+    ))
+    .bind(uuid_str(org_id))
+    .fetch_all(pool)
+    .await?;
+    let vendor_counts = count_rows
+        .iter()
+        .map(|r| {
+            Ok(VendorCount {
+                vendor: opt_text_col(r, "vendor")?.unwrap_or_else(|| "No vendor".to_string()),
+                count: i64_col(r, "n")?,
+            })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+
+    let rows = sqlx::query(&format!(
+        "SELECT id, sku, name, base_uom, list_price, standard_cost, msrp, map, \
+                manufacturer_code, container_volume_ml, upc, category, line_code, \
+                color_name, size_code, {vendor_expr} AS vendor \
+         FROM products {where_sql} ORDER BY sku ASC LIMIT $4 OFFSET $5"
+    ))
+    .bind(uuid_str(org_id))
+    .bind(needle)
+    .bind(vendor)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let mut balances: Vec<InventoryBalance> = rows
+        .iter()
+        .map(|r| {
+            let vendor = opt_text_col(r, "vendor")?;
+            Ok(InventoryBalance {
+                product_id: uuid_col(r, "id")?,
+                sku: text_col(r, "sku")?,
+                name: text_col(r, "name")?,
+                base_uom: text_col(r, "base_uom")?,
+                list_price: dec_col(r, "list_price")?,
+                standard_cost: dec_col(r, "standard_cost")?,
+                msrp: opt_dec_col(r, "msrp")?,
+                map: opt_dec_col(r, "map")?,
+                manufacturer_code: opt_text_col(r, "manufacturer_code")?,
+                container_volume_ml: r
+                    .try_get::<Option<i32>, _>("container_volume_ml")
+                    .map_err(DbError::from)?,
+                upc: opt_text_col(r, "upc")?,
+                category: opt_text_col(r, "category")?,
+                line_code: opt_text_col(r, "line_code")?,
+                color_name: opt_text_col(r, "color_name")?,
+                size_code: opt_text_col(r, "size_code")?,
+                source_metadata: vendor.map(|v| serde_json::json!({ "Vendor": v })),
+                on_hand: Decimal::ZERO,
+                committed: Decimal::ZERO,
+                on_order: Decimal::ZERO,
+                in_transit: Decimal::ZERO,
+            })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+
+    if !balances.is_empty() {
+        let placeholders: Vec<String> =
+            (0..balances.len()).map(|i| format!("${}", i + 2)).collect();
+        let sql = format!(
+            "SELECT product_id, delta_on_hand, delta_committed, delta_on_order, delta_in_transit \
+             FROM inventory_ledger WHERE store_id = $1 AND product_id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut query = sqlx::query(&sql).bind(uuid_str(store_id));
+        for b in &balances {
+            query = query.bind(uuid_str(b.product_id));
+        }
+        let entries = query.fetch_all(pool).await?;
+        let mut index: std::collections::HashMap<Uuid, usize> = balances
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.product_id, i))
+            .collect();
+        for entry in &entries {
+            if let Some(&i) = index.get(&uuid_col(entry, "product_id")?) {
+                balances[i].on_hand += dec_col(entry, "delta_on_hand")?;
+                balances[i].committed += dec_col(entry, "delta_committed")?;
+                balances[i].on_order += dec_col(entry, "delta_on_order")?;
+                balances[i].in_transit += dec_col(entry, "delta_in_transit")?;
+            }
+        }
+        let _ = &mut index;
+    }
+    Ok(InventoryBalancesPage {
+        rows: balances,
+        total,
+        vendor_counts,
+    })
 }
 
 /// All inventory ledger entries for a store, oldest first — the raw
@@ -588,4 +761,58 @@ pub async fn upsert_sync_state(pool: &AnyPool, state: &SyncStateRow) -> Result<(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn balances_page_filters_pages_and_counts_vendors() {
+        let pool = crate::connect("sqlite::memory:").await.unwrap();
+        crate::migrate(&pool, crate::Dialect::Sqlite).await.unwrap();
+        let org = Uuid::from_u128(1);
+        let store = Uuid::from_u128(2);
+        for (i, (sku, name, vendor)) in [
+            ("A-1", "Alpha paint", "Sansin"),
+            ("A-2", "Alpha primer", "Sansin"),
+            ("B-1", "Beta brush", "Bennett"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO products (id, org_id, sku, name, department_id, product_type, \
+                 base_uom, list_price, standard_cost, avg_cost, tax_class_id, source_metadata_json) \
+                 VALUES ($1,$2,$3,$4,$5,'sundry','ea','10','5','5',$6,$7)",
+            )
+            .bind(uuid_str(Uuid::from_u128(10 + i as u128)))
+            .bind(uuid_str(org))
+            .bind(sku)
+            .bind(name)
+            .bind(uuid_str(Uuid::from_u128(99)))
+            .bind(uuid_str(Uuid::from_u128(98)))
+            .bind(format!(r#"{{"Vendor":"{vendor}","Other":"x"}}"#))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let page = inventory_balances_page(&pool, org, store, None, Some("Sansin"), 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].sku, "A-1");
+        // Lean payload: only Vendor survives from the metadata.
+        assert_eq!(
+            page.rows[0].source_metadata,
+            Some(serde_json::json!({"Vendor":"Sansin"}))
+        );
+        assert_eq!(page.vendor_counts.len(), 2);
+        let searched = inventory_balances_page(&pool, org, store, Some("beta"), None, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(searched.total, 1);
+        assert_eq!(searched.rows[0].sku, "B-1");
+    }
 }

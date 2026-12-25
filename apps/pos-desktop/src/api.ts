@@ -1274,6 +1274,30 @@ export async function inventoryBalances(storeId: string): Promise<InventoryBalan
   return http<InventoryBalance[]>(`/inventory/balances?store_id=${storeId}`)
 }
 
+export interface InventoryBalancesPage {
+  rows: InventoryBalance[]
+  total: number
+  vendor_counts: { vendor: string; count: number }[]
+}
+
+/** Lean paged balances for the inventory browser — server-side
+ * paging/filtering so the screen opens sub-10 ms at catalog
+ * scale instead of pulling every product (Dec 24, 2026). */
+export async function inventoryBalancesPage(args: {
+  storeId: string
+  q?: string
+  vendor?: string
+  limit?: number
+  offset?: number
+}): Promise<InventoryBalancesPage> {
+  const qs = new URLSearchParams({ store_id: args.storeId })
+  if (args.q) qs.set('q', args.q)
+  if (args.vendor) qs.set('vendor', args.vendor)
+  qs.set('limit', String(args.limit ?? 100))
+  qs.set('offset', String(args.offset ?? 0))
+  return http<InventoryBalancesPage>(`/inventory/balances/page?${qs}`)
+}
+
 export async function suggestReplenishment(
   storeId: string | null,
   days?: number,

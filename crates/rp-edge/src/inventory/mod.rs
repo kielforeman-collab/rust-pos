@@ -249,6 +249,29 @@ impl Edge {
         Ok(rp_db::inventory_balances(self.pool(), self.config().org_id, store_id).await?)
     }
 
+    /// One lean page of balances for the inventory browser
+    /// (server-side paging/filtering; see rp_db).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inventory_balances_page(
+        &self,
+        store_id: Uuid,
+        q: Option<&str>,
+        vendor: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<rp_db::InventoryBalancesPage, EdgeError> {
+        Ok(rp_db::inventory_balances_page(
+            self.pool(),
+            self.config().org_id,
+            store_id,
+            q,
+            vendor,
+            limit,
+            offset,
+        )
+        .await?)
+    }
+
     // --- reorder points -----------------------------------------------------
 
     /// All reorder points at a store (`reorder_points`, 0005).

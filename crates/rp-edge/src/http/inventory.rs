@@ -96,6 +96,34 @@ pub(super) async fn get_balances(
         .map_err(err_response)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BalancesPageQuery {
+    pub store_id: Option<Uuid>,
+    pub q: Option<String>,
+    pub vendor: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Lean paged balances for the inventory browser — the screen
+/// must open sub-10 ms at catalog scale, so it never pulls the
+/// whole catalog (see `rp_db::inventory_balances_page`).
+pub(super) async fn get_balances_page(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<BalancesPageQuery>,
+) -> HandlerResult<rp_db::InventoryBalancesPage> {
+    edge.inventory_balances_page(
+        store_or_default(&edge, query.store_id),
+        query.q.as_deref(),
+        query.vendor.as_deref(),
+        query.limit.unwrap_or(100),
+        query.offset.unwrap_or(0),
+    )
+    .await
+    .map(Json)
+    .map_err(err_response)
+}
+
 /// Stores in this org, by code — the destination picker for
 /// inter-store transfers (the back office only ever typed a store
 /// UUID by hand; there was no list endpoint).
