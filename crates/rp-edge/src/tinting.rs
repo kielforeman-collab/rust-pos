@@ -259,9 +259,23 @@ impl Edge {
             .collect())
     }
 
-    /// The daily usage report for `date` (UTC) over this edge's
-    /// database.
-    pub async fn daily_usage(&self, date: NaiveDate) -> Result<DailyUsageReport, EdgeError> {
+    /// The daily usage report for `date` over this edge's
+    /// database. `None` means store-local today: the report
+    /// buckets by the store row's timezone, so defaulting to UTC
+    /// today asks for tomorrow (an empty report) every evening
+    /// west of UTC.
+    pub async fn daily_usage(
+        &self,
+        date: Option<NaiveDate>,
+    ) -> Result<DailyUsageReport, EdgeError> {
+        let date = match date {
+            Some(date) => date,
+            None => {
+                let (_, tz) =
+                    rp_reports::store_timezone(self.pool(), self.config().store_id).await?;
+                rp_reports::local_today(tz)
+            }
+        };
         Ok(rp_reports::daily_usage_report(
             self.pool(),
             self.config().org_id,

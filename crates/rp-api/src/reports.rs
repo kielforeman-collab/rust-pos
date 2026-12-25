@@ -28,8 +28,18 @@ pub async fn daily_usage(
     let pool = pool(&state)?;
     let org = org_id(&state)?;
     let store = store_id(query.store_id, &state)?;
-    let date = report_date(query.date)?;
+    let explicit_date = match query.date {
+        Some(_) => Some(report_date(query.date)?),
+        None => None,
+    };
     let store_row = rp_db::get_store(&pool, store).await.map_err(db_err)?;
+    // The report buckets by store-local date, so the default must
+    // be store-local today — defaulting to UTC today asks for
+    // tomorrow (an empty report) every evening west of UTC.
+    let date = explicit_date.unwrap_or_else(|| {
+        let (_, tz) = rp_reports::parse_timezone(&store_row.timezone);
+        rp_reports::local_today(tz)
+    });
     let currency = Currency::from_str(&store_row.currency)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     rp_reports::daily_usage_report(&pool, org, store, date, currency)
