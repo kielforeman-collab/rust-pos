@@ -72,9 +72,9 @@ const CLEAN_THEME: Theme = Theme {
     radius: 6.0,
     card_radius: 8.0,
     spacing: 8.0,
-    font_body: 14.5,
-    font_small: 12.5,
-    font_heading: 20.0,
+    font_body: 15.5,
+    font_small: 14.0,
+    font_heading: 21.0,
 };
 
 #[derive(Clone)]
@@ -157,6 +157,17 @@ struct App {
     tender_kind: usize, // 0 cash, 1 card, 2 charge
     cash_text: String,
     status_msg: Option<(bool, String)>, // (is_error, text)
+    // price-preview from edge (authoritative totals when present)
+    preview: Option<(i64, i64, i64, i64)>, // subtotal, tax, eco+fees, grand
+    preview_sig: String,
+    // holds / quotes / returns
+    hold_ids: Vec<String>,
+    hold_pick: usize,
+    return_doc: String,
+    return_hits: Vec<(String, String, String)>, // id, doc, total
+    return_tx: Option<(String, String)>,        // (transaction id, doc number)
+    reason_codes: Vec<(String, String)>,        // id, label
+    reason_pick: usize,
     // embedded edge checkout (DB copy only)
     edge_base: Option<String>,
     checkout_db_label: Option<String>,
@@ -532,6 +543,15 @@ impl App {
             tender_kind: 0,
             cash_text: String::new(),
             status_msg: None,
+            preview: None,
+            preview_sig: String::new(),
+            hold_ids: Vec::new(),
+            hold_pick: 0,
+            return_doc: String::new(),
+            return_hits: Vec::new(),
+            return_tx: None,
+            reason_codes: Vec::new(),
+            reason_pick: 0,
             edge_base,
             checkout_db_label,
             login_email: String::new(),
@@ -745,7 +765,10 @@ fn http_post(
     let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
         let mut out = String::new();
         let mut rest = body_text;
-        while let Some((size_line, after)) = rest.split_once("\r\n") {
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else {
+                break;
+            };
             let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
                 break;
             };
@@ -764,6 +787,80 @@ fn http_post(
     let value =
         serde_json::from_str(body_text).unwrap_or_else(|_| serde_json::json!({"raw": body_text}));
     Ok((status, value))
+}
+
+fn http_get(
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(u16, serde_json::Value), String> {
+    use std::io::{Read, Write};
+    let host = base.strip_prefix("http://").unwrap_or(base);
+    let mut stream =
+        std::net::TcpStream::connect(host).map_err(|e| format!("connect edge: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .ok();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read: {e}"))?;
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body_text = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let decoded;
+    let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body_text;
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else {
+                break;
+            };
+            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
+                break;
+            };
+            if size == 0 {
+                break;
+            }
+            out.push_str(&after[..size.min(after.len())]);
+            rest = &after[size.min(after.len())..];
+            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        }
+        decoded = out;
+        &decoded
+    } else {
+        body_text
+    };
+    Ok((
+        status,
+        serde_json::from_str(body_text).unwrap_or_else(|_| serde_json::json!({"raw": body_text})),
+    ))
+}
+
+fn money_cents(v: &serde_json::Value) -> i64 {
+    // Money serializes as {amount, currency}; Decimal may be string.
+    if let Some(a) = v.get("amount") {
+        if let Some(t) = a.as_str() {
+            return parse_cents(t);
+        }
+        if let Some(n) = a.as_f64() {
+            return (n * 100.0).round() as i64;
+        }
+    }
+    if let Some(t) = v.as_str() {
+        return parse_cents(t);
+    }
+    0
 }
 
 fn edge_error(status: u16, v: &serde_json::Value) -> String {
@@ -872,11 +969,96 @@ fn selftest_checkout() -> i32 {
         eprintln!("SELFTEST FAIL checkout: {}", edge_error(status, &sale));
         return 1;
     }
+    let doc = sale["doc_number"].as_str().unwrap_or("?").to_string();
+    let tx_id = sale["transaction_id"].as_str().unwrap_or("").to_string();
+    // Price-preview totals from edge.
+    let (status, prev) =
+        http_post(&base, "/pos/carts/price-preview", &body, Some(&token)).expect("preview request");
+    if status != 200 || money_cents(&prev["grand_total"]) != 11200 {
+        eprintln!("SELFTEST FAIL preview: {}", edge_error(status, &prev));
+        return 1;
+    }
+    // Hold park/list/resume.
+    let (status, hold) = http_post(&base, "/pos/holds", &body, Some(&token)).expect("hold request");
+    let hold_id = hold["hold_id"].as_str().unwrap_or("").to_string();
+    if (status != 200 && status != 201) || hold_id.is_empty() {
+        eprintln!("SELFTEST FAIL hold: {}", edge_error(status, &hold));
+        return 1;
+    }
+    let (status, holds) = http_get(&base, "/pos/holds", Some(&token)).expect("holds list");
+    if status != 200
+        || !holds["hold_ids"]
+            .as_array()
+            .map(|a| a.iter().any(|x| x.as_str() == Some(&hold_id)))
+            .unwrap_or(false)
+    {
+        eprintln!("SELFTEST FAIL holds list: {}", edge_error(status, &holds));
+        return 1;
+    }
+    let (status, resumed) = http_post(
+        &base,
+        &format!("/pos/holds/{hold_id}/resume"),
+        &serde_json::json!({}),
+        Some(&token),
+    )
+    .expect("resume request");
+    if status != 200 || resumed["lines"].as_array().map(|a| a.len()) != Some(1) {
+        eprintln!("SELFTEST FAIL resume: {}", edge_error(status, &resumed));
+        return 1;
+    }
+    // Quote.
+    let (status, quote) =
+        http_post(&base, "/pos/quotes", &body, Some(&token)).expect("quote request");
+    if (status != 200 && status != 201) || quote["transaction_id"].as_str().is_none() {
+        eprintln!("SELFTEST FAIL quote: {}", edge_error(status, &quote));
+        return 1;
+    }
+    // Return lookup + process with seeded reason code.
+    let (status, found) = http_get(
+        &base,
+        &format!("/pos/transactions/search?q={doc}&doc_type=sale"),
+        Some(&token),
+    )
+    .expect("return search");
+    if status != 200 || found["rows"].as_array().map(|a| a.len()) != Some(1) {
+        eprintln!(
+            "SELFTEST FAIL return search: {}",
+            edge_error(status, &found)
+        );
+        return 1;
+    }
+    let (status, reasons) =
+        http_get(&base, "/pos/return-reason-codes", Some(&token)).expect("reasons");
+    let reason_id = reasons
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if status != 200 || reason_id.is_empty() {
+        eprintln!("SELFTEST FAIL reasons: {}", edge_error(status, &reasons));
+        return 1;
+    }
+    let (status, ret) = http_post(
+        &base,
+        &format!("/pos/transactions/{tx_id}/return"),
+        &serde_json::json!({"reason_code_id": reason_id,
+            "lines": [{"product_id": product_id, "qty": "1"}]}),
+        Some(&token),
+    )
+    .expect("return request");
+    if status != 200 && status != 201 {
+        eprintln!("SELFTEST FAIL return: {}", edge_error(status, &ret));
+        return 1;
+    }
     println!(
-        "SELFTEST OK doc={} grand_total={} change_due={} db={}",
+        "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
+              hold+resume ok quote ok return_doc={} refund={} db={}",
         sale["doc_number"],
         sale["grand_total"],
         sale["change_due"],
+        ret["doc_number"],
+        ret["grand_total"],
         db.display()
     );
     0
@@ -927,7 +1109,7 @@ fn style(ctx: &egui::Context, theme: Theme) {
     );
     s.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::new(13.5, egui::FontFamily::Monospace),
+        egui::FontId::new(14.5, egui::FontFamily::Monospace),
     );
     s.spacing.item_spacing = egui::vec2(theme.spacing, 6.0);
     s.spacing.button_padding = egui::vec2(12.0, 7.0);
@@ -1251,6 +1433,8 @@ impl App {
                 self.session = Some((token, name.clone()));
                 self.login_password.clear();
                 self.status_msg = Some((false, format!("Signed in as {name}.")));
+                self.refresh_holds();
+                self.refresh_reasons();
             }
             Ok((status, v)) => {
                 self.status_msg =
@@ -1260,7 +1444,501 @@ impl App {
         }
     }
 
+    fn sale_body(&self, with_tender: bool) -> serde_json::Value {
+        let (_, _, _, total) = self.totals();
+        let tender_cents = match self.tender_kind {
+            0 => {
+                let c = parse_cents(&self.cash_text);
+                if c <= 0 {
+                    total
+                } else {
+                    c
+                }
+            }
+            _ => total,
+        };
+        let kind = match self.tender_kind {
+            0 => rp_edge::TenderKind::Cash,
+            1 => rp_edge::TenderKind::Card,
+            _ => rp_edge::TenderKind::ChargeAccount,
+        };
+        let money = |cents: i64| {
+            rp_domain::Money::new(
+                rust_decimal::Decimal::new(cents, 2),
+                rp_domain::Currency::Cad,
+            )
+        };
+        let lines: Vec<rp_edge::SaleLineInput> = self
+            .cart
+            .iter()
+            .map(|l| {
+                let pr = &self.products[l.product];
+                let off = PRICE_LEVELS[self.price_level].1;
+                rp_edge::SaleLineInput {
+                    product_id: pr.id.parse().unwrap_or_default(),
+                    sku: pr.sku.clone(),
+                    description: pr.name.clone(),
+                    qty: rust_decimal::Decimal::from(l.qty),
+                    uom: if pr.uom.is_empty() {
+                        "Each".into()
+                    } else {
+                        pr.uom.clone()
+                    },
+                    unit_price: money(self.unit_cents(pr)),
+                    unit_cost: money(pr.cost_cents),
+                    list_unit_price: if off > 0 {
+                        Some(money(pr.list_cents))
+                    } else {
+                        None
+                    },
+                    manual_discount_pct: if off > 0 {
+                        Some(rust_decimal::Decimal::from(off))
+                    } else {
+                        None
+                    },
+                    prompt_answers: Vec::new(),
+                }
+            })
+            .collect();
+        let input = rp_edge::SaleInput {
+            customer_id: self
+                .till_customer
+                .and_then(|i| self.customers.get(i))
+                .and_then(|c| c.id.parse().ok()),
+            job_id: None,
+            price_level_id: None,
+            job_name: if self.job_name.trim().is_empty() {
+                None
+            } else {
+                Some(self.job_name.trim().to_string())
+            },
+            salesperson_id: None,
+            lines,
+            tenders: if with_tender {
+                vec![rp_edge::TenderInput {
+                    kind,
+                    amount: Some(money(tender_cents)),
+                    reference: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            po_number: if self.po_number.trim().is_empty() {
+                None
+            } else {
+                Some(self.po_number.trim().to_string())
+            },
+            signature: None,
+            fulfilment_mode: None,
+            required_by: None,
+            ship_to: None,
+            discount_card_number: None,
+        };
+        serde_json::to_value(&input).unwrap_or_default()
+    }
+
+    fn edge_auth(&mut self, what: &str) -> Option<(String, String)> {
+        match (self.edge_base.clone(), self.session.clone()) {
+            (Some(b), Some((t, _))) => Some((b, t)),
+            _ => {
+                self.status_msg = Some((
+                    true,
+                    format!("{what} needs COPY MODE (--checkout-db) and sign-in."),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Authoritative totals from POST /pos/carts/price-preview,
+    /// refreshed only when the cart signature changes.
+    fn refresh_preview(&mut self) {
+        if self.cart.is_empty() || self.return_tx.is_some() {
+            self.preview = None;
+            self.preview_sig.clear();
+            return;
+        }
+        let sig = format!(
+            "{}|{}|{:?}|{}",
+            self.price_level,
+            self.till_customer.map(|i| i as i64).unwrap_or(-1),
+            self.cart
+                .iter()
+                .map(|l| (l.product, l.qty))
+                .collect::<Vec<_>>(),
+            self.tender_kind
+        );
+        if sig == self.preview_sig {
+            return;
+        }
+        self.preview_sig = sig;
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            self.preview = None;
+            return;
+        };
+        let body = self.sale_body(true);
+        match http_post(&base, "/pos/carts/price-preview", &body, Some(&token)) {
+            Ok((200, v)) => {
+                self.preview = Some((
+                    money_cents(&v["subtotal"]),
+                    money_cents(&v["tax_total"]),
+                    money_cents(&v["eco_fee_total"]) + money_cents(&v["pos_fee_total"]),
+                    money_cents(&v["grand_total"]),
+                ));
+            }
+            Ok((status, v)) => {
+                self.preview = None;
+                self.status_msg = Some((
+                    true,
+                    format!("Price preview failed: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => {
+                self.preview = None;
+                self.status_msg = Some((true, format!("Price preview failed: {e}")));
+            }
+        }
+    }
+
+    fn refresh_holds(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            return;
+        };
+        if let Ok((200, v)) = http_get(&base, "/pos/holds", Some(&token)) {
+            self.hold_ids = v["hold_ids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.hold_pick = 0;
+        }
+    }
+
+    fn refresh_reasons(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            return;
+        };
+        if let Ok((200, v)) = http_get(&base, "/pos/return-reason-codes", Some(&token)) {
+            if let Some(a) = v.as_array() {
+                self.reason_codes = a
+                    .iter()
+                    .filter_map(|r| {
+                        Some((
+                            r["id"].as_str()?.to_string(),
+                            r["name"]
+                                .as_str()
+                                .unwrap_or(r["code"].as_str()?)
+                                .to_string(),
+                        ))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    fn park_hold(&mut self) {
+        let Some((base, token)) = self.edge_auth("Hold") else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to hold.".into()));
+            return;
+        }
+        let body = self.sale_body(false);
+        match http_post(&base, "/pos/holds", &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let id = v["hold_id"].as_str().unwrap_or("?").to_string();
+                self.cart.clear();
+                self.selected_line = None;
+                self.preview = None;
+                self.refresh_holds();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Held — hold {}… ({} parked). Resume from the Holds list.",
+                        &id[..id.len().min(8)],
+                        self.hold_ids.len()
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Hold failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Hold failed: {e}"))),
+        }
+    }
+
+    fn resume_hold(&mut self) {
+        let Some((base, token)) = self.edge_auth("Resume hold") else {
+            return;
+        };
+        let Some(id) = self.hold_ids.get(self.hold_pick).cloned() else {
+            self.status_msg = Some((true, "No parked holds.".into()));
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/pos/holds/{id}/resume"),
+            &serde_json::json!({}),
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                let mut cart = Vec::new();
+                let mut missing = 0;
+                if let Some(lines) = v["lines"].as_array() {
+                    for l in lines {
+                        let pid = l["product_id"].as_str().unwrap_or("");
+                        let qty: i64 = l["qty"]
+                            .as_str()
+                            .and_then(|q| q.parse::<f64>().ok())
+                            .or_else(|| l["qty"].as_f64())
+                            .map(|q| q.round() as i64)
+                            .unwrap_or(1);
+                        match self.products.iter().position(|p| p.id == pid) {
+                            Some(i) => cart.push(CartLine {
+                                product: i,
+                                qty: qty.max(1),
+                                note: None,
+                            }),
+                            None => missing += 1,
+                        }
+                    }
+                }
+                self.cart = cart;
+                self.selected_line = if self.cart.is_empty() { None } else { Some(0) };
+                self.return_tx = None;
+                self.refresh_holds();
+                self.status_msg = Some((
+                    missing > 0,
+                    format!(
+                        "Hold resumed — {} lines{}.",
+                        self.cart.len(),
+                        if missing > 0 {
+                            format!(", {missing} unknown products skipped")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Resume failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Resume failed: {e}"))),
+        }
+    }
+
+    fn record_quote(&mut self) {
+        let Some((base, token)) = self.edge_auth("Quote") else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to quote.".into()));
+            return;
+        }
+        let body = self.sale_body(false);
+        match http_post(&base, "/pos/quotes", &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let id = v["transaction_id"].as_str().unwrap_or("?").to_string();
+                self.cart.clear();
+                self.selected_line = None;
+                self.preview = None;
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Quote saved — {}… Recorded in DB copy only.",
+                        &id[..id.len().min(8)]
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Quote failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Quote failed: {e}"))),
+        }
+    }
+
+    fn find_return(&mut self) {
+        let Some((base, token)) = self.edge_auth("Return lookup") else {
+            return;
+        };
+        let q = self.return_doc.trim().to_string();
+        if q.is_empty() {
+            self.status_msg = Some((true, "Enter a document number to return.".into()));
+            return;
+        }
+        let enc: String = q
+            .chars()
+            .map(|c| match c {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+                _ => format!("%{:02X}", c as u32),
+            })
+            .collect();
+        match http_get(
+            &base,
+            &format!("/pos/transactions/search?q={enc}&doc_type=sale&page_size=8"),
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                self.return_hits = v["rows"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|r| {
+                                Some((
+                                    r["id"].as_str()?.to_string(),
+                                    r["doc_number"].as_str()?.to_string(),
+                                    r["grand_total"].as_str().unwrap_or("?").to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.status_msg = Some((
+                    self.return_hits.is_empty(),
+                    format!(
+                        "{} sale(s) match — pick one to load its lines.",
+                        self.return_hits.len()
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Return lookup failed: {}", edge_error(status, &v)),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return lookup failed: {e}"))),
+        }
+    }
+
+    fn load_return(&mut self, tx_id: &str, doc: &str) {
+        let Some((base, token)) = self.edge_auth("Return") else {
+            return;
+        };
+        match http_get(&base, &format!("/pos/transactions/{tx_id}"), Some(&token)) {
+            Ok((200, v)) => {
+                let mut cart = Vec::new();
+                if let Some(lines) = v["lines"].as_array() {
+                    for l in lines {
+                        let pid = l["product_id"].as_str().unwrap_or("");
+                        let qty: i64 = l["qty"]
+                            .as_str()
+                            .and_then(|q| q.parse::<f64>().ok())
+                            .or_else(|| l["qty"].as_f64())
+                            .map(|q| q.round() as i64)
+                            .unwrap_or(1);
+                        if let Some(i) = self.products.iter().position(|p| p.id == pid) {
+                            cart.push(CartLine {
+                                product: i,
+                                qty: qty.max(1),
+                                note: Some(format!("Return of {doc}")),
+                            });
+                        }
+                    }
+                }
+                if cart.is_empty() {
+                    self.status_msg = Some((
+                        true,
+                        "That sale has no returnable lines in the catalog.".into(),
+                    ));
+                    return;
+                }
+                self.cart = cart;
+                self.selected_line = Some(0);
+                self.return_tx = Some((tx_id.to_string(), doc.to_string()));
+                self.return_hits.clear();
+                if self.reason_codes.is_empty() {
+                    self.refresh_reasons();
+                }
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Returning {doc} — adjust quantities (x removes a line), \
+                     pick a reason, then Process Return. Refund is priced \
+                     from the original sale by the edge."
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Return load failed: {}", edge_error(status, &v)),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return load failed: {e}"))),
+        }
+    }
+
+    fn process_return(&mut self) {
+        let Some((base, token)) = self.edge_auth("Return") else {
+            return;
+        };
+        let Some((tx_id, doc)) = self.return_tx.clone() else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "No lines to return.".into()));
+            return;
+        }
+        let Some((reason_id, _)) = self.reason_codes.get(self.reason_pick).cloned() else {
+            self.status_msg = Some((
+                true,
+                "No return reason codes loaded — sign in again.".into(),
+            ));
+            return;
+        };
+        let lines: Vec<serde_json::Value> = self
+            .cart
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "product_id": self.products[l.product].id,
+                    "qty": l.qty.to_string(),
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "reason_code_id": reason_id, "lines": lines });
+        match http_post(
+            &base,
+            &format!("/pos/transactions/{tx_id}/return"),
+            &body,
+            Some(&token),
+        ) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let rdoc = v["doc_number"].as_str().unwrap_or("?").to_string();
+                let grand = v["grand_total"]["amount"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string();
+                self.cart.clear();
+                self.selected_line = None;
+                self.return_tx = None;
+                self.preview = None;
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Return {rdoc} for {doc} complete — refund ${grand}. \
+                     Recorded in DB copy only."
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Return failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return failed: {e}"))),
+        }
+    }
+
     fn complete_sale(&mut self) {
+        if self.return_tx.is_some() {
+            self.process_return();
+            return;
+        }
         let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
             self.status_msg = Some((
                 true,
@@ -1408,6 +2086,7 @@ impl App {
         });
         match fkey {
             Some(4) => self.complete_sale(),
+            Some(5) => self.park_hold(),
             Some(6) => {
                 self.cart.clear();
                 self.selected_line = None;
@@ -1423,6 +2102,7 @@ impl App {
             None => {}
         }
 
+        self.refresh_preview();
         self.header(ui, "Point of Sale", "Till 1 · Order Entry");
         // Customer / job strip (legacy counter top)
         card(theme, ui, |ui| {
@@ -1565,9 +2245,9 @@ impl App {
                                     if resp.hovered() {
                                         ui.painter().rect_filled(rect, 4.0, theme.hover_bg);
                                     }
-                                    let mono = egui::FontId::new(13.0, egui::FontFamily::Monospace);
+                                    let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
                                     let body =
-                                        egui::FontId::new(14.0, egui::FontFamily::Proportional);
+                                        egui::FontId::new(15.5, egui::FontFamily::Proportional);
                                     let rw = rect.width();
                                     col_text(ui, rect, 0.0, 140.0, &sku, mono, theme.ink, false);
                                     col_text(
@@ -1623,13 +2303,126 @@ impl App {
         });
         ui.add_space(8.0);
 
+        // Holds / quotes / returns bar (compact, grid shrinks internally)
+        let mut bar_action: Option<&str> = None;
+        let mut load_hit: Option<(String, String)> = None;
+        card(theme, ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([118.0, 36.0], egui::Button::new("Hold  (F5)"))
+                    .clicked()
+                {
+                    bar_action = Some("hold");
+                }
+                if ui
+                    .add_sized([92.0, 36.0], egui::Button::new("Quote"))
+                    .clicked()
+                {
+                    bar_action = Some("quote");
+                }
+                let hold_label = if self.hold_ids.is_empty() {
+                    "Holds: none".to_string()
+                } else {
+                    format!("Hold {} of {}", self.hold_pick + 1, self.hold_ids.len())
+                };
+                egui::ComboBox::from_id_salt("holds")
+                    .width(150.0)
+                    .height(36.0)
+                    .selected_text(egui::RichText::new(hold_label).size(15.0))
+                    .show_ui(ui, |ui| {
+                        for (i, id) in self.hold_ids.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.hold_pick,
+                                i,
+                                format!("{}…", &id[..id.len().min(8)]),
+                            );
+                        }
+                    });
+                if ui
+                    .add_sized([92.0, 36.0], egui::Button::new("Resume"))
+                    .clicked()
+                {
+                    bar_action = Some("resume");
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Return doc")
+                        .strong()
+                        .color(theme.nav_bg),
+                );
+                ui.add_sized(
+                    [150.0, 36.0],
+                    egui::TextEdit::singleline(&mut self.return_doc).hint_text("TX-000001"),
+                );
+                if ui
+                    .add_sized([76.0, 36.0], egui::Button::new("Find"))
+                    .clicked()
+                {
+                    bar_action = Some("find");
+                }
+                for (id, doc, total) in self.return_hits.clone() {
+                    if ui
+                        .add_sized([170.0, 36.0], egui::Button::new(format!("{doc}  ${total}")))
+                        .clicked()
+                    {
+                        load_hit = Some((id, doc));
+                    }
+                }
+                if let Some((_, doc)) = &self.return_tx {
+                    ui.label(
+                        egui::RichText::new(format!("RETURNING {doc}"))
+                            .strong()
+                            .color(theme.error)
+                            .size(15.0),
+                    );
+                    let reason = self
+                        .reason_codes
+                        .get(self.reason_pick)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| "Reason…".into());
+                    egui::ComboBox::from_id_salt("reason")
+                        .width(160.0)
+                        .height(36.0)
+                        .selected_text(egui::RichText::new(reason).size(15.0))
+                        .show_ui(ui, |ui| {
+                            for (i, (_, name)) in self.reason_codes.iter().enumerate() {
+                                ui.selectable_value(&mut self.reason_pick, i, name.clone());
+                            }
+                        });
+                    if ui
+                        .add_sized([110.0, 36.0], egui::Button::new("Cancel return"))
+                        .clicked()
+                    {
+                        bar_action = Some("cancel_return");
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        match bar_action {
+            Some("hold") => self.park_hold(),
+            Some("quote") => self.record_quote(),
+            Some("resume") => self.resume_hold(),
+            Some("find") => self.find_return(),
+            Some("cancel_return") => {
+                self.return_tx = None;
+                self.cart.clear();
+                self.selected_line = None;
+                self.status_msg = Some((false, "Return cancelled.".into()));
+            }
+            _ => {}
+        }
+        if let Some((id, doc)) = load_hit {
+            self.load_return(&id, &doc);
+        }
+
         // Grid + stock (left) | totals/tender (right) | F-key rail (far right)
         let main_h = ui.available_height();
         let mut complete_clicked = false;
         let mut void_clicked = false;
         let mut rail_msg: Option<String> = None;
         ui.horizontal_top(|ui| {
-            let left_w = ui.available_width() - 252.0 - 104.0 - 16.0;
+            let left_w = ui.available_width() - 240.0 - 92.0 - 56.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -1638,12 +2431,12 @@ impl App {
                         ui.set_min_height(main_h - 84.0);
                         let cw = ui.available_width();
                         // Item | Description | Qty | UM | List | Disc | Unit | Total | x
-                        let desc_w = (cw - 552.0).max(170.0);
-                        let qty_x = 118.0 + desc_w + 6.0;
+                        let desc_w = (cw - 566.0).max(160.0);
+                        let qty_x = 132.0 + desc_w + 6.0;
                         let um_x = qty_x + 92.0;
                         let list_x = um_x + 48.0;
-                        let disc_x = list_x + 74.0;
-                        let unit_x = disc_x + 56.0;
+                        let disc_x = list_x + 70.0;
+                        let unit_x = disc_x + 64.0;
                         let amt_x = unit_x + 74.0;
                         let x_x = amt_x + 82.0;
                         let (hrect, _) =
@@ -1651,12 +2444,12 @@ impl App {
                         let hf =
                             egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
                         for (x, w, t, right) in [
-                            (0.0, 110.0, "Item", false),
-                            (118.0, desc_w, "Description", false),
+                            (0.0, 124.0, "Item", false),
+                            (132.0, desc_w, "Description", false),
                             (qty_x, 86.0, "Quantity", false),
                             (um_x, 42.0, "UM", false),
                             (list_x, 68.0, "List Price", true),
-                            (disc_x, 50.0, "Discount", true),
+                            (disc_x, 60.0, "Discount", true),
                             (unit_x, 68.0, "Unit Price", true),
                             (amt_x, 76.0, "Total", true),
                         ] {
@@ -1694,12 +2487,12 @@ impl App {
                                     } else if idx % 2 == 1 {
                                         ui.painter().rect_filled(rect, 4.0, theme.row_alt);
                                     }
-                                    let mono = egui::FontId::new(13.0, egui::FontFamily::Monospace);
+                                    let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
                                     let body =
-                                        egui::FontId::new(14.0, egui::FontFamily::Proportional);
-                                    col_text(ui, rect, 0.0, 110.0, &sku, mono, theme.ink, false);
+                                        egui::FontId::new(15.5, egui::FontFamily::Proportional);
+                                    col_text(ui, rect, 0.0, 124.0, &sku, mono, theme.ink, false);
                                     let dclip = egui::Rect::from_min_size(
-                                        egui::pos2(rect.min.x + 118.0, rect.min.y),
+                                        egui::pos2(rect.min.x + 132.0, rect.min.y),
                                         egui::vec2(desc_w, 42.0),
                                     );
                                     let painter = ui.painter().with_clip_rect(dclip);
@@ -1714,7 +2507,7 @@ impl App {
                                         egui::pos2(dclip.min.x, rect.min.y + 31.0),
                                         egui::Align2::LEFT_CENTER,
                                         note.as_deref().unwrap_or(&vendor),
-                                        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                                        egui::FontId::new(14.0, egui::FontFamily::Proportional),
                                         theme.muted,
                                     );
                                     let qy = rect.center().y - 13.0;
@@ -1777,7 +2570,7 @@ impl App {
                                         ui,
                                         rect,
                                         disc_x,
-                                        50.0,
+                                        60.0,
                                         &if disc > 0 { money(disc) } else { "—".into() },
                                         body.clone(),
                                         theme.muted,
@@ -1885,18 +2678,31 @@ impl App {
 
             // Totals + tender (bottom-right placement)
             ui.allocate_ui_with_layout(
-                egui::vec2(252.0, main_h),
+                egui::vec2(240.0, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     card(theme, ui, |ui| {
                         ui.set_min_height(main_h - 24.0);
-                        let (subtotal, gst, pst, total) = self.totals();
+                        let (est_sub, est_gst, est_pst, est_total) = self.totals();
+                        // Edge price-preview is authoritative when present;
+                        // tax split GST 5/12, PST remainder (BC).
+                        let (subtotal, gst, pst, fees, total) = match self.preview {
+                            Some((sub, tax, fees, grand)) => {
+                                let gst = tax * 5 / 12;
+                                (sub, gst, tax - gst, fees, grand)
+                            }
+                            None => (est_sub, est_gst, est_pst, 0, est_total),
+                        };
                         let items: i64 = self.cart.iter().map(|l| l.qty).sum();
-                        for (label, val) in [
+                        let mut rows = vec![
                             (format!("SubTotal ({items} items)"), subtotal),
                             ("GST 5%".to_string(), gst),
                             ("PST 7% (BC)".to_string(), pst),
-                        ] {
+                        ];
+                        if fees != 0 {
+                            rows.push(("Eco / fees".to_string(), fees));
+                        }
+                        for (label, val) in rows {
                             ui.horizontal(|ui| {
                                 ui.label(&label);
                                 ui.with_layout(
@@ -1923,9 +2729,13 @@ impl App {
                             );
                         });
                         ui.label(
-                            egui::RichText::new(
-                                "Estimate — edge totals at checkout are authoritative.",
-                            )
+                            egui::RichText::new(if self.return_tx.is_some() {
+                                "Refund priced from original sale by edge."
+                            } else if self.preview.is_some() {
+                                "Totals from edge price-preview."
+                            } else {
+                                "Estimate — sign in (COPY MODE) for edge totals."
+                            })
                             .small()
                             .color(theme.muted),
                         );
@@ -2062,10 +2872,14 @@ impl App {
                             && self.session.is_some()
                             && !self.cart.is_empty();
                         let complete = egui::Button::new(
-                            egui::RichText::new("Complete  (F4)")
-                                .size(17.0)
-                                .strong()
-                                .color(theme.on_accent),
+                            egui::RichText::new(if self.return_tx.is_some() {
+                                "Process Return  (F4)"
+                            } else {
+                                "Complete  (F4)"
+                            })
+                            .size(17.0)
+                            .strong()
+                            .color(theme.on_accent),
                         )
                         .fill(if can_complete {
                             theme.success
@@ -2090,21 +2904,21 @@ impl App {
 
             // F-key rail (right, legacy counter)
             ui.allocate_ui_with_layout(
-                egui::vec2(104.0, main_h),
+                egui::vec2(92.0, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     for (label, fkey_n) in [
-                        ("Help\nF1", 1),
-                        ("Search\nF2", 2),
-                        ("Misc\nF3", 3),
-                        ("Complete\nF4", 4),
-                        ("Save\nF5", 5),
-                        ("Void\nF6", 6),
-                        ("Packing Slip\nF7", 7),
-                        ("Print\nF8", 8),
-                        ("Map\nF10", 10),
-                        ("Deposit\nF11", 11),
-                        ("Email\nF12", 12),
+                        ("F1 Help", 1),
+                        ("F2 Search", 2),
+                        ("F3 Misc", 3),
+                        ("F4 Complete", 4),
+                        ("F5 Save", 5),
+                        ("F6 Void", 6),
+                        ("F7 Packing", 7),
+                        ("F8 Print", 8),
+                        ("F10 Map", 10),
+                        ("F11 Deposit", 11),
+                        ("F12 Email", 12),
                     ] {
                         let fill = if fkey_n == 4 {
                             theme.success
@@ -2117,12 +2931,13 @@ impl App {
                             theme.ink
                         };
                         let btn =
-                            egui::Button::new(egui::RichText::new(label).size(13.0).color(color))
+                            egui::Button::new(egui::RichText::new(label).size(14.5).color(color))
                                 .fill(fill)
-                                .min_size(egui::vec2(104.0, 34.0));
-                        if ui.add(btn).clicked() {
+                                .min_size(egui::vec2(92.0, 25.0));
+                        if ui.add_sized([92.0, 25.0], btn).clicked() {
                             match fkey_n {
                                 4 => complete_clicked = true,
+                                5 => rail_msg = Some("hold".into()),
                                 6 => void_clicked = true,
                                 2 => rail_msg = Some("search".into()),
                                 n => {
@@ -2144,7 +2959,9 @@ impl App {
             self.status_msg = Some((false, "Sale voided (cart cleared).".into()));
         }
         if let Some(msg) = rail_msg {
-            if msg == "search" {
+            if msg == "hold" {
+                self.park_hold();
+            } else if msg == "search" {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
             } else {
@@ -2178,7 +2995,7 @@ impl App {
         });
         let path = format!("/pos/inventory/products/{}", pr.id);
         match http_post(&base, &path, &body, Some(&token)) {
-            Ok((status, _v)) if status == 200 || status == 201 => {
+            Ok((status, v)) if status == 200 || status == 201 => {
                 let p = &mut self.products[di];
                 p.name = self.inv_edit_name.trim().to_string();
                 p.list_cents = parse_cents(&self.inv_edit_list);
@@ -2290,7 +3107,7 @@ impl App {
                             } else if row % 2 == 1 {
                                 ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                             }
-                            let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
+                            let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
                             let body =
                                 egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
                             col_text(ui, rect, 0.0, 100.0, &c.account, mono, theme.ink, false);
@@ -2606,7 +3423,7 @@ impl App {
                         } else if row % 2 == 1 {
                             ui.painter().rect_filled(rect, 0.0, theme.row_alt);
                         }
-                        let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
+                        let mono = egui::FontId::new(14.5, egui::FontFamily::Monospace);
                         let body =
                             egui::FontId::new(theme.font_body, egui::FontFamily::Proportional);
                         col_text(
