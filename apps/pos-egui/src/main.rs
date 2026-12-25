@@ -88,6 +88,108 @@ const CLEAN_THEME: Theme = Theme {
     font_heading: 22.0,
 };
 
+const EXPANSE_THEME: Theme = Theme {
+    name: "Expanse Ops",
+    nav_bg: egui::Color32::from_rgb(0x0a, 0x14, 0x24),
+    nav_bg_dark: egui::Color32::from_rgb(0x05, 0x0b, 0x16),
+    nav_muted: egui::Color32::from_rgb(0x6f, 0x8a, 0xa3),
+    nav_text_muted: egui::Color32::from_rgb(0xa9, 0xc6, 0xd8),
+    accent: egui::Color32::from_rgb(0xe8, 0x6a, 0x17),
+    accent_dark: egui::Color32::from_rgb(0xb8, 0x50, 0x0e),
+    success: egui::Color32::from_rgb(0x2e, 0xc4, 0x8a),
+    bg: egui::Color32::from_rgb(0x0d, 0x18, 0x2a),
+    panel: egui::Color32::from_rgb(0x14, 0x24, 0x3c),
+    border: egui::Color32::from_rgb(0x2a, 0x44, 0x63),
+    ink: egui::Color32::from_rgb(0xe6, 0xf2, 0xfa),
+    muted: egui::Color32::from_rgb(0x9d, 0xb8, 0xcc),
+    row_alt: egui::Color32::from_rgb(0x18, 0x2c, 0x48),
+    row_selected: egui::Color32::from_rgb(0x1f, 0x42, 0x66),
+    hover_bg: egui::Color32::from_rgb(0x1c, 0x36, 0x56),
+    active_bg: egui::Color32::from_rgb(0x24, 0x44, 0x6a),
+    selection_bg: egui::Color32::from_rgb(0x27, 0x52, 0x7d),
+    amber_bg: egui::Color32::from_rgb(0x3d, 0x2c, 0x10),
+    amber_text: egui::Color32::from_rgb(0xff, 0xc9, 0x7a),
+    error: egui::Color32::from_rgb(0xff, 0x7a, 0x7a),
+    on_accent: egui::Color32::WHITE,
+    radius: 4.0,
+    card_radius: 6.0,
+    spacing: 8.0,
+    font_body: 16.0,
+    font_small: 15.0,
+    font_heading: 22.0,
+};
+const LCARS_THEME: Theme = Theme {
+    name: "LCARS",
+    nav_bg: egui::Color32::from_rgb(0x00, 0x00, 0x00),
+    nav_bg_dark: egui::Color32::from_rgb(0x1a, 0x12, 0x2e),
+    nav_muted: egui::Color32::from_rgb(0x99, 0x99, 0xcc),
+    nav_text_muted: egui::Color32::from_rgb(0xcc, 0x99, 0xcc),
+    accent: egui::Color32::from_rgb(0xff, 0x99, 0x00),
+    accent_dark: egui::Color32::from_rgb(0xcc, 0x66, 0x66),
+    success: egui::Color32::from_rgb(0x99, 0xcc, 0x99),
+    bg: egui::Color32::BLACK,
+    panel: egui::Color32::from_rgb(0x11, 0x11, 0x22),
+    border: egui::Color32::from_rgb(0x66, 0x66, 0x99),
+    ink: egui::Color32::from_rgb(0xff, 0xcc, 0x99),
+    muted: egui::Color32::from_rgb(0x99, 0x99, 0xcc),
+    row_alt: egui::Color32::from_rgb(0x18, 0x18, 0x33),
+    row_selected: egui::Color32::from_rgb(0x33, 0x33, 0x66),
+    hover_bg: egui::Color32::from_rgb(0x22, 0x22, 0x44),
+    active_bg: egui::Color32::from_rgb(0x44, 0x33, 0x55),
+    selection_bg: egui::Color32::from_rgb(0x55, 0x44, 0x66),
+    amber_bg: egui::Color32::from_rgb(0x33, 0x22, 0x00),
+    amber_text: egui::Color32::from_rgb(0xff, 0xcc, 0x66),
+    error: egui::Color32::from_rgb(0xff, 0x66, 0x66),
+    on_accent: egui::Color32::BLACK,
+    radius: 14.0,
+    card_radius: 18.0,
+    spacing: 8.0,
+    font_body: 16.0,
+    font_small: 15.0,
+    font_heading: 22.0,
+};
+fn theme_by_name(n: &str) -> Theme {
+    match n.to_lowercase().as_str() {
+        "lcars" => LCARS_THEME,
+        "expanse" | "expanse ops" => EXPANSE_THEME,
+        _ => CLEAN_THEME,
+    }
+}
+fn load_theme() -> Theme {
+    let args: Vec<String> = std::env::args().collect();
+    for w in args.windows(2) {
+        if w[0] == "--theme" {
+            return theme_by_name(&w[1]);
+        }
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("theme = ")
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+        })
+        .map(|n| theme_by_name(&n))
+        .unwrap_or(CLEAN_THEME)
+}
+fn save_theme(name: &str) {
+    // Preserve other config lines (nav etc).
+    let path = config_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("theme ="))
+        .map(|l| l.to_string())
+        .collect();
+    lines.push(format!("theme = \"{name}\""));
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+}
+
 #[derive(Clone)]
 struct Product {
     id: String,
@@ -348,28 +450,67 @@ fn parse_milli(s: &str) -> i64 {
         None => (s.parse::<i64>().unwrap_or(0), 0),
     };
     let v = w * 1000 + f;
-    if neg { -v } else { v }
+    if neg {
+        -v
+    } else {
+        v
+    }
 }
 
 /// MCP stdio get_formula. Returns (code, oz, shots) strings exactly
 /// as reported (fractional shots preserved as text).
-fn mcp_get_formula(system: &str, code: &str) -> Result<Vec<(String, String, String)>, String> {
-    use std::io::{BufRead, BufReader, Write};
-    let var = if system.to_lowercase().contains("sansin") {
+/// Resolve MCP command: env > config file (colorx_mcp/sansin_mcp) >
+/// auto-discovered ColorX install. Sansin has no MCP/API yet (gap:
+/// Open Sansin Tint exposes no read-only search/formula endpoint;
+/// RP_SANSIN_MCP_CMD is the hook once it does).
+fn mcp_cmd(system: &str) -> Result<String, String> {
+    let sansin = system.to_lowercase().contains("sansin");
+    let var = if sansin {
         "RP_SANSIN_MCP_CMD"
     } else {
         "RP_COLORX_MCP_CMD"
     };
-    let cmd = std::env::var(var).map_err(|_| {
-        format!(
-            "{var} not set — configure the {} MCP command in Settings/env",
-            if var.contains("SANSIN") {
-                "Open Sansin Tint"
-            } else {
-                "ColorX"
+    if let Ok(v) = std::env::var(var) {
+        if !v.trim().is_empty() {
+            return Ok(v);
+        }
+    }
+    let key = if sansin {
+        "sansin_mcp = "
+    } else {
+        "colorx_mcp = "
+    };
+    if let Ok(t) = std::fs::read_to_string(config_path()) {
+        if let Some(v) = t.lines().find_map(|l| l.trim().strip_prefix(key)) {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                return Ok(v.to_string());
             }
-        )
-    })?;
+        }
+    }
+    if !sansin {
+        let home = std::env::var("HOME").unwrap_or_default();
+        for cand in [
+            format!("{home}/workspace/colorx7-rust/target/release/colorx-mcp"),
+            format!("{home}/.local/bin/colorx-mcp"),
+            "/usr/bin/colorx-mcp".to_string(),
+        ] {
+            if std::path::Path::new(&cand).exists() {
+                return Ok(cand);
+            }
+        }
+        return Err("ColorX MCP not found — install colorx-mcp or set RP_COLORX_MCP_CMD / colorx_mcp in config".into());
+    }
+    Err("Open Sansin Tint has no MCP/API yet (gap) — set RP_SANSIN_MCP_CMD once it ships one; Sansin 48 formulas not fetched".into())
+}
+fn mcp_get_formula(
+    system: &str,
+    code: &str,
+    product: &str,
+    can: &str,
+) -> Result<Vec<(String, String, String)>, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let cmd = mcp_cmd(system)?;
     let mut parts = cmd.split_whitespace();
     let prog = parts.next().ok_or("empty MCP command")?;
     let mut child = std::process::Command::new(prog)
@@ -404,7 +545,7 @@ fn mcp_get_formula(system: &str, code: &str) -> Result<Vec<(String, String, Stri
             &mut stdin,
             serde_json::json!({"jsonrpc":"2.0","id":1,
             "method":"initialize","params":{"protocolVersion":"2024-11-05",
-            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":"0.8.0"}}}),
+            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":"0.9.0"}}}),
         )?;
         send(
             &mut stdin,
@@ -415,7 +556,7 @@ fn mcp_get_formula(system: &str, code: &str) -> Result<Vec<(String, String, Stri
             &mut stdin,
             serde_json::json!({"jsonrpc":"2.0","id":2,
             "method":"tools/call","params":{"name":"get_formula",
-            "arguments":{"code":code,"color_code":code}}}),
+            "arguments":{"color":code,"code":code,"color_code":code,"product":product,"can":can}}}),
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
@@ -452,6 +593,38 @@ fn mcp_get_formula(system: &str, code: &str) -> Result<Vec<(String, String, Stri
 }
 
 fn parse_formula_colorants(v: &serde_json::Value) -> Option<Vec<(String, String, String)>> {
+    if let Some(arr) = v.get("lines").and_then(|x| x.as_array()) {
+        let out: Vec<_> = arr
+            .iter()
+            .filter_map(|c| {
+                let code = c.get("code")?.as_str()?.to_string();
+                // amount "0 x 2.5000" = oz x shots; fallback gallon_shots.
+                if let Some(amt) = c.get("amount").and_then(|a| a.as_str()) {
+                    let parts: Vec<&str> = amt.split('x').map(|x| x.trim()).collect();
+                    if parts.len() == 2 {
+                        let shots = parts[1].trim_end_matches('0').trim_end_matches('.');
+                        return Some((
+                            code,
+                            parts[0].to_string(),
+                            if shots.is_empty() {
+                                "0".into()
+                            } else {
+                                shots.to_string()
+                            },
+                        ));
+                    }
+                }
+                let shots = c
+                    .get("gallon_shots")
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "0".into());
+                Some((code, "0".into(), shots))
+            })
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
     if let Some(arr) = v.get("colorants").and_then(|x| x.as_array()) {
         let out: Vec<_> = arr
             .iter()
@@ -506,7 +679,11 @@ fn parse_cents(s: &str) -> i64 {
         None => (s.parse::<i64>().unwrap_or(0), 0),
     };
     let v = dollars * 100 + cents;
-    if neg { -v } else { v }
+    if neg {
+        -v
+    } else {
+        v
+    }
 }
 
 fn money(cents: i64) -> String {
@@ -1199,7 +1376,7 @@ impl App {
             colour_hits: Vec::new(),
             colour_ms: 0.0,
             nav_top: load_nav_top(),
-            theme: CLEAN_THEME,
+            theme: load_theme(),
             screenshot_out,
             frames: 0,
             started,
@@ -1289,10 +1466,14 @@ fn save_nav_top(top: bool) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(
-        &path,
-        format!("nav = \"{}\"\n", if top { "top" } else { "left" }),
-    );
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("nav ="))
+        .map(|l| l.to_string())
+        .collect();
+    lines.push(format!("nav = \"{}\"", if top { "top" } else { "left" }));
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
 }
 
 // ---------- embedded rp-edge checkout client (DB copy only) ----------
@@ -1959,14 +2140,15 @@ fn selftest_checkout() -> i32 {
                 " v=json.loads(line)\n",
                 " if v.get('id')==2:\n",
                 "  print(json.dumps({'jsonrpc':'2.0','id':2,'result':",
-                "{'structuredContent':{'colorants':[",
-                "{'code':'Y3','oz':'0','shots':'2.5'},",
-                "{'code':'S2','oz':'0','shots':'13'}]}}}),flush=True)\n"
+                "{'content':[{'type':'text','text':json.dumps({'color':'OC-130 Cloud White','base':'1X','lines':[",
+                "{'code':'Y3','name':'OXIDE YELLOW','gallon_shots':2.5,'amount':'0 x 2.5000'},",
+                "{'code':'S2','name':'GRAY','gallon_shots':13,'amount':'0 x 13.0000'}]})}]}}),flush=True)\n"
             ),
         )
         .expect("write fake mcp");
         std::env::set_var("RP_COLORX_MCP_CMD", format!("python3 {}", fake.display()));
-        let fetched = mcp_get_formula("Gennex", "OC-130").expect("fake MCP get_formula");
+        let fetched =
+            mcp_get_formula("Gennex", "OC-130", "F549", "gallon").expect("fake MCP get_formula");
         if fetched.len() != 2 || fetched[0].2 != "2.5" {
             eprintln!("SELFTEST FAIL mcp fetch {fetched:?}");
             return 1;
@@ -2007,10 +2189,7 @@ fn selftest_checkout() -> i32 {
         )
         .expect("statement preview");
         if status != 200 {
-            eprintln!(
-                "SELFTEST FAIL statement list: {}",
-                edge_error(status, &v)
-            );
+            eprintln!("SELFTEST FAIL statement list: {}", edge_error(status, &v));
             return 1;
         }
         eprintln!("SELFTEST slice6 MCP formula + snapshot + statement run/list ok");
@@ -2037,9 +2216,16 @@ fn style(ctx: &egui::Context, theme: Theme) {
     v.override_text_color = Some(theme.ink);
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme.border);
     v.widgets.inactive.bg_fill = theme.panel;
+    v.widgets.inactive.weak_bg_fill = theme.row_alt;
+    v.widgets.hovered.weak_bg_fill = theme.hover_bg;
+    v.widgets.active.weak_bg_fill = theme.active_bg;
     v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.border);
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, theme.ink);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xe8, 0xf2, 0xf4);
+    v.widgets.hovered.bg_fill = theme.hover_bg;
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme.ink);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme.ink);
+    v.widgets.open.bg_fill = theme.panel;
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, theme.ink);
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme.accent);
     v.widgets.active.bg_fill = theme.active_bg;
     v.selection.bg_fill = theme.selection_bg;
@@ -2053,7 +2239,8 @@ fn style(ctx: &egui::Context, theme: Theme) {
     ] {
         w.corner_radius = egui::CornerRadius::same(theme.radius as u8);
     }
-    ctx.set_visuals(v);
+    ctx.set_visuals_of(egui::Theme::Light, v.clone());
+    ctx.set_visuals_of(egui::Theme::Dark, v);
     let mut s = (*ctx.style_of(egui::Theme::Light)).clone();
     s.text_styles.insert(
         egui::TextStyle::Body,
@@ -2078,7 +2265,9 @@ fn style(ctx: &egui::Context, theme: Theme) {
     s.spacing.item_spacing = egui::vec2(theme.spacing, 5.0);
     s.spacing.button_padding = egui::vec2(12.0, 7.0);
     s.spacing.interact_size.y = 34.0;
-    ctx.set_style_of(egui::Theme::Light, s);
+    ctx.set_style_of(egui::Theme::Light, s.clone());
+    ctx.set_style_of(egui::Theme::Dark, s);
+    ctx.set_theme(egui::Theme::Light);
 }
 
 fn card<R>(theme: Theme, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -2383,7 +2572,7 @@ impl App {
                     .and_then(|i| self.customers.get(i))
                     .map(|c| format!("{} — {}", c.account, c.name))
                     .unwrap_or_else(|| "Walk-in customer".to_string());
-                ui.label(egui::RichText::new(who).color(theme.nav_bg).strong());
+                ui.label(egui::RichText::new(who).color(theme.accent).strong());
             });
         });
         ui.add_space(8.0);
@@ -2477,7 +2666,11 @@ impl App {
         let tender_cents = match self.tender_kind {
             0 => {
                 let c = parse_cents(&self.cash_text);
-                if c <= 0 { total } else { c }
+                if c <= 0 {
+                    total
+                } else {
+                    c
+                }
             }
             _ => total,
         };
@@ -2980,7 +3173,11 @@ impl App {
         let tender_cents = match self.tender_kind {
             0 => {
                 let c = parse_cents(&self.cash_text);
-                if c <= 0 { total } else { c }
+                if c <= 0 {
+                    total
+                } else {
+                    c
+                }
             }
             _ => total,
         };
@@ -3152,7 +3349,7 @@ impl App {
                                     ui.label(
                                         egui::RichText::new(format!("{title} ({})", rows.len()))
                                             .strong()
-                                            .color(theme.nav_bg),
+                                            .color(theme.accent),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -3238,7 +3435,20 @@ impl App {
         } else {
             String::new()
         };
-        match mcp_get_formula(&c.system, &c.code) {
+        let base_prod = self.products[self.cart[li].product].clone();
+        // ColorX product code = SKU family (F549-001 -> F549); can by size suffix.
+        let prod_code = base_prod
+            .sku
+            .split('-')
+            .next()
+            .unwrap_or("F549")
+            .to_string();
+        let can = if base_prod.sku.ends_with("-004") {
+            "quart"
+        } else {
+            "gallon"
+        };
+        match mcp_get_formula(&c.system, &c.code, &prod_code, can) {
             Ok(colorants) => {
                 let summary = colorants
                     .iter()
@@ -3501,7 +3711,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Scan / Search  (F2)")
                         .strong()
-                        .color(theme.nav_bg),
+                        .color(theme.accent),
                 );
                 ui.add_sized(
                     [ui.available_width() - 150.0, 36.0],
@@ -3733,7 +3943,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Return doc")
                         .strong()
-                        .color(theme.nav_bg),
+                        .color(theme.accent),
                 );
                 ui.add_sized(
                     [150.0, 36.0],
@@ -4037,7 +4247,7 @@ impl App {
                                     None => "Stock".to_string(),
                                 })
                                 .strong()
-                                .color(theme.nav_bg),
+                                .color(theme.accent),
                             );
                             ui.add_space(24.0);
                             for (label, val) in [
@@ -4124,7 +4334,7 @@ impl App {
                                         egui::RichText::new(money(total))
                                             .strong()
                                             .size(24.0)
-                                            .color(theme.nav_bg),
+                                            .color(theme.accent),
                                     );
                                 },
                             );
@@ -4182,7 +4392,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new("Sign in to complete sales")
                                     .strong()
-                                    .color(theme.nav_bg),
+                                    .color(theme.accent),
                             );
                             ui.add_sized(
                                 [ui.available_width(), 28.0],
@@ -4214,7 +4424,7 @@ impl App {
                             );
                         }
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Payment").strong().color(theme.nav_bg));
+                        ui.label(egui::RichText::new("Payment").strong().color(theme.accent));
                         ui.horizontal(|ui| {
                             for (i, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
                                 let btn =
@@ -4829,7 +5039,7 @@ impl App {
                     "Order lines  ·  Item | Description | Qty | UM | Unit Cost | Extension",
                 )
                 .strong()
-                .color(theme.nav_bg),
+                .color(theme.accent),
             );
             let mut total: i64 = 0;
             let mut remove: Option<usize> = None;
@@ -4894,7 +5104,7 @@ impl App {
             ui.label(
                 egui::RichText::new("Existing purchase orders")
                     .strong()
-                    .color(theme.nav_bg),
+                    .color(theme.accent),
             );
             if self.po_list.is_empty() {
                 ui.label(egui::RichText::new("Refresh POs in COPY MODE to list; Receive posts full remaining quantities.").color(theme.muted));
@@ -5078,7 +5288,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(400.0);
                 card(theme, ui, |ui| {
-                    ui.label(egui::RichText::new("Report").strong().color(theme.nav_bg));
+                    ui.label(egui::RichText::new("Report").strong().color(theme.accent));
                     for (i, (label, _)) in REPORTS.iter().enumerate() {
                         if ui.selectable_label(self.report_pick == i, *label).clicked() {
                             self.report_pick = i;
@@ -5097,7 +5307,7 @@ impl App {
                     );
                     ui.separator();
                     ui.label(egui::RichText::new("Statements / CCP").strong()
-                        .color(theme.nav_bg));
+                        .color(theme.accent));
                     ui.label(egui::RichText::new(
                         "Statement preview/run: Customers → Aging (edge /ar/statements). CCP: local export preview only — not submitted to BM, no credentials stored.")
                         .size(15.0).color(theme.muted));
@@ -5163,7 +5373,7 @@ impl App {
                         ui.label(
                             egui::RichText::new("Catalog summary (read-only local DB)")
                                 .strong()
-                                .color(theme.nav_bg),
+                                .color(theme.accent),
                         );
                         for v in &self.vendors {
                             let rows: Vec<&Product> =
@@ -5194,7 +5404,7 @@ impl App {
                         ui.label(
                             egui::RichText::new(&self.report_title)
                                 .strong()
-                                .color(theme.nav_bg),
+                                .color(theme.accent),
                         );
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -5271,7 +5481,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("Store")
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
@@ -5325,7 +5535,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("Tax & eco fees")
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     ui.label(format!(
@@ -5344,17 +5554,24 @@ impl App {
                 ui.add_space(10.0);
                 card(theme, ui, |ui| {
                     ui.label(egui::RichText::new("Payments & tint MCP")
-                        .strong().color(theme.nav_bg).size(17.0));
+                        .strong().color(theme.accent).size(17.0));
                     ui.label(egui::RichText::new(
                         "Integrated payments: NOT configured (stub). Card = standalone terminal, amount keyed there; Stripe/Moneris need Kiel's credentials + terminal test. No card data ever in POS (P2PE).")
                         .size(15.0).color(theme.muted));
                     ui.label(egui::RichText::new(format!(
-                        "ColorX MCP: {} · Sansin MCP: {}",
-                        std::env::var("RP_COLORX_MCP_CMD")
-                            .unwrap_or_else(|_| "not set (RP_COLORX_MCP_CMD)".into()),
-                        std::env::var("RP_SANSIN_MCP_CMD")
-                            .unwrap_or_else(|_| "not set (RP_SANSIN_MCP_CMD)".into())))
+                        "ColorX MCP: {}",
+                        mcp_cmd("Gennex").unwrap_or_else(|e| e)))
                         .size(15.0).color(theme.muted));
+                    ui.label(egui::RichText::new(format!(
+                        "Sansin MCP: {}",
+                        mcp_cmd("Sansin").unwrap_or_else(|e| e)))
+                        .size(15.0).color(theme.muted));
+                    if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
+                        self.status_msg = Some(match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
+                            Ok(c) => (false, format!("ColorX OC-130 OK: {}", c.iter().map(|(a,b,d)| format!("{a} {b}x{d}")).collect::<Vec<_>>().join(" + "))),
+                            Err(e) => (true, format!("ColorX test failed: {e}")),
+                        });
+                    }
                 });
             });
             ui.add_space(10.0);
@@ -5364,7 +5581,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("Appearance")
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     ui.horizontal(|ui| {
@@ -5378,10 +5595,16 @@ impl App {
                             save_nav_top(true);
                         }
                     });
-                    ui.label(format!(
-                        "Theme: {} (token-based; LCARS / Expanse later)",
-                        theme.name
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.label("Theme");
+                        for t in [CLEAN_THEME, EXPANSE_THEME, LCARS_THEME] {
+                            if ui.selectable_label(theme.name == t.name, t.name).clicked() {
+                                self.theme = t;
+                                save_theme(t.name);
+                                style(ui.ctx(), t);
+                            }
+                        }
+                    });
                     ui.label(format!(
                         "Fonts: body {} · small {} · heading {}",
                         theme.font_body, theme.font_small, theme.font_heading
@@ -5392,7 +5615,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("About")
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     ui.label(format!("Rust POS egui v{}", env!("CARGO_PKG_VERSION")));
@@ -5424,7 +5647,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("More sections")
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     ui.label(
@@ -5516,7 +5739,7 @@ impl App {
         );
         card(theme, ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
+                ui.label(egui::RichText::new("Search").strong().color(theme.accent));
                 let resp = ui.add_sized(
                     [420.0, 38.0],
                     egui::TextEdit::singleline(&mut self.cust_search)
@@ -5762,7 +5985,7 @@ impl App {
                         ui.label(
                             egui::RichText::new(format!("Customer {} — {}", c.account, c.name))
                                 .strong()
-                                .color(theme.nav_bg)
+                                .color(theme.accent)
                                 .size(17.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6012,7 +6235,7 @@ impl App {
         );
         card(theme, ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Search").strong().color(theme.nav_bg));
+                ui.label(egui::RichText::new("Search").strong().color(theme.accent));
                 let resp = ui.add_sized(
                     [330.0, 38.0],
                     egui::TextEdit::singleline(&mut self.inv_search)
@@ -6266,7 +6489,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(format!("Item {} — {}", pr.sku, pr.name))
                             .strong()
-                            .color(theme.nav_bg)
+                            .color(theme.accent)
                             .size(17.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6336,7 +6559,7 @@ impl App {
                                 egui::RichText::new(money(pr.cost_cents))
                                     .size(20.0)
                                     .strong()
-                                    .color(theme.nav_bg),
+                                    .color(theme.accent),
                             );
                             ui.label(
                                 egui::RichText::new("Standard Cost")
@@ -6372,7 +6595,7 @@ impl App {
                         ui.label(
                             egui::RichText::new("Price Levels")
                                 .strong()
-                                .color(theme.nav_bg),
+                                .color(theme.accent),
                         );
                         for (name, off) in PRICE_LEVELS {
                             ui.horizontal(|ui| {
@@ -6389,7 +6612,7 @@ impl App {
                     });
                     ui.add_space(48.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Costs").strong().color(theme.nav_bg));
+                        ui.label(egui::RichText::new("Costs").strong().color(theme.accent));
                         for (label, val) in [
                             ("Standard", money(pr.cost_cents)),
                             ("PO Cost", "—".to_string()),
@@ -6407,7 +6630,7 @@ impl App {
                         ui.label(
                             egui::RichText::new("Alternate Units Of Measure")
                                 .strong()
-                                .color(theme.nav_bg),
+                                .color(theme.accent),
                         );
                         ui.label(
                             egui::RichText::new("None loaded (pending inventory slice).")
@@ -6431,7 +6654,7 @@ impl App {
                 }
                 let can_edit = self.edge_base.is_some() && self.session.is_some();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Edit:").strong().color(theme.nav_bg));
+                    ui.label(egui::RichText::new("Edit:").strong().color(theme.accent));
                     ui.label("Name");
                     ui.add_enabled(
                         can_edit,
@@ -6518,6 +6741,33 @@ impl App {
     }
 }
 
+fn app_icon() -> egui::IconData {
+    // Navy rounded square + white ticket band, drawn procedurally so
+    // no binary asset / mode problem can recur.
+    let (w, h) = (64u32, 64u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) =
+                if (18..46).contains(&x) && (14..50).contains(&y) && !(30..36).contains(&y) {
+                    (255, 255, 255)
+                } else {
+                    (0x1b, 0x3a, 0x5c)
+                };
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    }
+}
+
 fn main() -> eframe::Result {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().collect();
@@ -6559,11 +6809,27 @@ fn main() -> eframe::Result {
             "--cust-detail" => {
                 cust_detail_arg = true;
             }
-            "--nav" => {
-                i += 1; // value read by load_nav_top
+            "--nav" | "--theme" => {
+                i += 1; // value read by load_nav_top / load_theme
             }
             "--selftest-checkout" => {
                 std::process::exit(selftest_checkout());
+            }
+            "--test-colorx" => {
+                match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
+                    Ok(c) => println!(
+                        "COLORX OC-130/F549 OK {}",
+                        c.iter()
+                            .map(|(a, b, d)| format!("{a} {b}x{d}"))
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    ),
+                    Err(e) => {
+                        eprintln!("COLORX FAIL {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
             }
             "--version" => {
                 println!("rust-pos-egui {}", env!("CARGO_PKG_VERSION"));
@@ -6596,14 +6862,15 @@ fn main() -> eframe::Result {
             .with_inner_size(size)
             .with_maximized(!size_given && screenshot_out.is_none())
             .with_min_inner_size([1024.0, 640.0])
-            .with_title(concat!("Rust POS — egui v", env!("CARGO_PKG_VERSION"))),
+            .with_title(concat!("Rust POS — egui v", env!("CARGO_PKG_VERSION")))
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
         "Rust POS — egui",
         options,
         Box::new(move |cc| {
-            style(&cc.egui_ctx, CLEAN_THEME);
+            style(&cc.egui_ctx, load_theme());
             Ok(Box::new(App::new(
                 db_path,
                 screen,
