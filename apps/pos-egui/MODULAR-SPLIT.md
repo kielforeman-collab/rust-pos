@@ -50,7 +50,7 @@ edge_client::*; use theme::*;` so no call site changed.
 2. ✅ `format` — pure helpers, zero state (slice 13; also gained
    report table/CSV helpers `cell_text`/`report_table`/`table_to_csv`).
 3. `mcp` — self-contained; only `config` + `format` deps. ✅ done slice 14 (519 lines).
-4. `model` — types every screen shares; do before screens.
+4. `model` — types every screen shares; do before screens. ✅ done slice 15 (Product/Colour/QueueRow/DailyWork/Customer/CartLine).
 5. `draft` (+ `render_doc_text`).
 6. `db_load` — read-only loaders.
 7. `selftest` — 1,300 lines out in one verbatim move.
