@@ -107,6 +107,7 @@ import type {
 import {
   TENDER_LABELS,
   addDecimals,
+  cmpDecimal,
   discountedPrice,
   fmtMoney,
   mulDecimals,
@@ -137,6 +138,7 @@ interface LineSnapshot {
   unit_price: string
   unit_cost: string
   discPct: string
+  discReason?: string
   sizeLabel?: string
   containerVolumeMl?: number | null
   tint?: TintInfo | null
@@ -162,6 +164,7 @@ function cartToSaleInput(
     requiredBy?: string
     shipTo?: ShipToAddress
     discountCardNumber?: string | null
+    priceOverrideApproverId?: string | null
   },
 ): SaleInput {
   return {
@@ -174,19 +177,27 @@ function cartToSaleInput(
         description: l.description,
         qty: l.qty,
         uom: l.uom,
-        // The discounted unit price is what gets priced (exact
-        // decimal math); the server stays authoritative for tax,
-        // eco fees and totals. list_unit_price/manual_discount_pct
-        // are the Wave 5 price-exception audit pair: the original
-        // unit price and the clerk's discount %, sent only when a
-        // manual discount was applied. This builder is shared by
-        // checkout, price preview, holds, quotes and layaways —
-        // only a completed sale records an exception, so carrying
-        // the audit fields on the others is harmless.
-        unit_price: cad(discountedPrice(l.unit_price, l.discPct)),
+        // Slice 22 parity with the egui till: a manual discount
+        // sends list in unit_price/list_unit_price, the exact
+        // discounted price as manual_unit_price (the final price
+        // — level/contract/promo/card do not stack on it), the
+        // discount % and the clerk's reason. Before slice 22 the
+        // discount was folded into unit_price and pricing could
+        // reduce it further; the exception now records
+        // original/edited/final + reason + approver identically
+        // on both tills. Shared by checkout, preview, holds,
+        // quotes and layaways — only a completed sale (or
+        // layaway payoff) records an exception.
+        unit_price: cad(l.unit_price),
         unit_cost: cad(l.unit_cost),
         list_unit_price: Number(l.discPct) > 0 ? cad(l.unit_price) : null,
         manual_discount_pct: Number(l.discPct) > 0 ? l.discPct : null,
+        manual_discount_reason:
+          Number(l.discPct) > 0 ? l.discReason?.trim() || null : null,
+        manual_unit_price:
+          Number(l.discPct) > 0
+            ? cad(discountedPrice(l.unit_price, l.discPct))
+            : null,
         // Item-prompt answers (#28) ride every SaleInput
         // this builder makes — checkout enforces required
         // prompts, holds/quotes carry the answers along.
@@ -219,6 +230,7 @@ function cartToSaleInput(
         ? opts.shipTo
         : null,
     discount_card_number: opts.discountCardNumber?.trim() || null,
+    price_override_approver_id: opts.priceOverrideApproverId ?? null,
   }
 }
 
@@ -362,6 +374,16 @@ export default function App() {
     label: string
   } | null>(null)
   const [pendingEntry, setPendingEntry] = useState<LineSnapshot | null>(null)
+  // Slice 22: manager who PIN-approved a below-cost manual
+  // discount; named on the sale so the edge can validate it
+  // against the override audit (15-minute window) and stamp
+  // the price exception. Cleared after checkout/layaway.
+  const [priceApproverId, setPriceApproverId] = useState<string | null>(null)
+  const [pendingCheckout, setPendingCheckout] = useState<{
+    tenders: TenderRow[]
+    signature?: SaleSignatureInput | null
+  } | null>(null)
+  const [pendingLayaway, setPendingLayaway] = useState(false)
   const [storeName, setStoreName] = useState('Rust POS')
   const [storeId, setStoreId] = useState<string | null>(null)
   // First-run store setup: the store row fetched after login, shown
@@ -587,12 +609,75 @@ export default function App() {
     setNotice(null)
   }
 
-  function saleInput(tenders: TenderRow[], signature?: SaleSignatureInput | null): SaleInput {
+  function saleInput(
+    tenders: TenderRow[],
+    signature?: SaleSignatureInput | null,
+    approverId?: string | null,
+  ): SaleInput {
     return cartToSaleInput(lines, tenders, customerId, poNumber, {
       priceLevelId, jobName, jobId, salespersonId, signature,
       fulfilmentMode: fulfilment, requiredBy, shipTo,
       discountCardNumber: appliedDiscountCard,
+      // Only checkout/layaway name the approver; holds/quotes/
+      // preview carry the reason but approval is re-verified
+      // when money moves (the audit window is 15 minutes).
+      priceOverrideApproverId: approverId ?? null,
     })
+  }
+
+  /** Slice 22: a manual discount needs a reason (egui parity).
+   * Returns the offending line, or null when all are labelled. */
+  function discountMissingReason(): CartLine | null {
+    return (
+      lines.find((l) => Number(l.discPct) > 0 && !l.discReason?.trim()) ??
+      null
+    )
+  }
+
+  /** Discounted lines priced below their entered cost. The edge
+   * checks max(entered, stored) cost and is authoritative;
+   * this only decides when to ask for the manager PIN first. */
+  function belowCostDiscountLines(): CartLine[] {
+    return lines.filter(
+      (l) =>
+        Number(l.discPct) > 0 &&
+        cmpDecimal(discountedPrice(l.unit_price, l.discPct), l.unit_cost) < 0,
+    )
+  }
+
+  /** Gate shared by checkout + layaway: reason required, and a
+   * below-cost manual discount needs PosPriceOverride or a
+   * PIN-verified approver. Returns true when the caller may
+   * proceed; false after setting the error / opening the PIN
+   * prompt (the pending action resumes on verify). */
+  function priceGate(pending: 'checkout' | 'layaway'): boolean {
+    const missing = discountMissingReason()
+    if (missing) {
+      setError(
+        `Discount on ${missing.description} needs a reason — type it under the line.`,
+      )
+      return false
+    }
+    const below = belowCostDiscountLines()
+    if (
+      below.length > 0 &&
+      !priceApproverId &&
+      !canPriceOverride(session?.user.role ?? '')
+    ) {
+      if (pending === 'checkout') {
+        // tenders/signature stashed by doCheckout before calling
+      } else {
+        setPendingLayaway(true)
+      }
+      setOverrideRequest({
+        reason: 'price_override',
+        label: `Manual discount prices ${below
+          .map((l) => l.description)
+          .join(', ')} below cost. A manager must verify the override with their PIN.`,
+      })
+      return false
+    }
+    return true
   }
 
   function addSnapshot(snapshot: LineSnapshot): { key: string; isNew: boolean } {
@@ -600,6 +685,7 @@ export default function App() {
       (l) =>
         l.product_id === snapshot.product_id &&
         l.discPct === snapshot.discPct &&
+        (l.discReason ?? '') === (snapshot.discReason ?? '') &&
         JSON.stringify(l.tint ?? null) === JSON.stringify(snapshot.tint ?? null) &&
         JSON.stringify(l.promptAnswers ?? []) ===
           JSON.stringify(snapshot.promptAnswers ?? []),
@@ -718,17 +804,32 @@ export default function App() {
     setEntry({ sku: '', description: '', qty: '1', unit_price: '', unit_cost: '' })
   }
 
-  async function doCheckout(tenders: TenderRow[], signature?: SaleSignatureInput | null) {
+  async function doCheckout(
+    tenders: TenderRow[],
+    signature?: SaleSignatureInput | null,
+    approverId?: string | null,
+  ) {
     if (lines.length === 0) return
     if (!tillId) {
       setError('Open a till before charging a sale.')
+      return
+    }
+    if (!approverId && !priceGate('checkout')) {
+      // Below-cost PIN prompt (or missing reason): stash the
+      // tenders so verify resumes this exact checkout.
+      if (belowCostDiscountLines().length > 0 && !discountMissingReason()) {
+        setPendingCheckout({ tenders, signature })
+      }
       return
     }
     setBusy(true)
     const linesSnapshot = [...lines]
     const tendersSnapshot = [...tenders]
     try {
-      const sale = await checkout(saleInput(tenders, signature))
+      const sale = await checkout(
+        saleInput(tenders, signature, approverId ?? priceApproverId),
+      )
+      setPriceApproverId(null)
       setLastSale(sale)
       setCompletedSales((prev) => [sale, ...prev])
       setLines([])
@@ -783,6 +884,13 @@ export default function App() {
 
   async function doParkHold() {
     if (lines.length === 0) return
+    const missing = discountMissingReason()
+    if (missing) {
+      setError(
+        `Discount on ${missing.description} needs a reason before parking the hold.`,
+      )
+      return
+    }
     try {
       const { hold_id } = await parkHold(saleInput([]))
       setLines([])
@@ -813,7 +921,25 @@ export default function App() {
           // unit price stands with no discount, as before.
           unit_price: l.list_unit_price?.amount ?? l.unit_price.amount,
           unit_cost: l.unit_cost.amount,
-          discPct: l.manual_discount_pct ?? '0',
+          // Slice 22: restore the reason too, and derive the %
+          // for a set-price hold (egui manual_unit_price with no
+          // reported %) so the line re-prices identically.
+          discPct:
+            l.manual_discount_pct ??
+            (l.manual_unit_price &&
+            Number(l.list_unit_price?.amount ?? l.unit_price.amount) > 0
+              ? String(
+                  Math.round(
+                    (1 -
+                      Number(l.manual_unit_price.amount) /
+                        Number(
+                          l.list_unit_price?.amount ?? l.unit_price.amount,
+                        )) *
+                      1000000,
+                  ) / 10000,
+                )
+              : '0'),
+          discReason: l.manual_discount_reason ?? '',
           tint: null,
           // Prompt answers ride the hold (#28): restored
           // lines are not re-prompted. Question text is
@@ -872,6 +998,13 @@ export default function App() {
 
   async function doQuote() {
     if (lines.length === 0) return
+    const missing = discountMissingReason()
+    if (missing) {
+      setError(
+        `Discount on ${missing.description} needs a reason before recording the quote.`,
+      )
+      return
+    }
     try {
       const { transaction_id } = await recordQuote(saleInput([]))
       say(`Quote recorded (${transaction_id.slice(0, 8)}). No inventory moved.`)
@@ -880,10 +1013,11 @@ export default function App() {
     }
   }
 
-  async function doLayaway() {
+  async function doLayaway(approverId?: string | null) {
     if (lines.length === 0 || !layawayDeposit) return
+    if (!approverId && !priceGate('layaway')) return
     try {
-      const sale = saleInput([])
+      const sale = saleInput([], null, approverId ?? priceApproverId)
       const { transaction_id } = await recordLayaway(sale, {
         kind: layawayKind,
         amount: cad(layawayDeposit),
@@ -894,6 +1028,7 @@ export default function App() {
       )
       setLines([])
       clearDiscountCard()
+      setPriceApproverId(null)
     } catch (e) {
       fail(e)
     }
@@ -1028,7 +1163,7 @@ export default function App() {
     })
   }
 
-  function applyOverride() {
+  function applyOverride(managerId: string) {
     if (!overrideRequest) return
     if (overrideRequest.reason === 'void') {
       const sale = lastSale ?? completedSales[0]
@@ -1045,17 +1180,30 @@ export default function App() {
       }
       return
     }
+    setPriceApproverId(managerId)
     if (pendingEntry) {
       addSnapshotWithPrompts(pendingEntry)
     }
     setPendingEntry(null)
     setOverrideRequest(null)
     say('Price override verified by manager.')
+    // Slice 22: resume the checkout/layaway the PIN gated,
+    // naming the verified approver on the sale.
+    if (pendingCheckout) {
+      const { tenders, signature } = pendingCheckout
+      setPendingCheckout(null)
+      void doCheckout(tenders, signature, managerId)
+    } else if (pendingLayaway) {
+      setPendingLayaway(false)
+      void doLayaway(managerId)
+    }
   }
 
   function cancelOverride() {
     setOverrideRequest(null)
     setPendingEntry(null)
+    setPendingCheckout(null)
+    setPendingLayaway(false)
   }
 
   async function doSwitchProvider(name: string) {
@@ -1490,6 +1638,7 @@ export default function App() {
                 preview={preview}
                 onQty={(key, qty) => setLines((prev) => prev.map((x) => (x.key === key ? { ...x, qty } : x)))}
                 onDisc={(key, pct) => setLines((prev) => prev.map((x) => (x.key === key ? { ...x, discPct: pct } : x)))}
+                onDiscReason={(key, reason) => setLines((prev) => prev.map((x) => (x.key === key ? { ...x, discReason: reason } : x)))}
                 onRemove={(key) => setLines((prev) => prev.filter((x) => x.key !== key))}
                 onTint={(line) => setTintTarget(line)}
                 onClearTint={(key) =>

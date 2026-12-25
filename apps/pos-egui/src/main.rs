@@ -39,6 +39,16 @@
 //! denominations $5/$10/$20/$50/$100 + Exact, and a customer
 //! balance/overdue callout from ar_ledger/ar_allocations
 //! (allocation-aware, read-only).
+//! Slice 22 v0.24.0 closes slice-21 gaps: F-key rail fully
+//! on-screen at 1366 (exact width budget, wider rail, grid/stock
+//! columns fit their allocation instead of pushing the rail off
+//! the right edge), Tauri + mobile send manual_discount_reason /
+//! manual_unit_price with below-cost approver parity, and
+//! migration 0046 verified upgrading a pre-0046 DB with data.
+//! Also integrated from parallel OpenCode worktrees (reviewed):
+//! price-level % editing (Settings > Pricing over
+//! POST /pricing/levels/{id}, matrix rule synced in the same
+//! transaction so pricing moves) and format.rs unit tests.
 //! Slice 19 v0.21.0 price import + labels + EDI honest GUI:
 //! Purchasing gains Price import (CSV load/preview old->new,
 //! apply in batches via POST /pos/inventory/import; pricing
@@ -520,6 +530,10 @@ struct App {
     hw_location: String,
     hw_lines: Vec<String>,
     price_level_lines: Vec<String>,
+    /// Editable `(id, label, percent text)` rows from
+    /// `GET /pricing/levels`; edited percent is converted to the
+    /// fraction string the edge expects on save.
+    price_level_edits: Vec<(String, String, String)>,
     pricing_rules: Vec<PricingRuleLite>,
     rule_sel: Option<usize>,
     rule_method: String,
@@ -1181,6 +1195,7 @@ impl App {
             hw_location: String::new(),
             hw_lines: Vec::new(),
             price_level_lines: Vec::new(),
+            price_level_edits: Vec::new(),
             pricing_rules: Vec::new(),
             rule_sel: None,
             rule_method: String::new(),
