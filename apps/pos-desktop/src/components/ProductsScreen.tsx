@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   getPriceLevels,
   importProducts,
-  inventoryBalances,
+  inventoryBalancesPage,
   listReorderPoints,
   searchProducts,
   setReorderPoint,
@@ -241,6 +241,11 @@ async function postProduct<T>(path: string, body: unknown): Promise<T> {
   return json as T
 }
 
+// First-page cache so reopening Inventory paints instantly
+// (sub-10 ms) while a fresh page loads behind it.
+const PAGE_SIZE = 100
+const firstPageCache = new Map<string, { rows: InventoryBalance[]; total: number; vendor_counts: { vendor: string; count: number }[] }>()
+
 export default function ProductsScreen({
   storeId,
   userRole,
@@ -260,7 +265,11 @@ export default function ProductsScreen({
   const canCheckout = hasAnyPermission(userRole, 'PosCheckout')
   const canPricing = hasAnyPermission(userRole, 'PricingManage')
   const canAdjust = hasAnyPermission(userRole, 'InventoryAdjust')
-  const [balances, setBalances] = useState<InventoryBalance[]>([])
+  const cachedFirstPage = storeId ? firstPageCache.get(storeId) : undefined
+  const [balances, setBalances] = useState<InventoryBalance[]>(cachedFirstPage?.rows ?? [])
+  const [total, setTotal] = useState(cachedFirstPage?.total ?? 0)
+  const [vendorCountRows, setVendorCountRows] = useState<{ vendor: string; count: number }[]>(cachedFirstPage?.vendor_counts ?? [])
+  const [loadingMore, setLoadingMore] = useState(false)
   const [levels, setLevels] = useState<PriceLevel[]>([])
   const [points, setPoints] = useState<ReorderPoint[]>([])
   const [loading, setLoading] = useState(false)
@@ -317,7 +326,7 @@ export default function ProductsScreen({
     setLoading(true)
     setError(null)
     const [bRes, lRes, pRes] = await Promise.allSettled([
-      canInventoryView ? inventoryBalances(storeId) : Promise.resolve(null),
+      canInventoryView ? inventoryBalancesPage({ storeId, q: q.trim() || undefined, vendor: vendor || undefined, limit: PAGE_SIZE, offset: 0 }) : Promise.resolve(null),
       canCheckout ? getPriceLevels() : Promise.resolve(null),
       canInventoryView ? listReorderPoints(storeId) : Promise.resolve(null),
     ])
@@ -332,8 +341,12 @@ export default function ProductsScreen({
       setLevels([])
     }
     if (bRes.status === 'fulfilled' && bRes.value) {
-      const b = bRes.value
+      const page = bRes.value
+      const b = page.rows
       setBalances(b)
+      setTotal(page.total)
+      setVendorCountRows(page.vendor_counts)
+      if (!q.trim() && !vendor) firstPageCache.set(storeId, page)
       setSelected((prev) => {
         if (!prev) return prev
         const fresh = b.find((x) => x.product_id === prev.product_id)
@@ -364,11 +377,32 @@ export default function ProductsScreen({
     }
     setSectionNotes(notes)
     setLoading(false)
-  }, [storeId, canInventoryView, canCheckout])
+  }, [storeId, canInventoryView, canCheckout, q, vendor])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    const h = setTimeout(() => void load(), q ? 150 : 0)
+    return () => clearTimeout(h)
+  }, [load, q])
+
+  async function loadMore() {
+    if (!storeId || loadingMore || balances.length >= total) return
+    setLoadingMore(true)
+    try {
+      const page = await inventoryBalancesPage({
+        storeId,
+        q: q.trim() || undefined,
+        vendor: vendor || undefined,
+        limit: PAGE_SIZE,
+        offset: balances.length,
+      })
+      setBalances((prev) => [...prev, ...page.rows])
+      setTotal(page.total)
+    } catch {
+      // Keep showing loaded rows; next scroll retries.
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   // Debounced product search.
   useEffect(() => {
@@ -660,10 +694,7 @@ export default function ProductsScreen({
   // source_metadata.Vendor (Benjamin Moore / Bennett / Pintar /
   // Sansin). Counts come from the loaded balances, so the dropdown
   // always matches what filtering will show.
-  const vendorOf = (b: InventoryBalance) =>
-    b.source_metadata?.Vendor?.trim() || 'No vendor'
-  const vendorCounts = new Map<string, number>()
-  for (const b of balances) vendorCounts.set(vendorOf(b), (vendorCounts.get(vendorOf(b)) ?? 0) + 1)
+  const vendorCounts = new Map(vendorCountRows.map((r) => [r.vendor, r.count]))
   const VENDOR_ORDER = ['Benjamin Moore', 'Bennett', 'Pintar', 'Sansin']
   const vendorOptions = [...vendorCounts.keys()].sort((a, b) => {
     const ia = VENDOR_ORDER.indexOf(a)
@@ -671,23 +702,9 @@ export default function ProductsScreen({
     if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
     return a.localeCompare(b)
   })
-  const needle = q.trim().toLowerCase()
-  const vendorFiltered = vendor ? balances.filter((b) => vendorOf(b) === vendor) : balances
-  const filtered = needle
-    ? vendorFiltered.filter(
-        (b) =>
-          b.sku.toLowerCase().includes(needle) ||
-          b.name.toLowerCase().includes(needle) ||
-          (b.upc && b.upc.toLowerCase().includes(needle)) ||
-          (b.category && b.category.toLowerCase().includes(needle)) ||
-          (b.line_code && b.line_code.toLowerCase().includes(needle)) ||
-          (b.color_name && b.color_name.toLowerCase().includes(needle)) ||
-          (b.source_metadata &&
-            Object.values(b.source_metadata).some(
-              (v) => typeof v === 'string' && v.toLowerCase().includes(needle),
-            )),
-      )
-    : vendorFiltered
+  const allVendorTotal = vendorCountRows.reduce((sum, r) => sum + r.count, 0)
+  // Rows arrive already filtered/paged from the server.
+  const filtered = balances
   const readyRows = importPreview ? importPreview.rows.filter((r) => !r.problem) : []
   const skippedRows = importPreview ? importPreview.rows.filter((r) => r.problem) : []
   const sourceFields = selected ? metadataEntries(selected.source_metadata) : []
@@ -812,7 +829,7 @@ export default function ProductsScreen({
             aria-label="Filter by vendor"
             onChange={(e) => setVendor(e.target.value)}
           >
-            <option value="">All vendors ({balances.length})</option>
+            <option value="">All vendors ({allVendorTotal})</option>
             {vendorOptions.map((v) => (
               <option key={v} value={v}>
                 {v} ({vendorCounts.get(v)})
@@ -1172,7 +1189,7 @@ export default function ProductsScreen({
 
       <div className="screen-split">
         <div className="screen-panel">
-          <h3>Inventory — {filtered.length} product{filtered.length === 1 ? '' : 's'}</h3>
+          <h3>Inventory — {total} product{total === 1 ? '' : 's'}{balances.length < total ? ` (showing ${balances.length})` : ''}</h3>
           {loading && balances.length === 0 ? (
             <p className="screen-empty">Loading…</p>
           ) : filtered.length === 0 ? (
@@ -1182,7 +1199,13 @@ export default function ProductsScreen({
                 : 'Balances unavailable for your role — use product search above.'}
             </p>
           ) : (
-            <div className="screen-scroll-pane">
+            <div
+              className="screen-scroll-pane"
+              onScroll={(e) => {
+                const el = e.currentTarget
+                if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) void loadMore()
+              }}
+            >
               <table className="screen-table screen-table-clickable">
                 <thead>
                   <tr>
