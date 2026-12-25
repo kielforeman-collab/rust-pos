@@ -1971,6 +1971,260 @@ pub(crate) fn selftest_checkout() -> i32 {
         }
         eprintln!("SELFTEST slice18 suggested+minmax+vendors+cycle-count ok");
     }
+
+    // Slice 19: price import + labels + EDI. Pure checks first,
+    // then a disposable-DB edge round-trip (import repricing with
+    // avg_cost preserved, 850 stage local-only, CSV 810 intake,
+    // documents/three-way/transport, catalog parse).
+    {
+        use crate::screens::price_ops::{
+            build_import_preview, expand_home_path, label_queue_zpl, parse_csv_text,
+            parse_price_cents, url_encode, LabelQueueRow,
+        };
+        let csv = parse_csv_text("a,\"b, c\",\"d\"\"e\"\r\n1,2,3\n").expect("csv19");
+        if csv.len() != 2 || csv[0][1] != "b, c" || csv[0][2] != "d\"e" {
+            eprintln!("SELFTEST FAIL slice19 csv parse: {csv:?}");
+            return 1;
+        }
+        if parse_price_cents("$1,234.565") != Ok(Some(123457))
+            || parse_price_cents("") != Ok(None)
+            || !parse_price_cents("-1").is_err()
+            || !parse_price_cents("K7931X-001").is_err()
+        {
+            eprintln!("SELFTEST FAIL slice19 price parse");
+            return 1;
+        }
+        if expand_home_path("~/x.csv", "/home/demo") != "/home/demo/x.csv"
+            || url_encode("Benjamin Moore") != "Benjamin%20Moore"
+        {
+            eprintln!("SELFTEST FAIL slice19 path/url helpers");
+            return 1;
+        }
+        let catalog = vec![
+            ("A-1".to_string(), "Alpha".to_string(), 1000, 500),
+            ("B-1".to_string(), "Beta".to_string(), 2000, 900),
+        ];
+        let preview = build_import_preview(
+            "SKU,Product Name,List Price,Dealer,UPC\n\
+             A-1,Alpha,11.00,5.50,111\n\
+             B-1,Beta,20.00,9.00,222\n\
+             C-1,Gamma,3.00,1.00,\n\
+             C-1,Gamma again,3.00,1.00,\n\
+             D-1,,x,1.00,\n",
+            &catalog,
+        )
+        .expect("preview19");
+        let statuses: Vec<&str> = preview.iter().map(|r| r.status.as_str()).collect();
+        if statuses != ["update", "unchanged", "new", "duplicate", "error"]
+            || preview[0].old_list_cents != Some(1000)
+            || preview[0].new_list_cents != Some(1100)
+            || preview[0].new_cost_cents != Some(550)
+        {
+            eprintln!("SELFTEST FAIL slice19 preview classify: {statuses:?}");
+            return 1;
+        }
+        let queue = vec![
+            LabelQueueRow {
+                sku: "A-1".into(),
+                name: "Bad ^XA Name ~x".into(),
+                upc: "012345678905".into(),
+                list_cents: 10499,
+                copies: "2".into(),
+            },
+            LabelQueueRow {
+                sku: "B-1".into(),
+                name: "Beta".into(),
+                upc: String::new(),
+                list_cents: 2000,
+                copies: "1".into(),
+            },
+        ];
+        let zpl = label_queue_zpl(&queue).expect("zpl19");
+        // Framing: exactly one ^XA..^XZ per tag; user ^/~ stripped
+        // so the hostile name cannot inject a fourth label.
+        if zpl.matches("^XA").count() != 3
+            || zpl.matches("^XZ").count() != 3
+            || !zpl.contains("$104.99")
+            || !zpl.contains("^FD012345678905^FS")
+            || !zpl.contains("^FDB-1^FS")
+            || zpl.contains("Bad ^XA")
+        {
+            eprintln!("SELFTEST FAIL slice19 zpl framing/strip:\n{zpl}");
+            return 1;
+        }
+        if queue[1].barcode().1 != "SKU (no UPC on item)" {
+            eprintln!("SELFTEST FAIL slice19 barcode source label");
+            return 1;
+        }
+
+        // Edge round-trip on the disposable DB.
+        let (status, v) = http_post(
+            &base,
+            "/pos/inventory/import",
+            &serde_json::json!({"refresh_type_uom": false, "rows": [
+                {"row": 2, "sku": "SELFTEST-1", "name": "Selftest Gallon",
+                 "list_price": "110.00", "net_price": "55.00"},
+                {"row": 3, "sku": "SELFTEST-2", "name": "Selftest Quart",
+                 "list_price": "40.00", "net_price": "18.00", "size": "004"},
+                {"row": 4, "sku": "SELFTEST-2", "name": "dup",
+                 "list_price": "40.00", "net_price": "18.00"}
+            ]}),
+            Some(&token),
+        )
+        .expect("import19");
+        if status != 200
+            || v["created"].as_u64() != Some(1)
+            || v["updated"].as_u64() != Some(1)
+            || v["failed"].as_u64() != Some(1)
+        {
+            eprintln!("SELFTEST FAIL slice19 import: {}", edge_error(status, &v));
+            return 1;
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 19");
+            let (list, std_cost, avg): (String, String, String) = conn
+                .query_row(
+                    "SELECT list_price, standard_cost, avg_cost FROM products WHERE sku='SELFTEST-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("read repriced");
+            // avg_cost preserved at the seeded 50, NOT moved to 55.
+            if parse_cents(&list) != 11000
+                || parse_cents(&std_cost) != 5500
+                || parse_cents(&avg) != 5000
+            {
+                eprintln!(
+                    "SELFTEST FAIL slice19 avg preserved: list={list} std={std_cost} avg={avg}"
+                );
+                return 1;
+            }
+            let avg2: String = conn
+                .query_row(
+                    "SELECT avg_cost FROM products WHERE sku='SELFTEST-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read created");
+            if parse_cents(&avg2) != 1800 {
+                eprintln!("SELFTEST FAIL slice19 create seeds avg=net: {avg2}");
+                return 1;
+            }
+        }
+        let (status, po) = http_post(
+            &base,
+            "/purchasing/orders",
+            &serde_json::json!({"vendor_id": "Selftest Vendor 19", "lines": [
+                {"product_id": product_id, "qty": "2", "uom": "gal", "unit_cost": "55.00"}
+            ]}),
+            Some(&token),
+        )
+        .expect("po19");
+        let po_id = po["id"].as_str().unwrap_or("").to_string();
+        let po_number = po["po_number"].as_str().unwrap_or("").to_string();
+        if (status != 200 && status != 201) || po_id.is_empty() || po_number.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice19 PO create: {}",
+                edge_error(status, &po)
+            );
+            return 1;
+        }
+        let (status, sent) = http_post(
+            &base,
+            &format!("/edi/purchase-orders/{po_id}/send"),
+            &serde_json::json!({"out_dir": null}),
+            Some(&token),
+        )
+        .expect("edi send19");
+        if status != 200
+            || !sent["written_to"].is_null()
+            || !sent["x12_850"].as_str().unwrap_or("").contains(&po_number)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice19 850 stage: {}",
+                edge_error(status, &sent)
+            );
+            return 1;
+        }
+        let intake_csv = format!(
+            "doc_type,doc_number,po_number,date,line_no,vendor_sku,qty,uom,unit_price\n\
+             810,INV-19,{po_number},2026-12-25,1,SELFTEST-1,2,GAL,55.00\n"
+        );
+        let (status, intake) = http_post(
+            &base,
+            "/edi/intake",
+            &serde_json::json!({"doc_type": "csv", "raw_text": intake_csv,
+                "vendor_id": "Selftest Vendor 19", "related_po_id": po_id}),
+            Some(&token),
+        )
+        .expect("edi intake19");
+        if status != 200 || intake["parsed"].as_bool() != Some(true) {
+            eprintln!(
+                "SELFTEST FAIL slice19 intake: {}",
+                edge_error(status, &intake)
+            );
+            return 1;
+        }
+        let (status, docs) = http_get(
+            &base,
+            &format!("/edi/documents?po_id={po_id}"),
+            Some(&token),
+        )
+        .expect("edi docs19");
+        if status != 200 || docs.as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+            eprintln!(
+                "SELFTEST FAIL slice19 documents: {}",
+                edge_error(status, &docs)
+            );
+            return 1;
+        }
+        let (status, match_report) = http_get(
+            &base,
+            &format!("/edi/three-way-match?po_id={po_id}"),
+            Some(&token),
+        )
+        .expect("edi match19");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL slice19 three-way: {}",
+                edge_error(status, &match_report)
+            );
+            return 1;
+        }
+        let (status, transport) = http_get(
+            &base,
+            &format!(
+                "/edi/transport?vendor_id={}",
+                url_encode("Selftest Vendor 19")
+            ),
+            Some(&token),
+        )
+        .expect("edi transport19");
+        if status != 200 || !transport.is_array() {
+            eprintln!(
+                "SELFTEST FAIL slice19 transport: {}",
+                edge_error(status, &transport)
+            );
+            return 1;
+        }
+        let (status, catalog) = http_post(
+            &base,
+            "/edi/catalog/import",
+            &serde_json::json!({"vendor_id": "Selftest Vendor 19",
+                "csv_text": "vendor_sku,description,cost,list_price,uom,barcode\nSELFTEST-1,Selftest Gallon,55.00,110.00,GAL,\nBAD,,x,1.00,EA,\n"}),
+            Some(&token),
+        )
+        .expect("edi catalog19");
+        if status != 200 || catalog["imported"].as_u64() != Some(1) {
+            eprintln!(
+                "SELFTEST FAIL slice19 catalog: {}",
+                edge_error(status, &catalog)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice19 price-import+labels+edi ok");
+    }
+
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
