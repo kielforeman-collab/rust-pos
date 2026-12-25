@@ -683,6 +683,10 @@ pub struct ImportedProductUpdate<'a> {
 /// reclassifying. `merged_into`/`merged_at` are also left alone:
 /// a re-import must never un-merge a merged-away product.
 /// `None` optional fields leave stored values untouched.
+/// `avg_cost` is deliberately NOT updated (slice 19): it is the
+/// historical weighted-average cost from receiving, so a price-list
+/// re-import must not overwrite it with the new standard cost.
+/// Only creation seeds avg_cost = NET.
 pub async fn update_imported_product(
     pool: &AnyPool,
     update: ImportedProductUpdate<'_>,
@@ -693,12 +697,11 @@ pub async fn update_imported_product(
         .transpose()
         .map_err(|e| DbError::InvalidData(format!("source_metadata_json: {e}")))?;
     sqlx::query(
-        "UPDATE products SET name = $1, manufacturer_code = $2, list_price = $3, standard_cost = $4, avg_cost = $5, msrp = COALESCE($6, msrp), map = COALESCE($7, map), container_volume_ml = COALESCE($8, container_volume_ml), upc = COALESCE($9, upc), category = COALESCE($10, category), line_code = COALESCE($11, line_code), color_name = COALESCE($12, color_name), size_code = COALESCE($13, size_code), source_metadata_json = COALESCE($14, source_metadata_json) WHERE org_id = $15 AND sku = $16",
+        "UPDATE products SET name = $1, manufacturer_code = $2, list_price = $3, standard_cost = $4, msrp = COALESCE($5, msrp), map = COALESCE($6, map), container_volume_ml = COALESCE($7, container_volume_ml), upc = COALESCE($8, upc), category = COALESCE($9, category), line_code = COALESCE($10, line_code), color_name = COALESCE($11, color_name), size_code = COALESCE($12, size_code), source_metadata_json = COALESCE($13, source_metadata_json) WHERE org_id = $14 AND sku = $15",
     )
     .bind(update.name)
     .bind(update.manufacturer_code)
     .bind(dec_str(update.list_price))
-    .bind(dec_str(update.standard_cost))
     .bind(dec_str(update.standard_cost))
     .bind(opt_dec_str(update.msrp))
     .bind(opt_dec_str(update.map))

@@ -13,6 +13,18 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 19 v0.21.0 price import + labels + EDI honest GUI:
+//! Purchasing gains Price import (CSV load/preview old->new,
+//! apply in batches via POST /pos/inventory/import; pricing
+//! rules/special pricing untouched, blank fields never clear,
+//! avg_cost preserved on re-import, type/UOM opt-in), Labels
+//! (queue, shelf-tag ZPL via rp-hw, save to Downloads or send
+//! to ZPL host:port — bytes accepted is not proof of print),
+//! and EDI (850 stage/intake/documents/3-way/832 review/
+//! catalog/transport over /edi/*). EDI transport is the
+//! LocalSftpStandIn file drop ONLY — no vendor delivery;
+//! 832 mark-applied reprices nothing; BM Retailer Gateway is
+//! portal-only; 850 out / 810 back, no 846 — all labelled.
 //! Slice 18 v0.20.0 inventory/purchasing depth: suggested orders
 //! (min/max + velocity, editable qty, add-to-lines or create PO),
 //! min/max levels, vendor records CRUD, cycle/physical counts
@@ -341,6 +353,24 @@ struct App {
     count_pick: Option<usize>,
     count_lines: Vec<String>,
     count_confirm: bool,
+    // slice 19: price import / labels / EDI
+    imp_path: String,
+    imp_refresh_type_uom: bool,
+    imp_rows: Vec<crate::screens::price_ops::ImportPreviewRow>,
+    imp_result_lines: Vec<String>,
+    label_search: String,
+    label_queue: Vec<crate::screens::price_ops::LabelQueueRow>,
+    label_host: String,
+    label_port: String,
+    edi_vendor: String,
+    edi_out_dir: String,
+    edi_doc_type: usize,
+    edi_intake_path: String,
+    edi_intake_text: String,
+    edi_price_app_id: String,
+    edi_reviewed_by: String,
+    edi_catalog_path: String,
+    edi_lines: Vec<String>,
     // inventory stock filter: 0 all, 1 on hand, 2 zero, 3 negative, 4 no UPC, 5 no cost
     inv_stock_filter: usize,
     // reports
@@ -814,6 +844,23 @@ impl App {
             count_pick: None,
             count_lines: Vec::new(),
             count_confirm: false,
+            imp_path: String::new(),
+            imp_refresh_type_uom: false,
+            imp_rows: Vec::new(),
+            imp_result_lines: Vec::new(),
+            label_search: String::new(),
+            label_queue: Vec::new(),
+            label_host: String::new(),
+            label_port: String::new(),
+            edi_vendor: String::new(),
+            edi_out_dir: String::new(),
+            edi_doc_type: 0,
+            edi_intake_path: String::new(),
+            edi_intake_text: String::new(),
+            edi_price_app_id: String::new(),
+            edi_reviewed_by: String::new(),
+            edi_catalog_path: String::new(),
+            edi_lines: Vec::new(),
             inv_stock_filter: 0,
             report_pick: 0,
             report_from: String::new(),
@@ -1068,6 +1115,15 @@ impl App {
         }
         if args.iter().any(|a| a == "--demo-count") {
             app.demo_count_rows();
+        }
+        if args.iter().any(|a| a == "--demo-price-import") {
+            app.demo_price_import_rows();
+        }
+        if args.iter().any(|a| a == "--demo-labels") {
+            app.demo_labels_rows();
+        }
+        if args.iter().any(|a| a == "--demo-edi") {
+            app.demo_edi_rows();
         }
         if args.iter().any(|a| a == "--demo-settings") {
             app.demo_settings_rows();
@@ -1444,11 +1500,27 @@ fn main() -> eframe::Result {
             "--demo-doc" => {
                 i += 1; // value read by App::new
             }
-            "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
-            | "--demo-help" | "--demo-layaway-pay" | "--demo-settings" | "--demo-firstrun"
-            | "--demo-reports" | "--demo-closeout" | "--demo-inventory" | "--demo-receive"
-            | "--demo-colour" | "--demo-crm-note" | "--demo-contacts" | "--demo-ccp"
-            | "--demo-suggested" | "--demo-count" => {}
+            "--demo-void"
+            | "--demo-split"
+            | "--demo-deposit"
+            | "--demo-override"
+            | "--demo-help"
+            | "--demo-layaway-pay"
+            | "--demo-settings"
+            | "--demo-firstrun"
+            | "--demo-reports"
+            | "--demo-closeout"
+            | "--demo-inventory"
+            | "--demo-receive"
+            | "--demo-colour"
+            | "--demo-crm-note"
+            | "--demo-contacts"
+            | "--demo-ccp"
+            | "--demo-suggested"
+            | "--demo-count"
+            | "--demo-price-import"
+            | "--demo-labels"
+            | "--demo-edi" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new
             }

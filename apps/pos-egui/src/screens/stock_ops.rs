@@ -12,7 +12,17 @@ use crate::*;
 impl App {
     pub(crate) fn purchasing_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (i, label) in ["Orders", "Suggested orders", "Vendors"].iter().enumerate() {
+            for (i, label) in [
+                "Orders",
+                "Suggested orders",
+                "Vendors",
+                "Price import",
+                "Labels",
+                "EDI",
+            ]
+            .iter()
+            .enumerate()
+            {
                 if ui
                     .selectable_label(self.po_tab == i, egui::RichText::new(*label).size(16.0))
                     .clicked()

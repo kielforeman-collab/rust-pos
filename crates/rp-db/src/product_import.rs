@@ -748,11 +748,12 @@ pub async fn update_single_product(
         return Err(DbError::InvalidData("UOM is empty".to_string()));
     }
     sqlx::query(
-        "UPDATE products SET name = $1, list_price = $2, standard_cost = $3, avg_cost = $4, msrp = $5, map = $6, upc = $7, category = $8, base_uom = $9, is_active = $10 WHERE id = $11 AND org_id = $12",
+        // avg_cost preserved (slice 19): historical weighted average,
+        // not rewritten when standard cost is edited/re-imported.
+        "UPDATE products SET name = $1, list_price = $2, standard_cost = $3, msrp = $4, map = $5, upc = $6, category = $7, base_uom = $8, is_active = $9 WHERE id = $10 AND org_id = $11",
     )
     .bind(&name)
     .bind(dec_str(update.list_price))
-    .bind(dec_str(update.standard_cost))
     .bind(dec_str(update.standard_cost))
     .bind(opt_dec_str(update.msrp))
     .bind(opt_dec_str(update.map))

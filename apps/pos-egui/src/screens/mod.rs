@@ -7,6 +7,7 @@ pub(crate) mod customers;
 pub(crate) mod daily_work;
 pub(crate) mod inventory;
 pub(crate) mod modals;
+pub(crate) mod price_ops;
 pub(crate) mod purchasing;
 pub(crate) mod reports;
 pub(crate) mod settings;

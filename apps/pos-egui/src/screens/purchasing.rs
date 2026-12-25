@@ -24,6 +24,18 @@ impl App {
             self.vendors_screen(ui);
             return;
         }
+        if self.po_tab == 3 {
+            self.price_import_screen(ui);
+            return;
+        }
+        if self.po_tab == 4 {
+            self.labels_screen(ui);
+            return;
+        }
+        if self.po_tab == 5 {
+            self.edi_screen(ui);
+            return;
+        }
         card(theme, ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {

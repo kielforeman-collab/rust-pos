@@ -112,7 +112,9 @@ async fn import_creates_then_updates_on_reimport() {
     let regal = products.iter().find(|p| p.sku == "F40301-001").unwrap();
     assert_eq!(regal.list_price, dec("60.00"));
     assert_eq!(regal.standard_cost, dec("59.00"));
-    assert_eq!(regal.avg_cost, dec("59.00"));
+    // avg_cost preserved on re-import (slice 19): seeded at first NET 57.74,
+    // not overwritten by the repriced standard cost 59.00.
+    assert_eq!(regal.avg_cost, dec("57.74"));
     assert_eq!(regal.manufacturer_code.as_deref(), Some("BMC"));
     assert_eq!(regal.name, "REGAL SELECT HB SG-WHITE");
 }
@@ -789,7 +791,9 @@ async fn update_single_product_edits_fields_and_clears_blanks() {
     assert_eq!(updated.name, "Handy Brush 2in — pro");
     assert_eq!(updated.list_price, dec("13.99"));
     assert_eq!(updated.standard_cost, dec("5.80"));
-    assert_eq!(updated.avg_cost, dec("5.80"));
+    // avg_cost preserved on edit (slice 19): created at 5.40, standard
+    // cost moved to 5.80 but the historical average does not follow.
+    assert_eq!(updated.avg_cost, dec("5.40"));
     assert_eq!(updated.msrp, None);
     assert_eq!(updated.map, Some(dec("11.99")));
     assert_eq!(updated.upc.as_deref(), Some("098765432109"));
