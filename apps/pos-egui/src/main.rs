@@ -4,9 +4,12 @@
 //! Contacts/Special Pricing/Email History from the real tables
 //! (crm_activities / pricing_rules / email_sent_log), and a unified
 //! colour search in the Till search field (local colour index,
-//! sub-5 ms target; slice 6 wires ColorX/Sansin MCP stdio
-//! get_formula fetch + tint_formulas snapshot history, honest
-//! failure when no MCP command is configured). Slice 6 also:
+//! sub-5 ms target; slice 6 wires ColorX MCP stdio
+//! get_formula fetch + tint_formulas snapshot history; slice 8
+//! wires Open Sansin Tint tint-mcp (long-lived stdio child,
+//! search_colours merged into the index with full identity,
+//! get_formula at 48 shots/fl oz). Honest failure when no MCP
+//! command is configured). Slice 6 also:
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
@@ -238,6 +241,9 @@ struct Colour {
     base: String,
     shots_per_fl_oz: i64, // 0 = unknown system, labelled as such
     search_text: String,
+    // Sansin identity (interior, product, family) from tint-mcp
+    // search_colours; identity is the whole tuple, never name alone.
+    sansin: Option<(bool, String, String)>,
 }
 
 #[derive(Clone)]
@@ -418,6 +424,9 @@ struct App {
     colour_query_cached: String,
     colour_hits: Vec<usize>,
     colour_ms: f64,
+    sansin_mcp: Option<SansinMcp>,
+    sansin_mcp_failed: bool,
+    sansin_queried: Vec<String>,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -460,9 +469,7 @@ fn parse_milli(s: &str) -> i64 {
 /// MCP stdio get_formula. Returns (code, oz, shots) strings exactly
 /// as reported (fractional shots preserved as text).
 /// Resolve MCP command: env > config file (colorx_mcp/sansin_mcp) >
-/// auto-discovered ColorX install. Sansin has no MCP/API yet (gap:
-/// Open Sansin Tint exposes no read-only search/formula endpoint;
-/// RP_SANSIN_MCP_CMD is the hook once it does).
+/// auto-discovered install (ColorX colorx-mcp / Sansin tint-mcp).
 fn mcp_cmd(system: &str) -> Result<String, String> {
     let sansin = system.to_lowercase().contains("sansin");
     let var = if sansin {
@@ -488,27 +495,295 @@ fn mcp_cmd(system: &str) -> Result<String, String> {
             }
         }
     }
-    if !sansin {
-        let home = std::env::var("HOME").unwrap_or_default();
-        for cand in [
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cands: Vec<String> = if sansin {
+        vec![
+            format!("{home}/workspace/open-sansin-tint/target/release/tint-mcp"),
+            format!("{home}/workspace/tint-mcp"),
+            format!("{home}/.local/bin/tint-mcp"),
+            "/usr/bin/tint-mcp".to_string(),
+        ]
+    } else {
+        vec![
             format!("{home}/workspace/colorx7-rust/target/release/colorx-mcp"),
             format!("{home}/.local/bin/colorx-mcp"),
             "/usr/bin/colorx-mcp".to_string(),
-        ] {
-            if std::path::Path::new(&cand).exists() {
-                return Ok(cand);
+        ]
+    };
+    for cand in cands {
+        if std::path::Path::new(&cand).exists() {
+            return Ok(cand);
+        }
+    }
+    if sansin {
+        Err("Sansin tint-mcp not found — install Open Sansin Tint tint-mcp or set RP_SANSIN_MCP_CMD / sansin_mcp in config".into())
+    } else {
+        Err("ColorX MCP not found — install colorx-mcp or set RP_COLORX_MCP_CMD / colorx_mcp in config".into())
+    }
+}
+/// One-shot MCP tools/call over stdio (spawn per selection, never
+/// per keystroke). Returns structuredContent; isError -> Err(text).
+fn mcp_call(system: &str, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let cmd = mcp_cmd(system)?;
+    let mut parts = cmd.split_whitespace();
+    let prog = parts.next().ok_or("empty MCP command")?;
+    let mut child = std::process::Command::new(prog)
+        .args(parts)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("MCP spawn {prog}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("MCP stdin")?;
+    let stdout = child.stdout.take().ok_or("MCP stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
-        return Err("ColorX MCP not found — install colorx-mcp or set RP_COLORX_MCP_CMD / colorx_mcp in config".into());
-    }
-    Err("Open Sansin Tint has no MCP/API yet (gap) — set RP_SANSIN_MCP_CMD once it ships one; Sansin 48 formulas not fetched".into())
+    });
+    let send = |stdin: &mut std::process::ChildStdin, v: serde_json::Value| -> Result<(), String> {
+        writeln!(stdin, "{v}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("MCP write: {e}"))
+    };
+    let result = (|| {
+        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":1,
+            "method":"initialize","params":{"protocolVersion":"2024-11-05",
+            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}))?;
+        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":2,
+            "method":"tools/call","params":{"name":tool,"arguments":args}}))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("MCP {tool} timed out (3s)"));
+            }
+            let line = rx.recv_timeout(left).map_err(|_| "MCP closed / timed out".to_string())?;
+            let v: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v["id"].as_i64() != Some(2) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!("MCP error: {err}"));
+            }
+            if v["result"]["isError"].as_bool() == Some(true) {
+                let text = v["result"]["content"][0]["text"].as_str().unwrap_or("MCP tool error");
+                return Err(text.to_string());
+            }
+            if !v["result"]["structuredContent"].is_null() {
+                return Ok(v["result"]["structuredContent"].clone());
+            }
+            if let Some(text) = v["result"]["content"][0]["text"].as_str() {
+                return Ok(serde_json::from_str(text).unwrap_or(serde_json::json!({"text": text})));
+            }
+            return Ok(v["result"].clone());
+        }
+    })();
+    let _ = child.kill();
+    result
 }
+
+/// Sansin size code for a POS can label. Stored formulas only —
+/// quart has no Sansin stored size (0=8oz, 0.25=litre, 1=gal, 5=5gal),
+/// so it errors honestly instead of silently using the litre formula.
+fn sansin_size_oz(can: &str) -> Result<f64, String> {
+    match can {
+        "gallon" => Ok(1.0),
+        "5gallon" => Ok(5.0),
+        "8oz" => Ok(0.0),
+        "litre" => Ok(0.25),
+        other => Err(format!(
+            "Sansin has no stored {other} formula size (8oz/litre/gallon/5gallon only) — pick the colour in Open Sansin Tint for exact scaling"
+        )),
+    }
+}
+
+fn sansin_formula_lines(payload: &serde_json::Value) -> Result<Vec<(String, String, String)>, String> {
+    if payload["shots_per_fl_oz"].as_i64() != Some(48) {
+        return Err(format!(
+            "Sansin MCP payload shots_per_fl_oz={} (expected 48) — refusing, no conversion",
+            payload["shots_per_fl_oz"]
+        ));
+    }
+    parse_formula_colorants(payload)
+        .ok_or_else(|| format!("Sansin MCP formula had no lines: {payload}"))
+}
+
+/// Sansin get_formula for an exact identity tuple (48 shots/fl oz).
+fn sansin_get_formula_identity(
+    interior: bool,
+    product: &str,
+    family: &str,
+    code: &str,
+    colour: &str,
+    can: &str,
+) -> Result<Vec<(String, String, String)>, String> {
+    let size_oz = sansin_size_oz(can)?;
+    let payload = mcp_call(
+        "Sansin",
+        "get_formula",
+        serde_json::json!({"interior": interior, "product": product,
+            "family": family, "code": code, "colour": colour,
+            "size_oz": size_oz, "tint_system": "Sansin", "shots_per_fl_oz": 48}),
+    )?;
+    sansin_formula_lines(&payload)
+}
+
+/// Long-lived Sansin tint-mcp child (spawn once, search per settled
+/// query — never spawn per keystroke). Read-only, no listener.
+struct SansinMcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<String>,
+    next_id: i64,
+}
+impl SansinMcp {
+    fn spawn() -> Result<Self, String> {
+        use std::io::{BufRead, BufReader, Write};
+        let cmd = mcp_cmd("Sansin")?;
+        let mut parts = cmd.split_whitespace();
+        let prog = parts.next().ok_or("empty MCP command")?.to_string();
+        let mut child = std::process::Command::new(&prog)
+            .args(parts)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("MCP spawn {prog}: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("MCP stdin")?;
+        let stdout = child.stdout.take().ok_or("MCP stdout")?;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,
+            "method":"initialize","params":{"protocolVersion":"2024-11-05",
+            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}))
+            .and_then(|_| writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("MCP write: {e}"))?;
+        Ok(Self { child, stdin, rx, next_id: 2 })
+    }
+    fn call(&mut self, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        use std::io::Write;
+        let id = self.next_id;
+        self.next_id += 1;
+        writeln!(self.stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":id,
+            "method":"tools/call","params":{"name":tool,"arguments":args}}))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("MCP write: {e}"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("Sansin MCP {tool} timed out (2s)"));
+            }
+            let line = self.rx.recv_timeout(left).map_err(|_| "Sansin MCP closed / timed out".to_string())?;
+            let v: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v["id"].as_i64() != Some(id) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!("MCP error: {err}"));
+            }
+            if v["result"]["isError"].as_bool() == Some(true) {
+                let text = v["result"]["content"][0]["text"].as_str().unwrap_or("MCP tool error");
+                return Err(text.to_string());
+            }
+            if !v["result"]["structuredContent"].is_null() {
+                return Ok(v["result"]["structuredContent"].clone());
+            }
+            return Ok(v["result"].clone());
+        }
+    }
+}
+impl Drop for SansinMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
 fn mcp_get_formula(
     system: &str,
     code: &str,
     product: &str,
     can: &str,
 ) -> Result<Vec<(String, String, String)>, String> {
+    if system.to_lowercase().contains("sansin") {
+        // No identity tuple here: search, require a single exact-code
+        // identity (never auto-pick among products/families).
+        let payload = mcp_call(
+            "Sansin",
+            "search_colours",
+            serde_json::json!({"query": code, "limit": 25}),
+        )?;
+        let hits: Vec<&serde_json::Value> = payload["results"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|h| {
+                        h["code"].as_str().map(|c| c.eq_ignore_ascii_case(code)).unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hit = match hits.len() {
+            0 => return Err(format!("no Sansin colour with code {code} in tint-mcp")),
+            1 => hits[0],
+            _ => {
+                let list = hits
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} {} {} {}",
+                            if h["interior"].as_bool() == Some(true) { "Interior" } else { "Exterior" },
+                            h["product"].as_str().unwrap_or(""),
+                            h["family"].as_str().unwrap_or(""),
+                            h["colour"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!(
+                    "Sansin code {code} has {} identities ({list}) — search by name in the Till and pick the exact product/family row",
+                    hits.len()
+                ));
+            }
+        };
+        return sansin_get_formula_identity(
+            hit["interior"].as_bool().unwrap_or(false),
+            hit["product"].as_str().unwrap_or(""),
+            hit["family"].as_str().unwrap_or(""),
+            hit["code"].as_str().unwrap_or(code),
+            hit["colour"].as_str().unwrap_or(""),
+            can,
+        );
+    }
     use std::io::{BufRead, BufReader, Write};
     let cmd = mcp_cmd(system)?;
     let mut parts = cmd.split_whitespace();
@@ -598,6 +873,13 @@ fn parse_formula_colorants(v: &serde_json::Value) -> Option<Vec<(String, String,
             .iter()
             .filter_map(|c| {
                 let code = c.get("code")?.as_str()?.to_string();
+                // Sansin lines: ounces + shots (48/fl oz) exact strings.
+                if let (Some(oz), Some(sh)) = (
+                    c.get("ounces").and_then(|x| x.as_str()),
+                    c.get("shots").and_then(|x| x.as_str()),
+                ) {
+                    return Some((code, oz.to_string(), sh.to_string()));
+                }
                 // amount "0 x 2.5000" = oz x shots; fallback gallon_shots.
                 if let Some(amt) = c.get("amount").and_then(|a| a.as_str()) {
                     let parts: Vec<&str> = amt.split('x').map(|x| x.trim()).collect();
@@ -1048,6 +1330,7 @@ fn load_colours(path: &str) -> Vec<Colour> {
                         base,
                         shots_per_fl_oz: shots,
                         search_text,
+                        sansin: None,
                     },
                     &mut out,
                 );
@@ -1079,6 +1362,7 @@ fn load_colours(path: &str) -> Vec<Colour> {
                         base: String::new(),
                         shots_per_fl_oz: shots,
                         search_text,
+                        sansin: None,
                     },
                     &mut out,
                 );
@@ -1375,6 +1659,9 @@ impl App {
             colour_query_cached: String::new(),
             colour_hits: Vec::new(),
             colour_ms: 0.0,
+            sansin_mcp: None,
+            sansin_mcp_failed: false,
+            sansin_queried: Vec::new(),
             nav_top: load_nav_top(),
             theme: load_theme(),
             screenshot_out,
@@ -2152,6 +2439,49 @@ fn selftest_checkout() -> i32 {
         if fetched.len() != 2 || fetched[0].2 != "2.5" {
             eprintln!("SELFTEST FAIL mcp fetch {fetched:?}");
             return 1;
+        }
+        // Slice 8: fake Sansin tint-mcp (search_colours identity +
+        // get_formula ounces/shots at 48; quart refused, not scaled).
+        {
+            let fake_s = db.with_extension("fake-sansin-mcp.py");
+            std::fs::write(
+                &fake_s,
+                concat!(
+                    "import sys,json\n",
+                    "for line in sys.stdin:\n",
+                    " v=json.loads(line)\n",
+                    " if v.get('method')=='tools/call':\n",
+                    "  name=v['params']['name']; args=v['params']['arguments']\n",
+                    "  if name=='search_colours':\n",
+                    "   payload={'results':[{'tint_system':'Sansin','shots_per_fl_oz':48,'interior':False,'product':'ENS','family':'SOLID HIDE','base':'WHITE BASE','code':'2003','colour':'CLOUD WHITE','sizes_oz':[0,0.25,1,5],'source':'imported'}]}\n",
+                    "  else:\n",
+                    "   assert args['shots_per_fl_oz']==48 and args['size_oz']==1, args\n",
+                    "   payload={'tint_system':'Sansin','shots_per_fl_oz':48,'code':'2003','colour':'CLOUD WHITE','lines':[{'code':'LTW','ounces':'2','shots':'13.5','total_shots':'109.5'}]}\n",
+                    "  print(json.dumps({'jsonrpc':'2.0','id':v['id'],'result':{'content':[{'type':'text','text':json.dumps(payload)}],'structuredContent':payload,'isError':False}}),flush=True)\n"
+                ),
+            )
+            .expect("write fake sansin mcp");
+            std::env::set_var("RP_SANSIN_MCP_CMD", format!("python3 {}", fake_s.display()));
+            let fetched = sansin_get_formula_identity(
+                false, "ENS", "SOLID HIDE", "2003", "CLOUD WHITE", "gallon",
+            )
+            .expect("fake sansin get_formula");
+            if fetched != vec![("LTW".to_string(), "2".to_string(), "13.5".to_string())] {
+                eprintln!("SELFTEST FAIL sansin fetch {fetched:?}");
+                return 1;
+            }
+            // Ambiguous/identity-less path resolves single exact code.
+            let fetched2 = mcp_get_formula("Sansin", "2003", "", "gallon")
+                .expect("fake sansin search+fetch");
+            if fetched2 != fetched {
+                eprintln!("SELFTEST FAIL sansin search+fetch {fetched2:?}");
+                return 1;
+            }
+            if sansin_get_formula_identity(false, "ENS", "SOLID HIDE", "2003", "CLOUD WHITE", "quart").is_ok() {
+                eprintln!("SELFTEST FAIL sansin quart must refuse (no stored size)");
+                return 1;
+            }
+            eprintln!("SELFTEST slice8 sansin MCP identity+48+quart-refused ok");
         }
         // Seed colorants so snapshot validates (Gennex 32).
         let conn = rusqlite::Connection::open(&db).expect("open db slice6");
@@ -3445,10 +3775,20 @@ impl App {
             .to_string();
         let can = if base_prod.sku.ends_with("-004") {
             "quart"
+        } else if base_prod.sku.ends_with("-005") {
+            "5gallon"
+        } else if base_prod.sku.ends_with("-008") {
+            "8oz"
         } else {
             "gallon"
         };
-        match mcp_get_formula(&c.system, &c.code, &prod_code, can) {
+        let fetched = match &c.sansin {
+            Some((interior, product, family)) => {
+                sansin_get_formula_identity(*interior, product, family, &c.code, &c.name, can)
+            }
+            None => mcp_get_formula(&c.system, &c.code, &prod_code, can),
+        };
+        match fetched {
             Ok(colorants) => {
                 let summary = colorants
                     .iter()
@@ -3546,12 +3886,83 @@ impl App {
             return;
         }
         self.colour_query_cached = q.clone();
-        let t = Instant::now();
         if q.len() < 2 {
             self.colour_hits.clear();
             self.colour_ms = 0.0;
             return;
         }
+        // Merge Sansin identities from tint-mcp (long-lived child,
+        // one search per distinct settled query, cached). Failure
+        // is silent here — Settings shows the MCP status; local
+        // index still answers.
+        if !self.sansin_mcp_failed && !self.sansin_queried.iter().any(|x| x == &q) {
+            self.sansin_queried.push(q.clone());
+            if self.sansin_mcp.is_none() {
+                match SansinMcp::spawn() {
+                    Ok(m) => self.sansin_mcp = Some(m),
+                    Err(_) => self.sansin_mcp_failed = true,
+                }
+            }
+            if let Some(m) = &mut self.sansin_mcp {
+                match m.call(
+                    "search_colours",
+                    serde_json::json!({"query": q, "limit": 25}),
+                ) {
+                    Ok(payload) => {
+                        if let Some(results) = payload["results"].as_array() {
+                            for h in results {
+                                let interior = h["interior"].as_bool().unwrap_or(false);
+                                let product = h["product"].as_str().unwrap_or("").to_string();
+                                let family = h["family"].as_str().unwrap_or("").to_string();
+                                let code = h["code"].as_str().unwrap_or("").to_string();
+                                let name = h["colour"].as_str().unwrap_or("").to_string();
+                                if code.is_empty() || name.is_empty() {
+                                    continue;
+                                }
+                                // Drop identity-less local Sansin rows for
+                                // the same code+name (catalog placeholders).
+                                self.colours.retain(|x| {
+                                    !(x.sansin.is_none()
+                                        && x.system.to_lowercase().contains("sansin")
+                                        && x.code.eq_ignore_ascii_case(&code)
+                                        && x.name.eq_ignore_ascii_case(&name))
+                                });
+                                let exists = self.colours.iter().any(|x| {
+                                    x.sansin.as_ref().map(|(i, pr, fa)| {
+                                        *i == interior && *pr == product && *fa == family
+                                    }).unwrap_or(false)
+                                        && x.code.eq_ignore_ascii_case(&code)
+                                        && x.name.eq_ignore_ascii_case(&name)
+                                });
+                                if !exists {
+                                    let side = if interior { "Interior" } else { "Exterior" };
+                                    let collection = format!("{side} · {product} · {family}");
+                                    let search_text = format!(
+                                        "{code} {name} Sansin {collection}"
+                                    ).to_lowercase();
+                                    self.colours.push(Colour {
+                                        system: "Sansin".into(),
+                                        code,
+                                        name,
+                                        collection,
+                                        rgb_hex: String::new(),
+                                        base: h["base"].as_str().unwrap_or("").to_string(),
+                                        shots_per_fl_oz: 48,
+                                        search_text,
+                                        sansin: Some((interior, product, family)),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.sansin_mcp = None;
+                        self.sansin_mcp_failed = true;
+                    }
+                }
+            }
+        }
+        let t = Instant::now();
         let prefer_sansin = self
             .selected_line
             .and_then(|i| self.cart.get(i))
@@ -3583,7 +3994,7 @@ impl App {
             })
             .collect();
         scored.sort();
-        self.colour_hits = scored.into_iter().take(4).map(|(_, i)| i).collect();
+        self.colour_hits = scored.into_iter().take(6).map(|(_, i)| i).collect();
         self.colour_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
@@ -5566,6 +5977,16 @@ impl App {
                         "Sansin MCP: {}",
                         mcp_cmd("Sansin").unwrap_or_else(|e| e)))
                         .size(15.0).color(theme.muted));
+                    if ui.button("Test Sansin: 2003 CLOUD WHITE gallon").clicked() {
+                        self.status_msg = Some(match mcp_call("Sansin", "search_colours",
+                            serde_json::json!({"query": "Cloud Wh", "limit": 5})) {
+                            Ok(p) => {
+                                let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
+                                (false, format!("Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"))
+                            }
+                            Err(e) => (true, format!("Sansin test failed: {e}")),
+                        });
+                    }
                     if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
                         self.status_msg = Some(match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
                             Ok(c) => (false, format!("ColorX OC-130 OK: {}", c.iter().map(|(a,b,d)| format!("{a} {b}x{d}")).collect::<Vec<_>>().join(" + "))),
@@ -6814,6 +7235,40 @@ fn main() -> eframe::Result {
             }
             "--selftest-checkout" => {
                 std::process::exit(selftest_checkout());
+            }
+            "--test-sansin" => {
+                // Real tint-mcp: search Cloud Wh, fetch first identity gallon.
+                let run = (|| -> Result<String, String> {
+                    let p = mcp_call("Sansin", "search_colours",
+                        serde_json::json!({"query": "Cloud Wh", "limit": 25}))?;
+                    let hits = p["results"].as_array().cloned().unwrap_or_default();
+                    let h = hits.first().ok_or("no Sansin Cloud White hits")?;
+                    let lines = sansin_get_formula_identity(
+                        h["interior"].as_bool().unwrap_or(false),
+                        h["product"].as_str().unwrap_or(""),
+                        h["family"].as_str().unwrap_or(""),
+                        h["code"].as_str().unwrap_or(""),
+                        h["colour"].as_str().unwrap_or(""),
+                        "gallon",
+                    )?;
+                    Ok(format!(
+                        "{} identities, first {} {} {} {} gallon: {}",
+                        hits.len(),
+                        h["product"].as_str().unwrap_or(""),
+                        h["family"].as_str().unwrap_or(""),
+                        h["code"].as_str().unwrap_or(""),
+                        h["colour"].as_str().unwrap_or(""),
+                        lines.iter().map(|(a, b, d)| format!("{a} {b}x{d}")).collect::<Vec<_>>().join(" + ")
+                    ))
+                })();
+                match run {
+                    Ok(msg) => println!("SANSIN OK {msg}"),
+                    Err(e) => {
+                        eprintln!("SANSIN FAIL {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
             }
             "--test-colorx" => {
                 match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
