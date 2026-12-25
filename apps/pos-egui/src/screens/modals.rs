@@ -524,7 +524,9 @@ impl App {
                         "F4 Complete sale · F5 Save (hold) · F6 Void ticket",
                         "F7 Packing slip · F8 Print invoice · F12 Email invoice",
                         "F11 Deposit — layaway deposit on the current ticket",
-                        "F3 Misc and F10 Map are not wired yet.",
+                        "F3 Misc — miscellaneous line (description, qty, unit price) on the MISC item",
+                        "F10 Map — customer / ship-to / job addresses, copy or open in maps",
+                        "Order Type Sale/Quote/Hold routes Complete (F4). Salesperson defaults to the cashier.",
                     ] {
                         ui.label(line);
                     }
@@ -556,6 +558,238 @@ impl App {
                 });
             if !open {
                 self.help_open = false;
+            }
+        }
+    }
+}
+
+impl App {
+    /// Slice 20 modals: F3 Misc + F10 Map.
+    pub(crate) fn slice20_modals(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
+        if self.misc_open {
+            let mut add = false;
+            let mut cancel = false;
+            let misc_sku = self.misc_product().map(|i| self.products[i].sku.clone());
+            egui::Window::new("F3 Misc — miscellaneous line")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    match &misc_sku {
+                        Some(sku) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Adds a line on the {sku} item with your description and price. The entered price is the list price: the price-level discount and store tax (GST+PST) apply exactly as for any other line, and the edge total is final. Stock decrements on {sku}."
+                                ))
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No MISC item in the catalog. Create an item with SKU MISC in Inventory first — F3 lines ride on it so tax, pricing, and the invoice stay honest.",
+                                )
+                                .size(15.0)
+                                .color(theme.error)
+                                .strong(),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Description (prints on invoice)").size(15.0).color(theme.muted));
+                    ui.add_sized(
+                        [460.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.misc_desc)
+                            .hint_text("e.g. Delivery charge, colour match fee"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Quantity").size(15.0).color(theme.muted));
+                            ui.add_sized(
+                                [110.0, 34.0],
+                                egui::TextEdit::singleline(&mut self.misc_qty),
+                            );
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Unit price $ (list)").size(15.0).color(theme.muted));
+                            ui.add_sized(
+                                [140.0, 34.0],
+                                egui::TextEdit::singleline(&mut self.misc_price)
+                                    .hint_text("0.00"),
+                            );
+                        });
+                        let qty: i64 = self.misc_qty.trim().parse().unwrap_or(0);
+                        let cents = parse_cents(&self.misc_price);
+                        if qty > 0 && cents > 0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Extension {} before level discount + tax",
+                                    money(qty * cents)
+                                ))
+                                .size(15.0)
+                                .color(theme.success)
+                                .strong(),
+                            );
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let can = misc_sku.is_some();
+                        if ui
+                            .add_enabled(
+                                can,
+                                egui::Button::new(
+                                    egui::RichText::new("Add misc line").color(theme.on_accent),
+                                )
+                                .fill(if can { theme.success } else { theme.muted })
+                                .min_size(egui::vec2(210.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            add = true;
+                        }
+                        if ui
+                            .add_sized([210.0, 38.0], egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            if add {
+                self.add_misc_line();
+            } else if cancel {
+                self.misc_open = false;
+            }
+        }
+
+        if self.map_open {
+            let mut close = false;
+            let mut copy: Option<String> = None;
+            let mut open_maps: Option<String> = None;
+            // (heading, address) rows from real records only.
+            let mut rows: Vec<(String, String)> = Vec::new();
+            let cust = self
+                .till_customer
+                .and_then(|i| self.customers.get(i))
+                .cloned();
+            if let Some(c) = &cust {
+                let billing =
+                    join_address(&[&c.address, &c.address2, &c.city, &c.province, &c.postal]);
+                rows.push((format!("Customer — {} ({})", c.name, c.account), billing));
+                let ship = join_address(&[
+                    &c.ship_name,
+                    &c.ship_address,
+                    &c.ship_address2,
+                    &c.ship_city,
+                    &c.ship_province,
+                    &c.ship_postal,
+                ]);
+                if !ship.is_empty() || !c.ship_instructions.trim().is_empty() {
+                    let mut text = ship;
+                    if !c.ship_phone.trim().is_empty() {
+                        text = format!("{text} · {}", c.ship_phone.trim());
+                    }
+                    if !c.ship_instructions.trim().is_empty() {
+                        text = format!("{text} · {}", c.ship_instructions.trim());
+                    }
+                    rows.push(("Saved ship-to".to_string(), text));
+                }
+                for (label, addr) in &self.map_job_rows {
+                    rows.push((format!("Job {label}"), addr.clone()));
+                }
+            }
+            egui::Window::new("F10 Map — addresses")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(560.0);
+                    if cust.is_none() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No customer attached — attach one on the Till (search the customer name) and F10 shows their billing, ship-to, and job addresses.",
+                            )
+                            .size(15.0)
+                            .color(theme.muted),
+                        );
+                    } else {
+                        if !self.job_name.trim().is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Job / Ship To on this ticket: {}",
+                                    self.job_name.trim()
+                                ))
+                                .size(15.0)
+                                .strong(),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        for (heading, addr) in &rows {
+                            ui.label(
+                                egui::RichText::new(heading)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme.accent),
+                            );
+                            if addr.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No address on file — add one on the customer/job record.",
+                                    )
+                                    .size(15.0)
+                                    .color(theme.muted),
+                                );
+                            } else {
+                                ui.label(egui::RichText::new(addr).size(15.0));
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy address").clicked() {
+                                        copy = Some(addr.clone());
+                                    }
+                                    if ui.button("Open in maps").clicked() {
+                                        open_maps = Some(addr.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Close"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            if let Some(addr) = copy {
+                ctx.copy_text(addr.clone());
+                self.status_msg = Some((false, format!("Address copied: {addr}")));
+            }
+            if let Some(addr) = open_maps {
+                let url = format!(
+                    "https://www.google.com/maps/search/?api=1&query={}",
+                    crate::screens::price_ops::url_encode(&addr)
+                );
+                match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                    Ok(_) => {
+                        self.status_msg = Some((false, format!("Opening maps for: {addr}")));
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((
+                            true,
+                            format!("Could not open maps ({e}) — copy the address instead."),
+                        ));
+                    }
+                }
+            }
+            if close {
+                self.map_open = false;
             }
         }
     }

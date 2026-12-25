@@ -12,6 +12,11 @@ pub(crate) struct DraftLine {
     pub(crate) sku: String,
     pub(crate) qty: i64,
     pub(crate) note: Option<String>,
+    /// Slice 20 F3 Misc line: entered description + unit price.
+    #[serde(default)]
+    pub(crate) misc_desc: Option<String>,
+    #[serde(default)]
+    pub(crate) misc_unit_cents: Option<i64>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -26,6 +31,11 @@ pub(crate) struct DraftTicket {
     pub(crate) po_number: String,
     pub(crate) tender_kind: usize,
     pub(crate) cash_text: String,
+    /// Slice 20: salesperson pick + order type survive a crash.
+    #[serde(default)]
+    pub(crate) salesperson_id: Option<String>,
+    #[serde(default)]
+    pub(crate) order_type: usize,
 }
 
 pub(crate) fn draft_path() -> std::path::PathBuf {

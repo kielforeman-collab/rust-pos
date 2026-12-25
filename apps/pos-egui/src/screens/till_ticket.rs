@@ -43,14 +43,17 @@ impl App {
                 rp_edge::SaleLineInput {
                     product_id: pr.id.parse().unwrap_or_default(),
                     sku: pr.sku.clone(),
-                    description: pr.name.clone(),
+                    // Slice 20 F3: entered description + price ride
+                    // the MISC item; entered price is list, so the
+                    // edge matrix/tax treat it like any line.
+                    description: self.line_name(l),
                     qty: rust_decimal::Decimal::from(l.qty),
                     uom: if pr.uom.is_empty() {
                         "Each".into()
                     } else {
                         pr.uom.clone()
                     },
-                    unit_price: money(pr.list_cents),
+                    unit_price: money(self.line_list_cents(l)),
                     unit_cost: money(pr.cost_cents),
                     list_unit_price: None,
                     manual_discount_pct: None,
@@ -70,7 +73,12 @@ impl App {
             } else {
                 Some(self.job_name.trim().to_string())
             },
-            salesperson_id: None,
+            // Slice 20: explicit rep pick, else None = the edge
+            // cashier fallback (cashier's linked rep, else none).
+            salesperson_id: self
+                .salesperson_pick
+                .and_then(|i| self.salespeople.get(i))
+                .and_then(|(id, _)| id.parse().ok()),
             lines,
             tenders: if with_tender && self.split_on {
                 self.split_rows
@@ -112,17 +120,19 @@ impl App {
     /// only when it changes (every mutation, no per-frame IO).
     pub(crate) fn ticket_sig(&self) -> String {
         format!(
-            "{:?}|{:?}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{}|{}|{}|{}|{}|{:?}|{}",
             self.cart
                 .iter()
-                .map(|l| (l.product, l.qty, l.note.clone()))
+                .map(|l| (l.product, l.qty, l.note.clone(), l.misc.clone()))
                 .collect::<Vec<_>>(),
             self.till_customer,
             self.price_level,
             self.job_name,
             self.po_number,
             self.tender_kind,
-            self.cash_text
+            self.cash_text,
+            self.salesperson_pick,
+            self.order_type
         )
     }
 
@@ -144,6 +154,8 @@ impl App {
                         sku: pr.sku.clone(),
                         qty: l.qty,
                         note: l.note.clone(),
+                        misc_desc: l.misc.as_ref().map(|(d, _)| d.clone()),
+                        misc_unit_cents: l.misc.as_ref().map(|(_, c)| *c),
                     }
                 })
                 .collect(),
@@ -156,6 +168,11 @@ impl App {
             po_number: self.po_number.clone(),
             tender_kind: self.tender_kind,
             cash_text: self.cash_text.clone(),
+            salesperson_id: self
+                .salesperson_pick
+                .and_then(|i| self.salespeople.get(i))
+                .map(|(id, _)| id.clone()),
+            order_type: self.order_type,
         }
     }
 
@@ -187,6 +204,10 @@ impl App {
                     product: i,
                     qty: l.qty.max(1),
                     note: l.note.clone(),
+                    misc: match (&l.misc_desc, l.misc_unit_cents) {
+                        (Some(d), Some(c)) => Some((d.clone(), c)),
+                        _ => None,
+                    },
                 }),
                 None => missing += 1,
             }
@@ -202,6 +223,11 @@ impl App {
         self.po_number = draft.po_number;
         self.tender_kind = draft.tender_kind.min(2);
         self.cash_text = draft.cash_text;
+        self.salesperson_pick = draft
+            .salesperson_id
+            .as_ref()
+            .and_then(|id| self.salespeople.iter().position(|(sid, _)| sid == id));
+        self.order_type = draft.order_type.min(2);
         self.return_tx = None;
         self.preview = None;
         // Draft file stays until Complete/Void/Hold or the next
@@ -232,9 +258,9 @@ impl App {
             .iter()
             .map(|l| {
                 let pr = &self.products[l.product];
-                let unit = self.unit_cents(pr);
+                let unit = self.line_unit_cents(l);
                 serde_json::json!({
-                    "sku": pr.sku, "description": pr.name, "qty": l.qty.to_string(),
+                    "sku": pr.sku, "description": self.line_name(l), "qty": l.qty.to_string(),
                     "uom": if pr.uom.is_empty() { "Each".into() } else { pr.uom.clone() },
                     "unit_price": dec(unit), "line_total": dec(unit * l.qty),
                     "tint": l.note.as_ref().map(|n| serde_json::json!({

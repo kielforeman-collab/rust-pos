@@ -13,6 +13,18 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 20 v0.22.0 counter completeness: F3 Misc (entered
+//! description/qty/unit price on the catalog MISC item — clear
+//! error when no MISC item exists; entered price is list, edge
+//! price-level matrix + store tax apply, labelled), F10 Map
+//! (customer / saved ship-to / job site addresses, copy +
+//! open-in-maps only when an address exists), salesperson
+//! picker from the real salespeople table (default = cashier
+//! fallback, labelled; sent as salesperson_id), Order Type
+//! Sale/Quote/Hold routing to the existing actions, cash
+//! denominations $5/$10/$20/$50/$100 + Exact, and a customer
+//! balance/overdue callout from ar_ledger/ar_allocations
+//! (allocation-aware, read-only).
 //! Slice 19 v0.21.0 price import + labels + EDI honest GUI:
 //! Purchasing gains Price import (CSV load/preview old->new,
 //! apply in batches via POST /pos/inventory/import; pricing
@@ -231,7 +243,18 @@ struct App {
     selected_line: Option<usize>,
     tender_kind: usize, // 0 cash, 1 card, 2 charge
     cash_text: String,
-    status_msg: Option<(bool, String)>, // (is_error, text)
+    // slice 20: order type, salesperson, F3/F10 dialogs, AR callout
+    order_type: usize,                  // 0 Sale, 1 Quote, 2 Hold
+    salespeople: Vec<(String, String)>, // (salespeople.id, label)
+    salesperson_pick: Option<usize>,    // None = cashier fallback
+    misc_open: bool,
+    misc_desc: String,
+    misc_qty: String,
+    misc_price: String,
+    map_open: bool,
+    map_job_rows: Vec<(String, String)>, // (job label, site address)
+    ar_cache: Option<(String, Option<(i64, i64, i64)>)>, // customer_id -> (balance, overdue, open) cents
+    status_msg: Option<(bool, String)>,                  // (is_error, text)
     // price-preview from edge (authoritative totals when present)
     preview: Option<(i64, i64, i64, i64)>, // subtotal, tax, eco+fees, grand
     preview_sig: String,
@@ -585,8 +608,9 @@ fn split_tender_check(rows: &[(usize, i64)], total: i64) -> Result<(i64, i64), S
 /// selftest can assert every refusal. Charge-only rules (credit
 /// hold / charge not enabled / sale alone over the credit limit)
 /// do not block cash/card — a held account can still pay cash.
-/// Balance/overdue is not loaded in the GUI, so it is not invented
-/// here; only the provable checks run.
+/// Balance/overdue is shown on the Till (slice 20, AR ledger)
+/// but does not block here — only the provable checks run; the
+/// edge charge-credit check remains authoritative.
 fn guardrail_blocker(
     c: &Customer,
     po_number: &str,
@@ -630,6 +654,63 @@ fn guardrail_blocker(
     }
     None
 }
+
+/// Slice 20 Order Type labels, in selector order.
+const ORDER_TYPES: [&str; 3] = ["Sale", "Quote", "Hold"];
+
+/// Where the Till primary action (Complete button / F4) routes.
+/// A loaded return always wins over the order type. Pure for
+/// selftest.
+fn till_primary_action(order_type: usize, returning: bool) -> &'static str {
+    if returning {
+        "return"
+    } else {
+        match order_type {
+            1 => "quote",
+            2 => "hold",
+            _ => "sale",
+        }
+    }
+}
+
+/// Index of the catalog MISC item (exact SKU, case-insensitive),
+/// or None. Pure over the loaded catalog for selftest.
+fn misc_product_index(products: &[Product]) -> Option<usize> {
+    products
+        .iter()
+        .position(|p| p.sku.trim().eq_ignore_ascii_case("MISC"))
+}
+
+/// Validate an F3 Misc entry. Returns (description, qty,
+/// unit_cents) or a plain-language refusal. Pure for selftest.
+fn misc_entry(desc: &str, qty_text: &str, price_text: &str) -> Result<(String, i64, i64), String> {
+    let desc = desc.trim().to_string();
+    if desc.is_empty() {
+        return Err("Misc line needs a description — it prints on the invoice.".into());
+    }
+    let qty: i64 = qty_text
+        .trim()
+        .parse()
+        .map_err(|_| "Misc quantity must be a whole number.".to_string())?;
+    if qty <= 0 {
+        return Err("Misc quantity must be at least 1.".into());
+    }
+    let cents = parse_cents(price_text);
+    if cents <= 0 {
+        return Err("Misc unit price must be over $0.00.".into());
+    }
+    Ok((desc, qty, cents))
+}
+
+/// Cash denomination quick buttons (slice 20): label + cents.
+/// Exact is handled separately (the sale total).
+const CASH_DENOMS: [(&str, i64); 5] = [
+    ("$5", 500),
+    ("$10", 1000),
+    ("$20", 2000),
+    ("$50", 5000),
+    ("$100", 10000),
+];
 
 /// Last completed transaction, kept so F7/F8/F12 act on it after
 /// the cart has cleared. Customer email/name are snapshotted at
@@ -707,6 +788,7 @@ impl App {
                 product: i,
                 qty: 2,
                 note: Some("Gennex 32 shots/fl oz · OC-130".into()),
+                misc: None,
             });
         }
         if let Some(i) = find("8110-001") {
@@ -714,6 +796,7 @@ impl App {
                 product: i,
                 qty: 1,
                 note: Some("Sansin · 48 shots/fl oz".into()),
+                misc: None,
             });
         }
         if let Some(i) = find_name("Bennett", "roller") {
@@ -721,6 +804,7 @@ impl App {
                 product: i,
                 qty: 1,
                 note: None,
+                misc: None,
             });
         }
         if let Some(i) = find_name("Pintar", "brush") {
@@ -728,6 +812,7 @@ impl App {
                 product: i,
                 qty: 2,
                 note: None,
+                misc: None,
             });
         }
         let inv_detail = if inv_detail_arg && !products.is_empty() {
@@ -742,6 +827,7 @@ impl App {
         };
         let daily = load_daily_work(&db_path);
         let colours = load_colours(&db_path);
+        let salespeople = load_salespeople(&db_path);
         let mut app = Self {
             products,
             customers,
@@ -759,6 +845,16 @@ impl App {
             selected_line: Some(0),
             tender_kind: 0,
             cash_text: String::new(),
+            order_type: 0,
+            salespeople,
+            salesperson_pick: None,
+            misc_open: false,
+            misc_desc: String::new(),
+            misc_qty: "1".into(),
+            misc_price: String::new(),
+            map_open: false,
+            map_job_rows: Vec::new(),
+            ar_cache: None,
             status_msg: None,
             preview: None,
             preview_sig: String::new(),
@@ -1057,6 +1153,30 @@ impl App {
         if args.iter().any(|a| a == "--demo-help") {
             app.help_open = true;
         }
+        if args.iter().any(|a| a == "--demo-misc") {
+            // Screenshot harness (seed/selftest DB): F3 dialog
+            // prefilled, first customer attached so the balance
+            // callout + salesperson picker show with real rows.
+            app.screen = Screen::Till;
+            if !app.customers.is_empty() {
+                app.till_customer = Some(0);
+                app.price_level = level_index_for_customer(&app.customers[0]);
+            }
+            if !app.salespeople.is_empty() {
+                app.salesperson_pick = Some(0);
+            }
+            app.misc_desc = "Delivery / misc charge (seed demo)".into();
+            app.misc_qty = "1".into();
+            app.misc_price = "25.00".into();
+            app.misc_open = true;
+        }
+        if args.iter().any(|a| a == "--demo-map") {
+            app.screen = Screen::Till;
+            if !app.customers.is_empty() {
+                app.till_customer = Some(0);
+            }
+            app.open_map();
+        }
         if args.iter().any(|a| a == "--demo-layaway-pay") {
             // Screenshot harness: open the pay dialog on the first
             // real layaway row from the (seed) DB; labelled demo
@@ -1139,9 +1259,34 @@ impl App {
         app
     }
 
-    fn unit_cents(&self, p: &Product) -> i64 {
+    /// Slice 20: a cart line's list price — the entered misc
+    /// price for an F3 line, else the catalog list. The price
+    /// level discount then applies the same way the edge matrix
+    /// applies it, so GUI estimate and edge preview agree.
+    fn line_list_cents(&self, l: &CartLine) -> i64 {
+        match &l.misc {
+            Some((_, cents)) => *cents,
+            None => self.products[l.product].list_cents,
+        }
+    }
+
+    fn line_unit_cents(&self, l: &CartLine) -> i64 {
         let off = PRICE_LEVELS[self.price_level].1;
-        p.list_cents * (100 - off) / 100
+        self.line_list_cents(l) * (100 - off) / 100
+    }
+
+    fn line_name(&self, l: &CartLine) -> String {
+        match &l.misc {
+            Some((desc, _)) => desc.clone(),
+            None => self.products[l.product].name.clone(),
+        }
+    }
+
+    /// The catalog MISC item an F3 line rides on, if one exists.
+    /// Exact SKU "MISC" (case-insensitive) — never a guess at a
+    /// near-match, which could be a real stocked product.
+    fn misc_product(&self) -> Option<usize> {
+        misc_product_index(&self.products)
     }
 
     fn refilter_inventory(&mut self) {
@@ -1188,7 +1333,7 @@ impl App {
         let subtotal: i64 = self
             .cart
             .iter()
-            .map(|l| self.unit_cents(&self.products[l.product]) * l.qty)
+            .map(|l| self.line_unit_cents(l) * l.qty)
             .sum();
         let gst = subtotal * 5 / 100;
         let pst = subtotal * 7 / 100;
@@ -1426,6 +1571,7 @@ impl eframe::App for App {
         self.modals(&ctx);
         self.slice10_modals(&ctx);
         self.slice11_modals(&ctx);
+        self.slice20_modals(&ctx);
     }
 }
 
@@ -1520,6 +1666,8 @@ fn main() -> eframe::Result {
             | "--demo-count"
             | "--demo-price-import"
             | "--demo-labels"
+            | "--demo-misc"
+            | "--demo-map"
             | "--demo-edi" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new

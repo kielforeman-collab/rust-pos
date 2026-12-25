@@ -117,6 +117,18 @@ pub(crate) struct Customer {
     pub(crate) require_job: bool,
     pub(crate) notes: String,
     pub(crate) search_text: String,
+    // Slice 20 F10 Map: saved ship-to (migration 0035 columns,
+    // loaded best-effort — an older DB without them leaves these
+    // empty and the Map dialog says so, never invents).
+    pub(crate) address2: String,
+    pub(crate) ship_name: String,
+    pub(crate) ship_address: String,
+    pub(crate) ship_address2: String,
+    pub(crate) ship_city: String,
+    pub(crate) ship_province: String,
+    pub(crate) ship_postal: String,
+    pub(crate) ship_phone: String,
+    pub(crate) ship_instructions: String,
 }
 
 #[derive(Clone)]
@@ -124,4 +136,10 @@ pub(crate) struct CartLine {
     pub(crate) product: usize,
     pub(crate) qty: i64,
     pub(crate) note: Option<String>,
+    /// Slice 20 F3 Misc: (entered description, entered unit price
+    /// in cents) on the catalog's MISC item. The entered price is
+    /// the line's list price — the edge price-level matrix and
+    /// store tax apply exactly as for any other line (labelled in
+    /// the dialog); no eco fee unless the MISC item carries one.
+    pub(crate) misc: Option<(String, i64)>,
 }

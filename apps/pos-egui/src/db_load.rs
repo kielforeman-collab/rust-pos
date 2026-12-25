@@ -365,7 +365,56 @@ pub(crate) fn load_db(
                     require_job: req_job != 0,
                     notes,
                     search_text,
+                    address2: String::new(),
+                    ship_name: String::new(),
+                    ship_address: String::new(),
+                    ship_address2: String::new(),
+                    ship_city: String::new(),
+                    ship_province: String::new(),
+                    ship_postal: String::new(),
+                    ship_phone: String::new(),
+                    ship_instructions: String::new(),
                 });
+            }
+        }
+    }
+    // Slice 20 F10 Map: address_line2 + saved ship-to
+    // (migration 0035), best-effort merge by customer id — a DB
+    // predating those columns leaves them empty, never fails
+    // the customer load.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, COALESCE(address_line2,''), COALESCE(ship_to_name,''), \
+         COALESCE(ship_to_address_line1,''), COALESCE(ship_to_address_line2,''), \
+         COALESCE(ship_to_city,''), COALESCE(ship_to_province,''), \
+         COALESCE(ship_to_postal_code,''), COALESCE(ship_to_phone,''), \
+         COALESCE(ship_to_instructions,'') FROM customers",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                if let Some(c) = customers.iter_mut().find(|c| c.id == row.0) {
+                    c.address2 = row.1;
+                    c.ship_name = row.2;
+                    c.ship_address = row.3;
+                    c.ship_address2 = row.4;
+                    c.ship_city = row.5;
+                    c.ship_province = row.6;
+                    c.ship_postal = row.7;
+                    c.ship_phone = row.8;
+                    c.ship_instructions = row.9;
+                }
             }
         }
     }
@@ -661,4 +710,237 @@ pub(crate) fn base_vendor_matches(system: &str, vendor: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Slice 20 salesperson picker: active reps from the real
+/// `salespeople` table (migration 0026), read-only, id + label
+/// only. Deliberately NOT the users table: the edge
+/// `resolve_salesperson` validates the pick against
+/// `salespeople`, so a user id would be refused at checkout.
+/// No table / no reps = empty picker; the Till then labels the
+/// cashier fallback (cashier's linked rep, else none).
+pub(crate) fn load_salespeople(path: &str) -> Vec<(String, String)> {
+    let Some(conn) = open_ro(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT id, display_name FROM salespeople WHERE active = 1 ORDER BY display_name")
+    {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            out = rows.flatten().collect();
+        }
+    }
+    out
+}
+
+/// Days since 1970-01-01 for a YYYY-MM-DD date (civil algorithm,
+/// no float, no chrono dependency in the GUI crate).
+pub(crate) fn date_days(s: &str) -> Option<i64> {
+    let mut it = s.trim().split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.get(..2)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+pub(crate) fn today_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86400) as i64)
+        .unwrap_or(0)
+}
+
+/// Slice 20 customer AR callout, allocation-aware like rp-ar
+/// `open_charges`: balance = sum of every ar_ledger amount
+/// (the edge `ar_customer_summary` definition); overdue = open
+/// charge/finance-charge remainder (after ar_allocations and
+/// credit memos applied oldest-first) whose due_date is more
+/// than 30 days past (rp-domain aging Current bucket boundary).
+/// Charges with no due date never count as overdue. Returns
+/// (balance_cents, overdue_cents, open_charge_count), or None
+/// when the AR tables are not readable — the Till labels that
+/// unavailable instead of inventing a number. Pure row math is
+/// split out for selftest.
+pub(crate) fn ar_summary_from_rows(
+    entries: &[(String, String, i64, Option<String>)], // id, entry_type, amount_cents, due_date
+    allocations: &[(String, i64)],                     // charge_entry_id, allocated_cents
+    today: i64,
+) -> (i64, i64, i64) {
+    let balance: i64 = entries.iter().map(|e| e.2).sum();
+    // Open charges oldest-due first (no due date sorts last,
+    // matching "never overdue" for credit-memo application).
+    let mut open: Vec<(String, i64, Option<i64>)> = entries
+        .iter()
+        .filter(|e| e.1 == "charge" || e.1 == "finance_charge")
+        .map(|e| (e.0.clone(), e.2, e.3.as_deref().and_then(date_days)))
+        .collect();
+    open.sort_by_key(|c| c.2.unwrap_or(i64::MAX));
+    for (charge_id, cents) in allocations {
+        if let Some(c) = open.iter_mut().find(|c| &c.0 == charge_id) {
+            c.1 = (c.1 - cents).max(0);
+        }
+    }
+    // Credit memos (negative, no allocation rows) oldest-first;
+    // entries arrive in created_at order from the query.
+    for e in entries.iter().filter(|e| e.1 == "credit_memo") {
+        let mut remaining = -e.2;
+        if remaining <= 0 {
+            continue;
+        }
+        for c in open.iter_mut() {
+            if remaining <= 0 {
+                break;
+            }
+            let applied = remaining.min(c.1);
+            c.1 -= applied;
+            remaining -= applied;
+        }
+    }
+    let mut overdue = 0i64;
+    let mut count = 0i64;
+    for (_, cents, due) in &open {
+        if *cents > 0 {
+            count += 1;
+            if let Some(due) = due {
+                if today - due > 30 {
+                    overdue += cents;
+                }
+            }
+        }
+    }
+    (balance, overdue, count)
+}
+
+pub(crate) fn load_customer_ar(path: &str, customer_id: &str) -> Option<(i64, i64, i64)> {
+    let conn = open_ro(path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, entry_type, amount, due_date FROM ar_ledger \
+             WHERE customer_id = ?1 ORDER BY created_at",
+        )
+        .ok()?;
+    let entries: Vec<(String, String, i64, Option<String>)> = stmt
+        .query_map([customer_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                parse_cents(&r.get::<_, String>(2)?),
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .ok()?
+        .flatten()
+        .collect();
+    // Allocations are best-effort: a DB without the table still
+    // yields a true ledger balance (overdue may overstate, so
+    // only trust overdue when allocations loaded — encode that
+    // by returning None only when ar_ledger itself is absent).
+    let mut allocations: Vec<(String, i64)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT a.charge_entry_id, a.allocated_amount FROM ar_allocations a \
+         JOIN ar_ledger c ON c.id = a.charge_entry_id WHERE c.customer_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([customer_id], |r| {
+            Ok((r.get::<_, String>(0)?, parse_cents(&r.get::<_, String>(1)?)))
+        }) {
+            allocations = rows.flatten().collect();
+        }
+    }
+    Some(ar_summary_from_rows(&entries, &allocations, today_days()))
+}
+
+/// Slice 20 F10 Map: a customer's job site addresses
+/// (customer_jobs.site_address_json), read-only. Returns
+/// (job label, address text) rows; empty when none / no table.
+/// Address JSON shape is free-form, so known keys are joined
+/// and anything else is shown verbatim — never invented.
+pub(crate) fn load_customer_job_addresses(path: &str, customer_id: &str) -> Vec<(String, String)> {
+    let Some(conn) = open_ro(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT job_code, job_name, COALESCE(site_address_json,'') \
+         FROM customer_jobs WHERE customer_id = ?1 AND is_active = 1 \
+         ORDER BY job_code",
+    ) {
+        if let Ok(rows) = stmt.query_map([customer_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (code, name, json) in rows.flatten() {
+                let addr = format_site_address(&json);
+                out.push((format!("{code} — {name}"), addr));
+            }
+        }
+    }
+    out
+}
+
+/// Join a site_address_json blob into one address line. Pure
+/// for selftest: known address keys in order, else the raw
+/// text (trimmed), else empty.
+pub(crate) fn format_site_address(json: &str) -> String {
+    let t = json.trim();
+    if t.is_empty() || t == "null" || t == "{}" {
+        return String::new();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        if let Some(s) = v.as_str() {
+            return s.trim().to_string();
+        }
+        let parts: Vec<String> = [
+            "address_line1",
+            "address_line2",
+            "line1",
+            "line2",
+            "address",
+            "street",
+            "city",
+            "province",
+            "state",
+            "postal_code",
+            "postal",
+            "zip",
+            "country",
+        ]
+        .iter()
+        .filter_map(|k| {
+            v[*k]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+        if !parts.is_empty() {
+            return parts.join(", ");
+        }
+    }
+    t.to_string()
+}
+
+/// One address line from parts, skipping blanks. Pure.
+pub(crate) fn join_address(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }

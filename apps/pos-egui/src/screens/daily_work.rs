@@ -40,6 +40,7 @@ impl App {
                                 product: i,
                                 qty: qty.max(1),
                                 note: None,
+                                misc: None,
                             }),
                             None => missing += 1,
                         }
@@ -147,6 +148,7 @@ impl App {
                                 product: i,
                                 qty: qty.max(1),
                                 note: None,
+                                misc: None,
                             }),
                             None => missing += 1,
                         }
