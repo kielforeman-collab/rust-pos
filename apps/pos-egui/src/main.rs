@@ -13,6 +13,10 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 18 v0.20.0 inventory/purchasing depth: suggested orders
+//! (min/max + velocity, editable qty, add-to-lines or create PO),
+//! min/max levels, vendor records CRUD, cycle/physical counts
+//! (start/scan/variance/reconcile-confirm) over existing edge APIs.
 //! Slice 17 v0.19.0 contractor depth: multi-contacts (migration 0045 +
 //! edge CRUD + Contacts tab), CCP charge-sales CSV capture (local only,
 //! not submitted), statement PDF save + email queue, post-sale CRM note.
@@ -290,6 +294,53 @@ struct App {
     // ordered, already received, entered qty text)
     po_recv_lines: Vec<(String, String, String, i64, i64, String)>,
     po_recv_for: String,
+    // slice 18: suggested orders / vendors / counts
+    po_tab: usize,
+    sugg_days: String,
+    sugg_lead: String,
+    sugg_groups: Vec<(
+        String,
+        String,
+        Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )>,
+    )>,
+    minmax_lines: Vec<String>,
+    vendor_rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+        i64,
+        i64,
+    )>,
+    vendor_edit_id: String,
+    vf_name: String,
+    vf_contact: String,
+    vf_email: String,
+    vf_phone: String,
+    inv_mode: usize,
+    count_name: String,
+    count_id: String,
+    count_status: String,
+    count_search: String,
+    count_qty: String,
+    count_pick: Option<usize>,
+    count_lines: Vec<String>,
+    count_confirm: bool,
     // inventory stock filter: 0 all, 1 on hand, 2 zero, 3 negative, 4 no UPC, 5 no cost
     inv_stock_filter: usize,
     // reports
@@ -743,6 +794,26 @@ impl App {
             po_pick: 0,
             po_recv_lines: Vec::new(),
             po_recv_for: String::new(),
+            po_tab: 0,
+            sugg_days: "30".into(),
+            sugg_lead: "7".into(),
+            sugg_groups: Vec::new(),
+            minmax_lines: Vec::new(),
+            vendor_rows: Vec::new(),
+            vendor_edit_id: String::new(),
+            vf_name: String::new(),
+            vf_contact: String::new(),
+            vf_email: String::new(),
+            vf_phone: String::new(),
+            inv_mode: 0,
+            count_name: String::new(),
+            count_id: String::new(),
+            count_status: String::new(),
+            count_search: String::new(),
+            count_qty: String::new(),
+            count_pick: None,
+            count_lines: Vec::new(),
+            count_confirm: false,
             inv_stock_filter: 0,
             report_pick: 0,
             report_from: String::new(),
@@ -991,6 +1062,12 @@ impl App {
         }
         if args.iter().any(|a| a == "--demo-receive") {
             app.demo_receive_rows();
+        }
+        if args.iter().any(|a| a == "--demo-suggested") {
+            app.demo_suggested_rows();
+        }
+        if args.iter().any(|a| a == "--demo-count") {
+            app.demo_count_rows();
         }
         if args.iter().any(|a| a == "--demo-settings") {
             app.demo_settings_rows();
@@ -1370,7 +1447,8 @@ fn main() -> eframe::Result {
             "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override"
             | "--demo-help" | "--demo-layaway-pay" | "--demo-settings" | "--demo-firstrun"
             | "--demo-reports" | "--demo-closeout" | "--demo-inventory" | "--demo-receive"
-            | "--demo-colour" | "--demo-crm-note" | "--demo-contacts" | "--demo-ccp" => {}
+            | "--demo-colour" | "--demo-crm-note" | "--demo-contacts" | "--demo-ccp"
+            | "--demo-suggested" | "--demo-count" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new
             }

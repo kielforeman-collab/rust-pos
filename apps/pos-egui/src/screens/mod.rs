@@ -10,6 +10,7 @@ pub(crate) mod modals;
 pub(crate) mod purchasing;
 pub(crate) mod reports;
 pub(crate) mod settings;
+pub(crate) mod stock_ops;
 pub(crate) mod till;
 pub(crate) mod till_ops;
 pub(crate) mod till_ticket;
