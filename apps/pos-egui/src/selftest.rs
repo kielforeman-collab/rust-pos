@@ -1299,6 +1299,26 @@ pub(crate) fn selftest_checkout() -> i32 {
             );
             return 1;
         }
+        // Test print with no receipt printer saved must report an
+        // honest error status (never a fake success).
+        let (status, v) = http_post(
+            &base,
+            "/pos/hardware/test-print",
+            &serde_json::json!({}),
+            Some(&token),
+        )
+        .expect("test print");
+        if status != 200
+            || v["status"].as_str() != Some("error")
+            || v["detail"].as_str().is_none()
+            || !v["printer"].is_null()
+        {
+            eprintln!(
+                "SELFTEST FAIL slice12 test print (unconfigured): {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
         let (status, v) = http_get(&base, "/pricing/levels", Some(&token)).expect("levels");
         let levels_text = v.to_string();
         if status != 200

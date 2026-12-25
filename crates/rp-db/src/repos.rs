@@ -1474,7 +1474,17 @@ pub async fn get_pricing_rule(pool: &AnyPool, id: Uuid) -> Result<PricingRuleRow
 /// through the bulk pricing editor — they are set at rule creation.
 /// The caller validates the new calculation (including the
 /// min-margin guardrail) before calling this.
+///
+/// Slice 23 made a price-level edit sync the level's unscoped
+/// `pct_off_list` matrix rule. The reverse direction lives here: when
+/// the edited rule is that level's unscoped `pct_off_list` rule, the
+/// level's stored discount fraction is updated in the same
+/// transaction (`pct / 100`), so Settings cannot show a stale
+/// percentage. Scoped overrides (customer/job/product/line/class/
+/// department/vendor) and non-percent rules never touch the level
+/// fraction.
 pub async fn update_pricing_rule(pool: &AnyPool, rule: &PricingRuleRow) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE pricing_rules SET calc_method = $1, calc_value = $2, min_margin_floor = $3 WHERE id = $4",
     )
@@ -1482,8 +1492,29 @@ pub async fn update_pricing_rule(pool: &AnyPool, rule: &PricingRuleRow) -> Resul
     .bind(dec_str(rule.calc_value))
     .bind(opt_dec_str(rule.min_margin_floor))
     .bind(uuid_str(rule.id))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    let unscoped = rule.customer_id.is_none()
+        && rule.job_id.is_none()
+        && rule.product_id.is_none()
+        && rule.product_line_id.is_none()
+        && rule.class_id.is_none()
+        && rule.department_id.is_none()
+        && rule.vendor_id.is_none();
+    if unscoped
+        && rule.calc_method == "pct_off_list"
+        && let Some(level_id) = rule.price_level_id
+    {
+        let fraction = rule.calc_value / Decimal::from(100);
+        sqlx::query("UPDATE price_levels SET discount_pct = $1 WHERE id = $2 AND org_id = $3")
+            .bind(dec_str(fraction))
+            .bind(uuid_str(level_id))
+            .bind(uuid_str(rule.org_id))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -359,6 +359,92 @@ async fn price_level_discount_update_is_org_scoped() {
 }
 
 #[tokio::test]
+async fn pricing_rule_update_syncs_level_fraction_only_when_unscoped() {
+    let pool = test_pool().await;
+    let org = org();
+    rp_db::insert_organization(&pool, &org).await.unwrap();
+    let level = PriceLevel {
+        id: Uuid::now_v7(),
+        org_id: org.id,
+        code: "gold".to_string(),
+        name: "Gold".to_string(),
+        discount_pct: dec("0.20"),
+    };
+    rp_db::insert_price_level(&pool, &level).await.unwrap();
+    let unscoped = PricingRuleRow {
+        id: Uuid::now_v7(),
+        org_id: org.id,
+        priority: 100,
+        customer_id: None,
+        job_id: None,
+        price_level_id: Some(level.id),
+        product_id: None,
+        product_line_id: None,
+        class_id: None,
+        department_id: None,
+        vendor_id: None,
+        min_qty: dec("1"),
+        calc_method: "pct_off_list".to_string(),
+        calc_value: dec("20"),
+        min_margin_floor: None,
+        effective_from: None,
+        effective_to: None,
+    };
+    rp_db::insert_pricing_rule(&pool, &unscoped).await.unwrap();
+
+    // Editing the level's unscoped pct_off_list rule syncs the
+    // level fraction in the same transaction (reverse of slice 22).
+    let mut edited = rp_db::get_pricing_rule(&pool, unscoped.id).await.unwrap();
+    edited.calc_value = dec("35");
+    rp_db::update_pricing_rule(&pool, &edited).await.unwrap();
+    let back = rp_db::get_price_level(&pool, level.id).await.unwrap();
+    assert_eq!(back.discount_pct, dec("0.35"));
+
+    // A scoped override for the same level must not rewrite the
+    // level fraction (nor the unscoped rule).
+    let scoped = PricingRuleRow {
+        id: Uuid::now_v7(),
+        org_id: org.id,
+        priority: 50,
+        customer_id: None,
+        job_id: None,
+        price_level_id: Some(level.id),
+        product_id: None,
+        product_line_id: None,
+        class_id: None,
+        department_id: Some(Uuid::now_v7()),
+        vendor_id: None,
+        min_qty: dec("1"),
+        calc_method: "pct_off_list".to_string(),
+        calc_value: dec("5"),
+        min_margin_floor: None,
+        effective_from: None,
+        effective_to: None,
+    };
+    rp_db::insert_pricing_rule(&pool, &scoped).await.unwrap();
+    let mut scoped_edit = rp_db::get_pricing_rule(&pool, scoped.id).await.unwrap();
+    scoped_edit.calc_value = dec("12");
+    rp_db::update_pricing_rule(&pool, &scoped_edit)
+        .await
+        .unwrap();
+    let back = rp_db::get_price_level(&pool, level.id).await.unwrap();
+    assert_eq!(back.discount_pct, dec("0.35"));
+    let scoped_back = rp_db::get_pricing_rule(&pool, scoped.id).await.unwrap();
+    assert_eq!(scoped_back.calc_value, dec("12"));
+    let unscoped_back = rp_db::get_pricing_rule(&pool, unscoped.id).await.unwrap();
+    assert_eq!(unscoped_back.calc_value, dec("35"));
+
+    // Changing the unscoped rule away from pct_off_list does not
+    // invent a fraction; the stored level value stays untouched.
+    let mut fixed = unscoped_back;
+    fixed.calc_method = "fixed".to_string();
+    fixed.calc_value = dec("80");
+    rp_db::update_pricing_rule(&pool, &fixed).await.unwrap();
+    let back = rp_db::get_price_level(&pool, level.id).await.unwrap();
+    assert_eq!(back.discount_pct, dec("0.35"));
+}
+
+#[tokio::test]
 async fn ar_ledger_balance_is_derived_from_append_only_rows() {
     let pool = test_pool().await;
     let org = org();

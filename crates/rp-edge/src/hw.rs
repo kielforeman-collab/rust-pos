@@ -103,30 +103,124 @@ fn views(checks: &[DiagnosticCheck]) -> Vec<HardwareCheckView> {
 /// The sample receipt the printer self-test prints: one $10.00
 /// line, no tax, cash tendered exactly. It is a diagnostics
 /// artifact, never a sale.
-fn diagnostics_receipt(currency: Currency) -> ReceiptData {
-    let ten = Money::from_units(10, currency);
+fn single_line_receipt(
+    currency: Currency,
+    store_name: &str,
+    doc_number: &str,
+    description: &str,
+    amount: Money,
+    payment_label: Option<&str>,
+) -> ReceiptData {
     let zero = Money::zero(currency);
     ReceiptData {
-        store_name: "Hardware diagnostics".to_string(),
-        doc_number: "DIAG-000001".to_string(),
+        store_name: store_name.to_string(),
+        doc_number: doc_number.to_string(),
         lines: vec![ReceiptLine {
-            description: "Diagnostics test line".to_string(),
+            description: description.to_string(),
             qty: Decimal::ONE,
-            unit_price: ten,
-            line_total: ten,
+            unit_price: amount,
+            line_total: amount,
             notes: Vec::new(),
         }],
-        subtotal: ten,
+        subtotal: amount,
         tax_total: zero,
         eco_fee_total: zero,
         pos_fee_total: zero,
-        grand_total: ten,
-        payments: vec![PaymentSummary {
-            tender_label: "Cash".to_string(),
-            amount: ten,
-        }],
+        grand_total: amount,
+        payments: payment_label
+            .map(|label| {
+                vec![PaymentSummary {
+                    tender_label: label.to_string(),
+                    amount,
+                }]
+            })
+            .unwrap_or_default(),
         change_due: zero,
         discount_card: None,
+    }
+}
+
+fn diagnostics_receipt(currency: Currency) -> ReceiptData {
+    single_line_receipt(
+        currency,
+        "Hardware diagnostics",
+        "DIAG-000001",
+        "Diagnostics test line",
+        Money::from_units(10, currency),
+        Some("Cash"),
+    )
+}
+
+/// A clearly-labelled test page for Settings > Hardware: zero totals,
+/// no payment, never mistakable for a sale receipt.
+fn test_print_receipt(currency: Currency) -> ReceiptData {
+    single_line_receipt(
+        currency,
+        "Hardware test print",
+        "TEST PRINT - NOT A SALE",
+        "Printer test page - not a sale",
+        Money::zero(currency),
+        None,
+    )
+}
+
+/// Honest status of a test-print request. `Queued` is reserved for a
+/// future asynchronous spooler; the current receipt path is
+/// synchronous, so it reports only `Printed` or `Error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestPrintStatus {
+    Queued,
+    Printed,
+    Error,
+}
+
+/// The outcome of [`run_hardware_test_print`]: what reached the
+/// receipt printer, plus the individual byte-shape/handoff checks
+/// from [`printer_self_test`]. A `Printed` status means the driver
+/// accepted the bytes — it does not prove paper came out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareTestPrintReport {
+    pub status: TestPrintStatus,
+    pub detail: String,
+    pub printer: Option<String>,
+    pub checks: Vec<HardwareCheckView>,
+}
+
+/// Print a labelled test page through the configured receipt printer.
+/// Reuses [`printer_self_test`] + [`test_print_receipt`] (the same
+/// receipt builder and checks as diagnostics, without a drawer kick)
+/// so there is no second printer path to drift. No printer configured
+/// or a refused print is an honest `Error`, never a pretend success.
+pub fn run_hardware_test_print(
+    printer: Option<&dyn Printer>,
+    currency: Currency,
+) -> HardwareTestPrintReport {
+    let Some(printer) = printer else {
+        return HardwareTestPrintReport {
+            status: TestPrintStatus::Error,
+            detail: "no receipt printer is configured on this edge — attach a USB/network ESC/POS printer and save Hardware settings".to_string(),
+            printer: None,
+            checks: Vec::new(),
+        };
+    };
+    let receipt = test_print_receipt(currency);
+    let checks = printer_self_test(printer, &receipt, false);
+    let failed = checks.iter().find(|check| !check.passed);
+    let print_detail = checks
+        .iter()
+        .find(|check| check.name == "printer_accepts_receipt")
+        .map(|check| check.detail.clone())
+        .unwrap_or_else(|| "printer self-test did not report a print result".to_string());
+    HardwareTestPrintReport {
+        status: if failed.is_none() {
+            TestPrintStatus::Printed
+        } else {
+            TestPrintStatus::Error
+        },
+        detail: failed.map_or(print_detail, |check| check.detail.clone()),
+        printer: Some(printer.name().to_string()),
+        checks: views(&checks),
     }
 }
 

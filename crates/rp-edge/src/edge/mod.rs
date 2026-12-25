@@ -545,6 +545,16 @@ impl Edge {
         .await
     }
 
+    /// Print a labelled test page through the configured receipt
+    /// printer (see [`crate::hw::run_hardware_test_print`]). Honest
+    /// status: `printed` only when the driver accepted the bytes,
+    /// `error` when no printer is configured or the driver refused —
+    /// never a fake success. Exposed as `POST /pos/hardware/test-print`.
+    pub async fn hardware_test_print(&self) -> crate::hw::HardwareTestPrintReport {
+        let printer = self.printer();
+        crate::hw::run_hardware_test_print(printer.as_deref(), self.currency())
+    }
+
     /// Set the in-process HQ sink used by `POST /pos/sync/run`.
     pub fn set_hq(&self, hq: Arc<MemoryHq>) {
         *self.hq.write().expect("hq lock") = Some(hq);
