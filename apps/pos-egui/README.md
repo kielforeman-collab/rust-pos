@@ -67,3 +67,15 @@ plain-language prompts; credit hold / charge-not-enabled / sale
 alone over credit limit block Charge only (cash/card still work).
 Demo/screenshot harness: `--demo-doc invoice|packing`, `--demo-void`
 (labelled DEMO).
+Slice 10 (v0.12.0): split tender (Cash/Card/Charge rows on one
+sale, add/remove/fill-remaining, paid/change/short shown; only
+cash may overpay, card portion may carry the card surcharge —
+edge total final), F11 Deposit (layaway deposit on the current
+ticket via `POST /pos/layaways`, 25%/50% shortcuts, balance
+owing shown, no stock moves), and manager override PIN
+(approver picked from Manager/Admin users loaded read-only,
+`POST /pos/auth/override-verify`, PIN never stored, approval is
+one-shot for this ticket and bypasses the require-PO/job /
+credit-hold guardrail block; edge audit-logs it). Payment now
+sits above sign-in in the tender card so split rows are visible
+at 1366x768 with Complete pinned.

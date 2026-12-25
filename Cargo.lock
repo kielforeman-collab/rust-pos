@@ -4447,11 +4447,12 @@ dependencies = [
 
 [[package]]
 name = "pos-egui"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "axum",
  "eframe",
  "image",
+ "rp-auth",
  "rp-domain",
  "rp-edge",
  "rp-payments",

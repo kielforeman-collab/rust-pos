@@ -24,6 +24,14 @@
 //! rule applies the level), customer price level auto-applied on
 //! attach, and require-PO / require-job / credit-hold enforcement
 //! at Complete.
+//! Slice 10 (v0.12.0): split tender (multiple tenders on one sale,
+//! edge validates; cash may overpay for change, card/charge may
+//! not exceed the balance), F11 Deposit (layaway deposit on the
+//! current ticket via POST /pos/layaways), and manager override
+//! PIN (POST /pos/auth/override-verify; approver picked from
+//! Manager/Admin users loaded read-only, PIN never stored, approval
+//! is one-shot and bypasses the slice-9 guardrail block for this
+//! ticket only — the edge audit-logs it).
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -447,6 +455,19 @@ struct App {
     void_reason: String,
     draft_prompt: Option<DraftTicket>,
     draft_sig: String,
+    // slice 10: split tender, F11 deposit, manager override PIN
+    split_on: bool,
+    split_rows: Vec<SplitTender>,
+    deposit_open: bool,
+    deposit_text: String,
+    deposit_kind: usize, // 0 cash, 1 card
+    override_open: bool,
+    override_users: Vec<(String, String)>, // (user_id, label)
+    override_pick: usize,
+    override_pin: String,
+    override_reason: String,
+    override_approved: Option<String>, // approver label, one-shot
+    guardrail_blocked: Option<String>,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -482,6 +503,50 @@ fn level_index_for_customer(c: &Customer) -> usize {
         .iter()
         .position(|(label, _, _)| label.to_lowercase().starts_with(&name) && !name.is_empty())
         .unwrap_or(0)
+}
+
+/// One split-tender row (slice 10). kind: 0 cash, 1 card, 2 charge.
+#[derive(Clone)]
+struct SplitTender {
+    kind: usize,
+    amount_text: String,
+}
+
+/// Split-tender validation, pure for selftest. Returns
+/// (paid_cents, change_cents) or a plain-language refusal.
+/// Cash may overpay (change); card/charge rows may not push the
+/// non-cash total past the sale total (edge enforces too).
+fn split_tender_check(rows: &[(usize, i64)], total: i64) -> Result<(i64, i64), String> {
+    if rows.is_empty() {
+        return Err("Add at least one tender.".into());
+    }
+    let mut paid = 0i64;
+    let mut non_cash = 0i64;
+    for (kind, cents) in rows {
+        if *cents <= 0 {
+            return Err("Every tender amount must be over $0.".into());
+        }
+        paid += cents;
+        if *kind != 0 {
+            non_cash += cents;
+        }
+    }
+    if non_cash > total {
+        return Err(format!(
+            "Card/charge tenders ({}) exceed the total ({}) — only cash can overpay for change.",
+            money(non_cash),
+            money(total)
+        ));
+    }
+    if paid < total {
+        return Err(format!(
+            "Tenders {} are short of the total {} — {} still due.",
+            money(paid),
+            money(total),
+            money(total - paid)
+        ));
+    }
+    Ok((paid, paid - total))
 }
 
 /// Customer guardrails enforced at Complete (slice 9). Pure so the
@@ -642,7 +707,12 @@ fn fmt_dec_money(v: &serde_json::Value) -> String {
     if digits[2] >= b'5' {
         cents += 1; // round half up from the 3rd decimal
     }
-    format!("{}${}.{:02}", if neg && cents != 0 { "-" } else { "" }, cents / 100, cents % 100)
+    format!(
+        "{}${}.{:02}",
+        if neg && cents != 0 { "-" } else { "" },
+        cents / 100,
+        cents % 100
+    )
 }
 
 fn fmt_dec_qty(v: &serde_json::Value) -> String {
@@ -665,15 +735,26 @@ fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
     let get = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
     let mut out = String::new();
     out.push_str(&format!("{}\n", get("store_name")));
-    out.push_str(if packing { "PACKING SLIP\n" } else { "INVOICE\n" });
+    out.push_str(if packing {
+        "PACKING SLIP\n"
+    } else {
+        "INVOICE\n"
+    });
     let doc = {
         let d = get("invoice_number");
-        if d.is_empty() { get("doc_number") } else { d }
+        if d.is_empty() {
+            get("doc_number")
+        } else {
+            d
+        }
     };
     out.push_str(&format!("Document: {doc}\n"));
     let created = get("created_at");
     if !created.is_empty() {
-        out.push_str(&format!("Date: {}\n", &created[..created.len().min(16)].replace('T', " ")));
+        out.push_str(&format!(
+            "Date: {}\n",
+            &created[..created.len().min(16)].replace('T', " ")
+        ));
     }
     let cust = &v["customer"];
     let cname = cust["name"].as_str().unwrap_or("").trim();
@@ -681,7 +762,11 @@ fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
         let acct = cust["account_number"].as_str().unwrap_or("").trim();
         out.push_str(&format!(
             "Customer: {cname}{}\n",
-            if acct.is_empty() { String::new() } else { format!(" ({acct})") }
+            if acct.is_empty() {
+                String::new()
+            } else {
+                format!(" ({acct})")
+            }
         ));
     }
     if let Some(job) = v["job_name"].as_str().filter(|j| !j.trim().is_empty()) {
@@ -692,10 +777,23 @@ fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
     }
     if packing {
         if let Some(ship) = v.get("ship_to").filter(|s| !s.is_null()) {
-            let parts: Vec<String> = ["name", "address_line1", "address_line2", "city", "province", "postal_code"]
-                .iter()
-                .filter_map(|k| ship[*k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string))
-                .collect();
+            let parts: Vec<String> = [
+                "name",
+                "address_line1",
+                "address_line2",
+                "city",
+                "province",
+                "postal_code",
+            ]
+            .iter()
+            .filter_map(|k| {
+                ship[*k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
             if !parts.is_empty() {
                 out.push_str(&format!("Ship to: {}\n", parts.join(", ")));
             }
@@ -766,7 +864,10 @@ fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
             out.push_str(&format!("Discounts: -{}\n", fmt_dec_money(&t["discounts"])));
         }
         if fmt_dec_money(&t["eco_fee_total"]) != "$0.00" {
-            out.push_str(&format!("Eco fees: {}\n", fmt_dec_money(&t["eco_fee_total"])));
+            out.push_str(&format!(
+                "Eco fees: {}\n",
+                fmt_dec_money(&t["eco_fee_total"])
+            ));
         }
         out.push_str(&format!("GST: {}\n", fmt_dec_money(&t["gst"])));
         out.push_str(&format!("PST: {}\n", fmt_dec_money(&t["pst"])));
@@ -781,7 +882,10 @@ fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
             }
         }
         if fmt_dec_money(&t["change_due"]) != "$0.00" {
-            out.push_str(&format!("Change due: {}\n", fmt_dec_money(&t["change_due"])));
+            out.push_str(&format!(
+                "Change due: {}\n",
+                fmt_dec_money(&t["change_due"])
+            ));
         }
     }
     out.push_str("\nThank you.\n");
@@ -870,7 +974,11 @@ fn mcp_cmd(system: &str) -> Result<String, String> {
 }
 /// One-shot MCP tools/call over stdio (spawn per selection, never
 /// per keystroke). Returns structuredContent; isError -> Err(text).
-fn mcp_call(system: &str, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+fn mcp_call(
+    system: &str,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader, Write};
     let cmd = mcp_cmd(system)?;
     let mut parts = cmd.split_whitespace();
@@ -903,19 +1011,30 @@ fn mcp_call(system: &str, tool: &str, args: serde_json::Value) -> Result<serde_j
             .map_err(|e| format!("MCP write: {e}"))
     };
     let result = (|| {
-        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":1,
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0","id":1,
             "method":"initialize","params":{"protocolVersion":"2024-11-05",
-            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}))?;
-        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-        send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":2,
-            "method":"tools/call","params":{"name":tool,"arguments":args}}))?;
+            "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}),
+        )?;
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )?;
+        send(
+            &mut stdin,
+            serde_json::json!({"jsonrpc":"2.0","id":2,
+            "method":"tools/call","params":{"name":tool,"arguments":args}}),
+        )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return Err(format!("MCP {tool} timed out (3s)"));
             }
-            let line = rx.recv_timeout(left).map_err(|_| "MCP closed / timed out".to_string())?;
+            let line = rx
+                .recv_timeout(left)
+                .map_err(|_| "MCP closed / timed out".to_string())?;
             let v: serde_json::Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -927,7 +1046,9 @@ fn mcp_call(system: &str, tool: &str, args: serde_json::Value) -> Result<serde_j
                 return Err(format!("MCP error: {err}"));
             }
             if v["result"]["isError"].as_bool() == Some(true) {
-                let text = v["result"]["content"][0]["text"].as_str().unwrap_or("MCP tool error");
+                let text = v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("MCP tool error");
                 return Err(text.to_string());
             }
             if !v["result"]["structuredContent"].is_null() {
@@ -958,7 +1079,9 @@ fn sansin_size_oz(can: &str) -> Result<f64, String> {
     }
 }
 
-fn sansin_formula_lines(payload: &serde_json::Value) -> Result<Vec<(String, String, String)>, String> {
+fn sansin_formula_lines(
+    payload: &serde_json::Value,
+) -> Result<Vec<(String, String, String)>, String> {
     if payload["shots_per_fl_oz"].as_i64() != Some(48) {
         return Err(format!(
             "Sansin MCP payload shots_per_fl_oz={} (expected 48) — refusing, no conversion",
@@ -1031,23 +1154,35 @@ impl SansinMcp {
             .and_then(|_| writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})))
             .and_then(|_| stdin.flush())
             .map_err(|e| format!("MCP write: {e}"))?;
-        Ok(Self { child, stdin, rx, next_id: 2 })
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            next_id: 2,
+        })
     }
     fn call(&mut self, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
         use std::io::Write;
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(self.stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":id,
-            "method":"tools/call","params":{"name":tool,"arguments":args}}))
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("MCP write: {e}"))?;
+        writeln!(
+            self.stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,
+            "method":"tools/call","params":{"name":tool,"arguments":args}})
+        )
+        .and_then(|_| self.stdin.flush())
+        .map_err(|e| format!("MCP write: {e}"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return Err(format!("Sansin MCP {tool} timed out (2s)"));
             }
-            let line = self.rx.recv_timeout(left).map_err(|_| "Sansin MCP closed / timed out".to_string())?;
+            let line = self
+                .rx
+                .recv_timeout(left)
+                .map_err(|_| "Sansin MCP closed / timed out".to_string())?;
             let v: serde_json::Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -1059,7 +1194,9 @@ impl SansinMcp {
                 return Err(format!("MCP error: {err}"));
             }
             if v["result"]["isError"].as_bool() == Some(true) {
-                let text = v["result"]["content"][0]["text"].as_str().unwrap_or("MCP tool error");
+                let text = v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("MCP tool error");
                 return Err(text.to_string());
             }
             if !v["result"]["structuredContent"].is_null() {
@@ -1094,7 +1231,10 @@ fn mcp_get_formula(
             .map(|a| {
                 a.iter()
                     .filter(|h| {
-                        h["code"].as_str().map(|c| c.eq_ignore_ascii_case(code)).unwrap_or(false)
+                        h["code"]
+                            .as_str()
+                            .map(|c| c.eq_ignore_ascii_case(code))
+                            .unwrap_or(false)
                     })
                     .collect()
             })
@@ -1108,7 +1248,11 @@ fn mcp_get_formula(
                     .map(|h| {
                         format!(
                             "{} {} {} {}",
-                            if h["interior"].as_bool() == Some(true) { "Interior" } else { "Exterior" },
+                            if h["interior"].as_bool() == Some(true) {
+                                "Interior"
+                            } else {
+                                "Exterior"
+                            },
                             h["product"].as_str().unwrap_or(""),
                             h["family"].as_str().unwrap_or(""),
                             h["colour"].as_str().unwrap_or("")
@@ -1327,6 +1471,52 @@ fn qty_str(v: f64) -> String {
     } else {
         format!("{v}")
     }
+}
+
+/// Manager/Admin approvers for the override PIN modal: id +
+/// display label only, read-only. Role names live in `roles`;
+/// if that table shape differs, fall back to every active user
+/// and let the edge refuse non-managers.
+fn load_override_users(path: &str) -> Vec<(String, String)> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        format!("file:{path}?mode=ro"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    ) else {
+        return Vec::new();
+    };
+    let queries = [
+        "SELECT u.id, COALESCE(u.display_name, u.email), r.name FROM users u \
+         JOIN roles r ON r.id = u.role_id \
+         WHERE u.active = 1 AND lower(r.name) IN ('manager','admin','administrator') \
+         ORDER BY u.display_name",
+        "SELECT id, COALESCE(display_name, email), '' FROM users WHERE active = 1 ORDER BY display_name",
+    ];
+    for q in queries {
+        if let Ok(mut stmt) = conn.prepare(q) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                let out: Vec<(String, String)> = rows
+                    .filter_map(|r| r.ok())
+                    .map(|(id, name, role)| {
+                        if role.is_empty() {
+                            (id, name)
+                        } else {
+                            (id, format!("{name} ({role})"))
+                        }
+                    })
+                    .collect();
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn load_db(
@@ -2021,6 +2211,18 @@ impl App {
             void_reason: String::new(),
             draft_prompt: load_draft_from(&draft_path()),
             draft_sig: String::new(),
+            split_on: false,
+            split_rows: Vec::new(),
+            deposit_open: false,
+            deposit_text: String::new(),
+            deposit_kind: 0,
+            override_open: false,
+            override_users: Vec::new(),
+            override_pick: 0,
+            override_pin: String::new(),
+            override_reason: String::new(),
+            override_approved: None,
+            guardrail_blocked: None,
             screenshot_out,
             frames: 0,
             started,
@@ -2041,6 +2243,25 @@ impl App {
         }
         if args.iter().any(|a| a == "--demo-void") {
             app.void_open = true;
+        }
+        if args.iter().any(|a| a == "--demo-split") {
+            app.split_on = true;
+            app.split_rows = vec![
+                SplitTender {
+                    kind: 0,
+                    amount_text: "50.00".into(),
+                },
+                SplitTender {
+                    kind: 1,
+                    amount_text: String::new(),
+                },
+            ];
+        }
+        if args.iter().any(|a| a == "--demo-deposit") {
+            app.deposit_open = true;
+        }
+        if args.iter().any(|a| a == "--demo-override") {
+            app.open_override();
         }
         app
     }
@@ -2837,7 +3058,12 @@ fn selftest_checkout() -> i32 {
             .expect("write fake sansin mcp");
             std::env::set_var("RP_SANSIN_MCP_CMD", format!("python3 {}", fake_s.display()));
             let fetched = sansin_get_formula_identity(
-                false, "ENS", "SOLID HIDE", "2003", "CLOUD WHITE", "gallon",
+                false,
+                "ENS",
+                "SOLID HIDE",
+                "2003",
+                "CLOUD WHITE",
+                "gallon",
             )
             .expect("fake sansin get_formula");
             if fetched != vec![("LTW".to_string(), "2".to_string(), "13.5".to_string())] {
@@ -2845,13 +3071,22 @@ fn selftest_checkout() -> i32 {
                 return 1;
             }
             // Ambiguous/identity-less path resolves single exact code.
-            let fetched2 = mcp_get_formula("Sansin", "2003", "", "gallon")
-                .expect("fake sansin search+fetch");
+            let fetched2 =
+                mcp_get_formula("Sansin", "2003", "", "gallon").expect("fake sansin search+fetch");
             if fetched2 != fetched {
                 eprintln!("SELFTEST FAIL sansin search+fetch {fetched2:?}");
                 return 1;
             }
-            if sansin_get_formula_identity(false, "ENS", "SOLID HIDE", "2003", "CLOUD WHITE", "quart").is_ok() {
+            if sansin_get_formula_identity(
+                false,
+                "ENS",
+                "SOLID HIDE",
+                "2003",
+                "CLOUD WHITE",
+                "quart",
+            )
+            .is_ok()
+            {
                 eprintln!("SELFTEST FAIL sansin quart must refuse (no stored size)");
                 return 1;
             }
@@ -2956,18 +3191,15 @@ fn selftest_checkout() -> i32 {
             search_text: String::new(),
         };
         if level_index_for_customer(&cust) != 1
-            || price_level_uuid(1).map(|u| u.to_string()).as_deref()
-                != Some(PRICE_LEVELS[1].2)
+            || price_level_uuid(1).map(|u| u.to_string()).as_deref() != Some(PRICE_LEVELS[1].2)
         {
             eprintln!("SELFTEST FAIL customer price level auto-apply");
             return 1;
         }
         // require-PO refusal, then require-job, then clean pass.
-        if guardrail_blocker(&cust, "", "Site A", 0, 10000)
-            .map(|m| m.contains("PO number"))
+        if guardrail_blocker(&cust, "", "Site A", 0, 10000).map(|m| m.contains("PO number"))
             != Some(true)
-            || guardrail_blocker(&cust, "PO-9", "", 0, 10000)
-                .map(|m| m.contains("job name"))
+            || guardrail_blocker(&cust, "PO-9", "", 0, 10000).map(|m| m.contains("job name"))
                 != Some(true)
             || guardrail_blocker(&cust, "PO-9", "Site A", 0, 10000).is_some()
         {
@@ -2976,8 +3208,7 @@ fn selftest_checkout() -> i32 {
         }
         let mut held = cust.clone();
         held.credit_hold = true;
-        if guardrail_blocker(&held, "PO-9", "Site A", 2, 10000)
-            .map(|m| m.contains("CREDIT HOLD"))
+        if guardrail_blocker(&held, "PO-9", "Site A", 2, 10000).map(|m| m.contains("CREDIT HOLD"))
             != Some(true)
             || guardrail_blocker(&held, "PO-9", "Site A", 0, 10000).is_some()
         {
@@ -3019,11 +3250,17 @@ fn selftest_checkout() -> i32 {
         // Live edge: invoice fetch for the completed sale, email
         // queue with real status, Gold preview via price_level_id
         // (entered price stays list $100, level rule makes $80).
-        let (status, fetched) =
-            http_get(&base, &format!("/pos/transactions/{tx_id}/invoice"), Some(&token))
-                .expect("invoice fetch");
+        let (status, fetched) = http_get(
+            &base,
+            &format!("/pos/transactions/{tx_id}/invoice"),
+            Some(&token),
+        )
+        .expect("invoice fetch");
         if status != 200 || fetched["doc_number"].as_str() != Some(doc.as_str()) {
-            eprintln!("SELFTEST FAIL invoice fetch: {}", edge_error(status, &fetched));
+            eprintln!(
+                "SELFTEST FAIL invoice fetch: {}",
+                edge_error(status, &fetched)
+            );
             return 1;
         }
         let (status, queued) = http_post(
@@ -3042,9 +3279,7 @@ fn selftest_checkout() -> i32 {
         )
         .expect("email queue");
         let row_status = queued["status"].as_str().unwrap_or("");
-        if (status != 200 && status != 201)
-            || !matches!(row_status, "queued" | "sent" | "failed")
-        {
+        if (status != 200 && status != 201) || !matches!(row_status, "queued" | "sent" | "failed") {
             eprintln!("SELFTEST FAIL email queue: {}", edge_error(status, &queued));
             return 1;
         }
@@ -3054,9 +3289,8 @@ fn selftest_checkout() -> i32 {
             eprintln!("SELFTEST FAIL level sale must not carry manual_discount_pct");
             return 1;
         }
-        let (status, prev) =
-            http_post(&base, "/pos/carts/price-preview", &gold, Some(&token))
-                .expect("gold preview");
+        let (status, prev) = http_post(&base, "/pos/carts/price-preview", &gold, Some(&token))
+            .expect("gold preview");
         if status != 200 || money_cents(&prev["subtotal"]) != 8000 {
             eprintln!(
                 "SELFTEST FAIL gold preview subtotal={} {}",
@@ -3068,6 +3302,80 @@ fn selftest_checkout() -> i32 {
         eprintln!(
             "SELFTEST slice9 draft+guardrails+invoice/packing+email({row_status})+gold-level ok"
         );
+    }
+    // Slice 10: split tender pure checks + a real split sale
+    // through the edge (cash $60 + card $52 = $112), and manager
+    // override PIN (wrong refused, right approved, audit route).
+    {
+        if split_tender_check(&[(0, 6000), (1, 5200)], 11200) != Ok((11200, 0))
+            || split_tender_check(&[(0, 12000)], 11200) != Ok((12000, 800))
+            || split_tender_check(&[(1, 12000)], 11200).is_ok()
+            || split_tender_check(&[(0, 5000)], 11200).is_ok()
+            || split_tender_check(&[(0, 0), (1, 11200)], 11200).is_ok()
+        {
+            eprintln!("SELFTEST FAIL split_tender_check");
+            return 1;
+        }
+        let mut split = body.clone();
+        split["tenders"] = serde_json::json!([
+            {"kind": "Cash", "amount": {"amount": "60.0000", "currency": "Cad"}, "reference": null},
+            {"kind": "Card", "amount": {"amount": "52.0000", "currency": "Cad"}, "reference": null},
+        ]);
+        let (status, split_sale) =
+            http_post(&base, "/pos/transactions", &split, Some(&token)).expect("split sale");
+        if (status != 200 && status != 201) || money_cents(&split_sale["grand_total"]) != 11356 {
+            // 113.56 = 112 + 3% card surcharge on the $52 card portion
+            eprintln!(
+                "SELFTEST FAIL split sale: {}",
+                edge_error(status, &split_sale)
+            );
+            return 1;
+        }
+        // Override: give the setup admin a PIN in the disposable
+        // DB, then verify wrong/right through the real route.
+        let admin_id: String = {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db");
+            let id: String = conn
+                .query_row("SELECT id FROM users LIMIT 1", [], |r| r.get(0))
+                .expect("admin id");
+            conn.execute(
+                "UPDATE users SET counter_pin_hash = ?1 WHERE id = ?2",
+                rusqlite::params![rp_auth::hash_pin("4821").expect("hash pin"), id],
+            )
+            .expect("set pin");
+            id
+        };
+        let approvers = load_override_users(&db.to_string_lossy());
+        if !approvers.iter().any(|(id, _)| *id == admin_id) {
+            eprintln!("SELFTEST FAIL override approver list: {approvers:?}");
+            return 1;
+        }
+        let (status, _) = http_post(
+            &base,
+            "/pos/auth/override-verify",
+            &serde_json::json!({"user_id": admin_id, "pin": "0000", "reason_code": "selftest"}),
+            Some(&token),
+        )
+        .expect("override wrong pin");
+        if status == 200 {
+            eprintln!("SELFTEST FAIL override accepted wrong PIN");
+            return 1;
+        }
+        let (status, ok) = http_post(
+            &base,
+            "/pos/auth/override-verify",
+            &serde_json::json!({"user_id": admin_id, "pin": "4821", "reason_code": "selftest credit hold"}),
+            Some(&token),
+        )
+        .expect("override right pin");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL override right PIN: {}",
+                edge_error(status, &ok)
+            );
+            return 1;
+        }
+        eprintln!("SELFTEST slice10 split-tender+deposit(layaway above)+override-pin ok");
     }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
@@ -3433,6 +3741,7 @@ impl eframe::App for App {
                 Screen::Settings => self.settings_screen(ui),
             });
         self.modals(&ctx);
+        self.slice10_modals(&ctx);
     }
 }
 
@@ -3605,7 +3914,20 @@ impl App {
             },
             salesperson_id: None,
             lines,
-            tenders: if with_tender {
+            tenders: if with_tender && self.split_on {
+                self.split_rows
+                    .iter()
+                    .map(|r| rp_edge::TenderInput {
+                        kind: match r.kind {
+                            0 => rp_edge::TenderKind::Cash,
+                            1 => rp_edge::TenderKind::Card,
+                            _ => rp_edge::TenderKind::ChargeAccount,
+                        },
+                        amount: Some(money(parse_cents(&r.amount_text))),
+                        reference: None,
+                    })
+                    .collect()
+            } else if with_tender {
                 vec![rp_edge::TenderInput {
                     kind,
                     amount: Some(money(tender_cents)),
@@ -3816,10 +4138,8 @@ impl App {
                 });
             }
             Ok((status, v)) => {
-                self.status_msg = Some((
-                    true,
-                    format!("{what} failed: {}", edge_error(status, &v)),
-                ));
+                self.status_msg =
+                    Some((true, format!("{what} failed: {}", edge_error(status, &v))));
             }
             Err(e) => self.status_msg = Some((true, format!("{what} failed: {e}"))),
         }
@@ -3864,10 +4184,7 @@ impl App {
         ) {
             Ok((200, v)) => render_doc_text(&v, false),
             Ok((status, v)) => {
-                self.status_msg = Some((
-                    true,
-                    format!("Email failed: {}", edge_error(status, &v)),
-                ));
+                self.status_msg = Some((true, format!("Email failed: {}", edge_error(status, &v))));
                 return;
             }
             Err(e) => {
@@ -3909,10 +4226,7 @@ impl App {
                 ));
             }
             Ok((status, v)) => {
-                self.status_msg = Some((
-                    true,
-                    format!("Email failed: {}", edge_error(status, &v)),
-                ));
+                self.status_msg = Some((true, format!("Email failed: {}", edge_error(status, &v))));
             }
             Err(e) => self.status_msg = Some((true, format!("Email failed: {e}"))),
         }
@@ -3978,11 +4292,8 @@ impl App {
                     }
                     if draft.lines.len() > 8 {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "  …and {} more",
-                                draft.lines.len() - 8
-                            ))
-                            .color(theme.muted),
+                            egui::RichText::new(format!("  …and {} more", draft.lines.len() - 8))
+                                .color(theme.muted),
                         );
                     }
                     ui.add_space(8.0);
@@ -3991,8 +4302,7 @@ impl App {
                             .add_sized(
                                 [200.0, 38.0],
                                 egui::Button::new(
-                                    egui::RichText::new("Recover ticket")
-                                        .color(theme.on_accent),
+                                    egui::RichText::new("Recover ticket").color(theme.on_accent),
                                 )
                                 .fill(theme.success),
                             )
@@ -4103,10 +4413,7 @@ impl App {
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(&doc.text)
-                                    .font(egui::FontId::new(
-                                        13.5,
-                                        egui::FontFamily::Monospace,
-                                    ))
+                                    .font(egui::FontId::new(13.5, egui::FontFamily::Monospace))
                                     .color(theme.ink),
                             );
                         });
@@ -4171,10 +4478,8 @@ impl App {
                 });
             }
             if save {
-                let dir = std::path::PathBuf::from(
-                    std::env::var("HOME").unwrap_or_default(),
-                )
-                .join("Downloads");
+                let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("Downloads");
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join(format!("{}.txt", doc.file_stem));
                 self.status_msg = Some(match std::fs::write(&path, &doc.text) {
@@ -4184,6 +4489,113 @@ impl App {
             }
             if close {
                 self.doc_view = None;
+            }
+        }
+    }
+
+    fn slice10_modals(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
+        if self.deposit_open {
+            let (_, _, _, total) = self.totals();
+            let mut take = false;
+            let mut cancel = false;
+            egui::Window::new("F11 Deposit — layaway")
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!("Ticket total {}. Deposit now, balance owing on the layaway (Daily Work). No stock moves yet.", money(total)));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Deposit $");
+                        ui.add_sized([120.0, 34.0],
+                            egui::TextEdit::singleline(&mut self.deposit_text).hint_text("0.00"));
+                        for pct in [25i64, 50] {
+                            if ui.small_button(format!("{pct}%")).clicked() {
+                                let c = total * pct / 100;
+                                self.deposit_text = format!("{}.{:02}", c / 100, c % 100);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for (k, label) in ["Cash", "Card"].iter().enumerate() {
+                            let b = egui::Button::new(*label).fill(
+                                if self.deposit_kind == k { theme.accent } else { theme.panel });
+                            if ui.add_sized([90.0, 32.0], b).clicked() { self.deposit_kind = k; }
+                        }
+                    });
+                    if self.deposit_kind == 1 {
+                        ui.label(egui::RichText::new("Card: standalone terminal — key the deposit amount there.")
+                            .size(15.0).color(theme.muted));
+                    }
+                    let cents = parse_cents(&self.deposit_text);
+                    if cents > 0 && cents <= total {
+                        ui.label(egui::RichText::new(format!("Balance owing after deposit: {}", money(total - cents)))
+                            .color(theme.success).strong());
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([200.0, 38.0],
+                            egui::Button::new(egui::RichText::new("Take deposit").color(theme.on_accent)).fill(theme.success)).clicked() {
+                            take = true;
+                        }
+                        if ui.add_sized([200.0, 38.0], egui::Button::new("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if take {
+                self.take_deposit();
+            } else if cancel {
+                self.deposit_open = false;
+            }
+        }
+        if self.override_open {
+            let mut verify = false;
+            let mut cancel = false;
+            egui::Window::new("Manager override PIN")
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label("A Manager/Admin approves this ticket only. The edge audit-logs the approval; the PIN is never stored.");
+                    ui.add_space(6.0);
+                    if self.override_users.is_empty() {
+                        ui.label(egui::RichText::new("No Manager/Admin user found in the store DB.")
+                            .color(theme.error).strong());
+                    } else {
+                        let current = self.override_users
+                            .get(self.override_pick)
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_default();
+                        egui::ComboBox::from_label("Approver")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, (_, label)) in self.override_users.iter().enumerate() {
+                                    ui.selectable_value(&mut self.override_pick, i, label);
+                                }
+                            });
+                    }
+                    ui.add_sized([440.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.override_pin).password(true).hint_text("Manager PIN"));
+                    ui.add_sized([440.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.override_reason).hint_text("Reason (required, audit-logged)"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([200.0, 38.0],
+                            egui::Button::new(egui::RichText::new("Approve").color(theme.on_accent)).fill(theme.success)).clicked() {
+                            verify = true;
+                        }
+                        if ui.add_sized([200.0, 38.0], egui::Button::new("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if verify {
+                self.verify_override();
+            } else if cancel {
+                self.override_open = false;
+                self.override_pin.clear();
             }
         }
     }
@@ -4611,6 +5023,135 @@ impl App {
         }
     }
 
+    /// Slice 10 F11 Deposit: layaway deposit on the current
+    /// ticket. Edge validates amount (positive, not over total);
+    /// no inventory moves, balance stays owing on the layaway.
+    fn take_deposit(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            self.status_msg = Some((true, "Deposit needs sign-in (live/copy mode) first.".into()));
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+            return;
+        }
+        let cents = parse_cents(&self.deposit_text);
+        let (_, _, _, total) = self.totals();
+        if cents <= 0 || cents > total {
+            self.status_msg = Some((
+                true,
+                format!(
+                    "Deposit must be over $0 and not over the total {}.",
+                    money(total)
+                ),
+            ));
+            return;
+        }
+        let mut sale = self.sale_body(false);
+        sale["tenders"] = serde_json::json!([]);
+        let deposit = serde_json::json!({
+            "kind": if self.deposit_kind == 1 { "Card" } else { "Cash" },
+            "amount": {"amount": format!("{}.{:02}", cents / 100, cents % 100), "currency": "Cad"},
+            "reference": null,
+        });
+        match http_post(
+            &base,
+            "/pos/layaways",
+            &serde_json::json!({"sale": sale, "deposit": deposit}),
+            Some(&token),
+        ) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                self.deposit_open = false;
+                self.deposit_text.clear();
+                self.cart.clear();
+                self.split_on = false;
+                self.split_rows.clear();
+                self.override_approved = None;
+                self.preview = None;
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Deposit {} taken — layaway {} open, {} still owing. See Daily Work.",
+                        money(cents),
+                        v["transaction_id"].as_str().unwrap_or("?"),
+                        money(total - cents)
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg =
+                    Some((true, format!("Deposit failed: {}", edge_error(status, &v))));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Deposit failed: {e}"))),
+        }
+    }
+
+    /// Slice 10 manager override: approvers are Manager/Admin
+    /// users loaded read-only from the store DB (id + label only,
+    /// never PIN hashes). Verification is the edge's job and is
+    /// audit-logged there; the PIN is cleared either way.
+    fn open_override(&mut self) {
+        if self.override_users.is_empty() {
+            self.override_users = load_override_users(&self.db_path);
+        }
+        if self.override_reason.trim().is_empty() {
+            self.override_reason = self
+                .guardrail_blocked
+                .clone()
+                .unwrap_or_else(|| "counter override".into());
+        }
+        self.override_pin.clear();
+        self.override_open = true;
+    }
+
+    fn verify_override(&mut self) {
+        let Some((user_id, label)) = self.override_users.get(self.override_pick).cloned() else {
+            self.status_msg = Some((
+                true,
+                "No Manager/Admin user found in the store DB to approve.".into(),
+            ));
+            return;
+        };
+        if self.override_pin.trim().is_empty() || self.override_reason.trim().is_empty() {
+            self.status_msg = Some((true, "Override needs the manager PIN and a reason.".into()));
+            return;
+        }
+        let Some(base) = self.edge_base.clone() else {
+            self.status_msg = Some((
+                true,
+                "Override needs live/copy mode (edge) to verify the PIN.".into(),
+            ));
+            return;
+        };
+        let body = serde_json::json!({
+            "user_id": user_id,
+            "pin": self.override_pin.trim(),
+            "reason_code": self.override_reason.trim(),
+        });
+        let token = self.session.as_ref().map(|(t, _)| t.clone());
+        let result = http_post(&base, "/pos/auth/override-verify", &body, token.as_deref());
+        self.override_pin.clear();
+        match result {
+            Ok((status, _v)) if status == 200 || status == 201 => {
+                self.override_open = false;
+                self.override_approved = Some(label.clone());
+                self.status_msg = Some((
+                    false,
+                    format!("Manager override approved by {label} — this ticket only. Complete the sale now."),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Override refused: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Override failed: {e}"))),
+        }
+    }
+
     fn complete_sale(&mut self) {
         if self.return_tx.is_some() {
             self.process_return();
@@ -4627,18 +5168,43 @@ impl App {
             self.status_msg = Some((true, "Cart is empty.".into()));
             return;
         }
-        // Slice 9 guardrails: require PO/job, credit hold (charge).
-        if let Some(c) = self
-            .till_customer
-            .and_then(|i| self.customers.get(i))
-            .cloned()
-        {
-            let (_, _, _, total) = self.totals();
-            if let Some(block) =
-                guardrail_blocker(&c, &self.po_number, &self.job_name, self.tender_kind, total)
-            {
-                self.status_msg = Some((true, block));
+        let (_, _, _, total) = self.totals();
+        // Slice 10 split tender: validate before anything posts.
+        if self.split_on {
+            let rows: Vec<(usize, i64)> = self
+                .split_rows
+                .iter()
+                .map(|r| (r.kind, parse_cents(&r.amount_text)))
+                .collect();
+            if let Err(e) = split_tender_check(&rows, total) {
+                self.status_msg = Some((true, e));
                 return;
+            }
+        }
+        // Slice 9 guardrails: require PO/job, credit hold (charge).
+        // A charge row inside a split counts as charge. Slice 10:
+        // a verified manager override bypasses the block once.
+        let effective_kind = if self.split_on && self.split_rows.iter().any(|r| r.kind == 2) {
+            2
+        } else {
+            self.tender_kind
+        };
+        if self.override_approved.is_none() {
+            if let Some(c) = self
+                .till_customer
+                .and_then(|i| self.customers.get(i))
+                .cloned()
+            {
+                if let Some(block) =
+                    guardrail_blocker(&c, &self.po_number, &self.job_name, effective_kind, total)
+                {
+                    self.guardrail_blocked = Some(block.clone());
+                    self.status_msg = Some((
+                        true,
+                        format!("{block} Manager override PIN can approve this ticket."),
+                    ));
+                    return;
+                }
             }
         }
         let body = self.sale_body(true);
@@ -4670,6 +5236,10 @@ impl App {
                 });
                 self.cart.clear();
                 self.cash_text.clear();
+                self.split_on = false;
+                self.split_rows.clear();
+                self.override_approved = None;
+                self.guardrail_blocked = None;
                 self.selected_line = None;
                 self.preview = None;
                 clear_draft_file();
@@ -5003,18 +5573,20 @@ impl App {
                                         && x.name.eq_ignore_ascii_case(&name))
                                 });
                                 let exists = self.colours.iter().any(|x| {
-                                    x.sansin.as_ref().map(|(i, pr, fa)| {
-                                        *i == interior && *pr == product && *fa == family
-                                    }).unwrap_or(false)
+                                    x.sansin
+                                        .as_ref()
+                                        .map(|(i, pr, fa)| {
+                                            *i == interior && *pr == product && *fa == family
+                                        })
+                                        .unwrap_or(false)
                                         && x.code.eq_ignore_ascii_case(&code)
                                         && x.name.eq_ignore_ascii_case(&name)
                                 });
                                 if !exists {
                                     let side = if interior { "Interior" } else { "Exterior" };
                                     let collection = format!("{side} · {product} · {family}");
-                                    let search_text = format!(
-                                        "{code} {name} Sansin {collection}"
-                                    ).to_lowercase();
+                                    let search_text =
+                                        format!("{code} {name} Sansin {collection}").to_lowercase();
                                     self.colours.push(Colour {
                                         system: "Sansin".into(),
                                         code,
@@ -5875,6 +6447,142 @@ impl App {
                             .color(theme.muted),
                         );
                         ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Payment").strong().color(theme.accent));
+                        if !self.split_on {
+                        ui.horizontal(|ui| {
+                            for (i, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                                let btn =
+                                    egui::Button::new(*label).fill(if self.tender_kind == i {
+                                        theme.accent
+                                    } else {
+                                        theme.panel
+                                    });
+                                if ui.add_sized([72.0, 32.0], btn).clicked() {
+                                    self.tender_kind = i;
+                                }
+                            }
+                        });
+                        if self.tender_kind == 0 && !self.split_on {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Tendered $");
+                                ui.add_sized(
+                                    [100.0, 34.0],
+                                    egui::TextEdit::singleline(&mut self.cash_text)
+                                        .hint_text("0.00"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                for (label, cents) in
+                                    [("$20", 2000), ("$50", 5000), ("$100", 10000)]
+                                {
+                                    if ui
+                                        .add_sized([52.0, 30.0], egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        self.cash_text = format!("{}.00", cents / 100);
+                                    }
+                                }
+                                if ui
+                                    .add_sized([58.0, 30.0], egui::Button::new("Exact"))
+                                    .clicked()
+                                {
+                                    self.cash_text = format!("{}.{:02}", total / 100, total % 100);
+                                }
+                            });
+                            let tendered = parse_cents(&self.cash_text);
+                            if tendered > total {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Change due {}",
+                                        money(tendered - total)
+                                    ))
+                                    .strong()
+                                    .color(theme.success)
+                                    .size(16.0),
+                                );
+                            }
+                        }
+                        if self.tender_kind == 1 && !self.split_on {
+                            ui.label(egui::RichText::new(
+                                "Card: standalone terminal — key amount there. Integrated Stripe/Moneris not configured; no card data in POS.")
+                                .size(15.0).color(theme.muted));
+                        }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let split_btn = egui::Button::new("Split tender").fill(
+                                if self.split_on { theme.accent } else { theme.panel },
+                            );
+                            if ui.add_sized([110.0, 30.0], split_btn).clicked() {
+                                self.split_on = !self.split_on;
+                                if self.split_on && self.split_rows.is_empty() {
+                                    self.split_rows = vec![
+                                        SplitTender { kind: 0, amount_text: String::new() },
+                                        SplitTender { kind: 1, amount_text: String::new() },
+                                    ];
+                                }
+                            }
+                            if ui.add_sized([110.0, 30.0], egui::Button::new("Override PIN")).clicked() {
+                                self.open_override();
+                            }
+                        });
+                        if let Some(by) = &self.override_approved {
+                            ui.label(egui::RichText::new(format!("Override approved by {by} (this ticket)"))
+                                .size(15.0).color(theme.success).strong());
+                        }
+                        if self.split_on {
+                            let mut remove: Option<usize> = None;
+                            let mut paid = 0i64;
+                            for i in 0..self.split_rows.len() {
+                                paid += parse_cents(&self.split_rows[i].amount_text);
+                                ui.horizontal(|ui| {
+                                    for (k, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                                        let b = egui::Button::new(*label).fill(
+                                            if self.split_rows[i].kind == k { theme.accent } else { theme.panel },
+                                        );
+                                        if ui.add_sized([50.0, 28.0], b).clicked() {
+                                            self.split_rows[i].kind = k;
+                                        }
+                                    }
+                                    ui.add_sized([60.0, 28.0],
+                                        egui::TextEdit::singleline(&mut self.split_rows[i].amount_text).hint_text("$"));
+                                    if ui.small_button("✕").clicked() { remove = Some(i); }
+                                });
+                            }
+                            if let Some(i) = remove { self.split_rows.remove(i); }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("+ Add tender").clicked() {
+                                    self.split_rows.push(SplitTender { kind: 0, amount_text: String::new() });
+                                }
+                                if ui.small_button("Fill remaining").clicked() {
+                                    let others: i64 = self.split_rows.iter().skip(1)
+                                        .map(|r| parse_cents(&r.amount_text)).sum();
+                                    if let Some(first) = self.split_rows.first_mut() {
+                                        let rem = (total - others).max(0);
+                                        first.amount_text = format!("{}.{:02}", rem / 100, rem % 100);
+                                    }
+                                }
+                            });
+                            let rows: Vec<(usize, i64)> = self.split_rows.iter()
+                                .map(|r| (r.kind, parse_cents(&r.amount_text))).collect();
+                            match split_tender_check(&rows, total) {
+                                Ok((_, change)) if change > 0 => {
+                                    ui.label(egui::RichText::new(format!("Paid {} · Change due {}", money(paid), money(change)))
+                                        .size(15.0).color(theme.success).strong());
+                                }
+                                Ok(_) => {
+                                    ui.label(egui::RichText::new(format!("Paid {} · exact", money(paid)))
+                                        .size(15.0).color(theme.success).strong());
+                                }
+                                Err(e) => {
+                                    ui.label(egui::RichText::new(e).size(15.0).color(theme.error));
+                                }
+                            }
+                            if self.split_rows.iter().any(|r| r.kind == 1) {
+                                ui.label(egui::RichText::new("Card portion may carry the card surcharge — edge total is final.").size(15.0).color(theme.muted));
+                            }
+                        }
                         // Sign-in / session / read-only state
                         if self.edge_base.is_none() {
                             egui::Frame::new()
@@ -5948,66 +6656,6 @@ impl App {
                             );
                         }
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Payment").strong().color(theme.accent));
-                        ui.horizontal(|ui| {
-                            for (i, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
-                                let btn =
-                                    egui::Button::new(*label).fill(if self.tender_kind == i {
-                                        theme.accent
-                                    } else {
-                                        theme.panel
-                                    });
-                                if ui.add_sized([72.0, 32.0], btn).clicked() {
-                                    self.tender_kind = i;
-                                }
-                            }
-                        });
-                        if self.tender_kind == 0 {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Tendered $");
-                                ui.add_sized(
-                                    [100.0, 34.0],
-                                    egui::TextEdit::singleline(&mut self.cash_text)
-                                        .hint_text("0.00"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                for (label, cents) in
-                                    [("$20", 2000), ("$50", 5000), ("$100", 10000)]
-                                {
-                                    if ui
-                                        .add_sized([52.0, 30.0], egui::Button::new(label))
-                                        .clicked()
-                                    {
-                                        self.cash_text = format!("{}.00", cents / 100);
-                                    }
-                                }
-                                if ui
-                                    .add_sized([58.0, 30.0], egui::Button::new("Exact"))
-                                    .clicked()
-                                {
-                                    self.cash_text = format!("{}.{:02}", total / 100, total % 100);
-                                }
-                            });
-                            let tendered = parse_cents(&self.cash_text);
-                            if tendered > total {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Change due {}",
-                                        money(tendered - total)
-                                    ))
-                                    .strong()
-                                    .color(theme.success)
-                                    .size(16.0),
-                                );
-                            }
-                        }
-                        if self.tender_kind == 1 {
-                            ui.label(egui::RichText::new(
-                                "Card: standalone terminal — key amount there. Integrated Stripe/Moneris not configured; no card data in POS.")
-                                .size(15.0).color(theme.muted));
-                        }
                             });
                         ui.add_space(8.0);
                         let can_complete = self.edge_base.is_some()
@@ -6083,6 +6731,7 @@ impl App {
                                 6 => void_clicked = true,
                                 7 => rail_msg = Some("packing".into()),
                                 8 => rail_msg = Some("invoice".into()),
+                                11 => rail_msg = Some("deposit".into()),
                                 12 => rail_msg = Some("email".into()),
                                 2 => rail_msg = Some("search".into()),
                                 n => {
@@ -6108,6 +6757,13 @@ impl App {
                 self.fetch_doc(true);
             } else if msg == "invoice" {
                 self.fetch_doc(false);
+            } else if msg == "deposit" {
+                if self.cart.is_empty() {
+                    self.status_msg =
+                        Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+                } else {
+                    self.deposit_open = true;
+                }
             } else if msg == "email" {
                 self.email_last();
             } else if msg == "search" {
@@ -8368,7 +9024,7 @@ fn main() -> eframe::Result {
             "--demo-doc" => {
                 i += 1; // value read by App::new
             }
-            "--demo-void" => {}
+            "--demo-void" | "--demo-split" | "--demo-deposit" | "--demo-override" => {}
             "--nav" | "--theme" => {
                 i += 1; // value read by load_nav_top / load_theme
             }
@@ -8378,8 +9034,11 @@ fn main() -> eframe::Result {
             "--test-sansin" => {
                 // Real tint-mcp: search Cloud Wh, fetch first identity gallon.
                 let run = (|| -> Result<String, String> {
-                    let p = mcp_call("Sansin", "search_colours",
-                        serde_json::json!({"query": "Cloud Wh", "limit": 25}))?;
+                    let p = mcp_call(
+                        "Sansin",
+                        "search_colours",
+                        serde_json::json!({"query": "Cloud Wh", "limit": 25}),
+                    )?;
                     let hits = p["results"].as_array().cloned().unwrap_or_default();
                     let h = hits.first().ok_or("no Sansin Cloud White hits")?;
                     let lines = sansin_get_formula_identity(
@@ -8397,7 +9056,11 @@ fn main() -> eframe::Result {
                         h["family"].as_str().unwrap_or(""),
                         h["code"].as_str().unwrap_or(""),
                         h["colour"].as_str().unwrap_or(""),
-                        lines.iter().map(|(a, b, d)| format!("{a} {b}x{d}")).collect::<Vec<_>>().join(" + ")
+                        lines
+                            .iter()
+                            .map(|(a, b, d)| format!("{a} {b}x{d}"))
+                            .collect::<Vec<_>>()
+                            .join(" + ")
                     ))
                 })();
                 match run {
