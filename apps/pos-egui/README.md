@@ -123,3 +123,16 @@ never triggers it; read-only launch with no edge only shows a
 banner and never blocks browsing. Writes still need COPY
 MODE/live mode + Admin sign-in; default launch is read-only
 against the real DB.
+Slice 13 (v0.15.0) "Reports tables/CSV + till closeout":
+Reports gains sub-tabs. Reports render as real tables when the
+edge returns rows (array-of-objects detection, money cells as
+amounts, 200-row display cap) with Save CSV to Downloads
+(proper quoting); non-tabular reports keep flattened lines
+(15px). Till closeout (X/Z) tab: load current till, open till
+with opening float, X report (non-resetting), bank deposit
+report, close till (Z) behind a confirm with counted cash /
+retained float / notes, recent closeouts list, and Save CSV
+using the backend `?format=csv` for X/Z/deposit. Day-end cash
+summary + GL ledger still await Kiel's screenshots (labelled,
+not invented); period close/lock has no endpoint yet.
+Modular split step 2: `src/format.rs` extracted verbatim.

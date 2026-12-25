@@ -47,7 +47,8 @@ edge_client::*; use theme::*;` so no call site changed.
 ## Order of extraction (safest first)
 
 1. ✅ `theme`, `config`, `edge_client` (slice 12).
-2. `format` — pure helpers, zero state.
+2. ✅ `format` — pure helpers, zero state (slice 13; also gained
+   report table/CSV helpers `cell_text`/`report_table`/`table_to_csv`).
 3. `mcp` — self-contained; only `config` + `format` deps.
 4. `model` — types every screen shares; do before screens.
 5. `draft` (+ `render_doc_text`).
