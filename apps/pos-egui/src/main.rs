@@ -13,6 +13,17 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 9 (v0.11.0) "Hand over the ticket": F8 invoice / F7 packing
+//! slip preview+print from the last completed transaction (edge
+//! GET /pos/transactions/{id}/invoice, reused not rebuilt), F12
+//! email via POST /pos/email/queue (real queued/sent/failed status,
+//! never fake-sent), ticket autosave to a local draft file with
+//! recovery prompt on launch, F6 void confirm + reason, real
+//! price_level_id sent (level discount no longer mislabelled as
+//! manual_discount_pct; entered unit price is list, the edge matrix
+//! rule applies the level), customer price level auto-applied on
+//! attach, and require-PO / require-job / credit-hold enforcement
+//! at Complete.
 //! Catalog/customers read READ-ONLY from the store DB. Checkout goes
 //! through the embedded rp-edge HTTP API on 127.0.0.1 (same shape as
 //! Tauri) and only against an explicit DB COPY (--checkout-db):
@@ -289,6 +300,7 @@ struct Customer {
     province: String,
     postal: String,
     price_level: String,
+    price_level_id: String,
     credit_limit_cents: i64,
     charge_enabled: bool,
     credit_hold: bool,
@@ -427,6 +439,14 @@ struct App {
     sansin_mcp: Option<SansinMcp>,
     sansin_mcp_failed: bool,
     sansin_queried: Vec<String>,
+    // slice 9: last completed txn (F7/F8/F12), doc preview,
+    // void confirm, ticket autosave/recovery
+    last_txn: Option<LastTxn>,
+    doc_view: Option<DocView>,
+    void_open: bool,
+    void_reason: String,
+    draft_prompt: Option<DraftTicket>,
+    draft_sig: String,
     // screenshot / bench
     screenshot_out: Option<String>,
     frames: u64,
@@ -434,12 +454,339 @@ struct App {
     first_frame_ms: Option<f64>,
 }
 
-const PRICE_LEVELS: [(&str, i64); 4] = [
-    ("Retail", 0),
-    ("Gold −20%", 20),
-    ("WS −25%", 25),
-    ("Platinum −30%", 30),
+/// (label, % off list, fixed price_levels.id seeded by
+/// rp-db::ensure_price_levels — deterministic UUIDv7s, see
+/// crates/rp-db/src/repos.rs PRICE_LEVEL_*_ID).
+const PRICE_LEVELS: [(&str, i64, &str); 4] = [
+    ("Retail", 0, "01a21a4d-4000-7000-8000-000000000001"),
+    ("Gold −20%", 20, "01a21a4d-4000-7000-8000-000000000002"),
+    ("WS −25%", 25, "01a21a4d-4000-7000-8000-000000000003"),
+    ("Platinum −30%", 30, "01a21a4d-4000-7000-8000-000000000004"),
 ];
+
+fn price_level_uuid(idx: usize) -> Option<uuid::Uuid> {
+    PRICE_LEVELS.get(idx).and_then(|(_, _, id)| id.parse().ok())
+}
+
+/// The Till selector index for a customer's stored level: by id
+/// first (exact), then by name, else Retail.
+fn level_index_for_customer(c: &Customer) -> usize {
+    if let Some(i) = PRICE_LEVELS
+        .iter()
+        .position(|(_, _, id)| !c.price_level_id.is_empty() && *id == c.price_level_id)
+    {
+        return i;
+    }
+    let name = c.price_level.trim().to_lowercase();
+    PRICE_LEVELS
+        .iter()
+        .position(|(label, _, _)| label.to_lowercase().starts_with(&name) && !name.is_empty())
+        .unwrap_or(0)
+}
+
+/// Customer guardrails enforced at Complete (slice 9). Pure so the
+/// selftest can assert every refusal. Charge-only rules (credit
+/// hold / charge not enabled / sale alone over the credit limit)
+/// do not block cash/card — a held account can still pay cash.
+/// Balance/overdue is not loaded in the GUI, so it is not invented
+/// here; only the provable checks run.
+fn guardrail_blocker(
+    c: &Customer,
+    po_number: &str,
+    job_name: &str,
+    tender_kind: usize, // 0 cash, 1 card, 2 charge
+    total_cents: i64,
+) -> Option<String> {
+    if c.require_po && po_number.trim().is_empty() {
+        return Some(format!(
+            "{} requires a PO number — enter it in Purchase Order before completing.",
+            c.name
+        ));
+    }
+    if c.require_job && job_name.trim().is_empty() {
+        return Some(format!(
+            "{} requires a job name — enter it in Job / Ship To before completing.",
+            c.name
+        ));
+    }
+    if tender_kind == 2 {
+        if c.credit_hold {
+            return Some(format!(
+                "{} is on CREDIT HOLD — charge is blocked. Take cash/card, or have the hold released on the customer record.",
+                c.name
+            ));
+        }
+        if !c.charge_enabled {
+            return Some(format!(
+                "Charge is not enabled for {} — take cash/card, or enable charge on the customer record.",
+                c.name
+            ));
+        }
+        if c.credit_limit_cents > 0 && total_cents > c.credit_limit_cents {
+            return Some(format!(
+                "This sale ({}) alone exceeds {}'s credit limit ({}) — charge blocked.",
+                money(total_cents),
+                c.name,
+                money(c.credit_limit_cents)
+            ));
+        }
+    }
+    None
+}
+
+/// Last completed transaction, kept so F7/F8/F12 act on it after
+/// the cart has cleared. Customer email/name are snapshotted at
+/// completion (the till customer may change before F12).
+#[derive(Clone)]
+struct LastTxn {
+    id: String,
+    doc: String,
+    customer_id: Option<String>,
+    customer_name: String,
+    customer_email: String,
+}
+
+/// Invoice / packing-slip preview (letter text rendered from the
+/// edge InvoiceView). Print goes through the system printer (`lp`)
+/// when present; Save writes a .txt — both honest, neither faked.
+#[derive(Clone)]
+struct DocView {
+    title: String,
+    file_stem: String,
+    text: String,
+}
+
+/// Ticket autosave draft (slice 9): cart + customer/job/PO/tender
+/// persisted on every mutation so a crash/power loss never loses
+/// the ticket. Local file only — never the store DB.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DraftLine {
+    product_id: String,
+    sku: String,
+    qty: i64,
+    note: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DraftTicket {
+    version: u32,
+    saved_unix: u64,
+    lines: Vec<DraftLine>,
+    customer_id: Option<String>,
+    customer_label: String,
+    price_level: usize,
+    job_name: String,
+    po_number: String,
+    tender_kind: usize,
+    cash_text: String,
+}
+
+fn draft_path() -> std::path::PathBuf {
+    if let Ok(v) = std::env::var("RP_EGUI_DRAFT_PATH") {
+        if !v.trim().is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    config_path()
+        .parent()
+        .map(|d| d.join("ticket-draft.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("ticket-draft.json"))
+}
+
+fn save_draft_to(path: &std::path::Path, draft: &DraftTicket) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    // Write-then-rename so a power cut mid-write cannot leave a
+    // torn draft as the only copy.
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(draft).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn load_draft_from(path: &std::path::Path) -> Option<DraftTicket> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let draft: DraftTicket = serde_json::from_str(&text).ok()?;
+    if draft.version == 1 && !draft.lines.is_empty() {
+        Some(draft)
+    } else {
+        None
+    }
+}
+
+fn clear_draft_file() {
+    let _ = std::fs::remove_file(draft_path());
+}
+
+/// Format a Decimal-as-JSON (string or number) as $x.xx using
+/// string math only — money never goes through float here.
+fn fmt_dec_money(v: &serde_json::Value) -> String {
+    let raw = v
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string());
+    let raw = raw.trim();
+    let (neg, raw) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+    let (whole, frac) = raw.split_once('.').unwrap_or((raw, ""));
+    let mut digits: Vec<u8> = frac.bytes().take(3).collect();
+    while digits.len() < 3 {
+        digits.push(b'0');
+    }
+    let mut cents: i64 = whole.parse::<i64>().unwrap_or(0) * 100
+        + (digits[0] - b'0') as i64 * 10
+        + (digits[1] - b'0') as i64;
+    if digits[2] >= b'5' {
+        cents += 1; // round half up from the 3rd decimal
+    }
+    format!("{}${}.{:02}", if neg && cents != 0 { "-" } else { "" }, cents / 100, cents % 100)
+}
+
+fn fmt_dec_qty(v: &serde_json::Value) -> String {
+    let raw = v
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string());
+    let raw = raw.trim().trim_end_matches('0').trim_end_matches('.');
+    if raw.is_empty() || raw == "-" {
+        "0".into()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Render the edge InvoiceView (GET /pos/transactions/{id}/invoice)
+/// as letter-size plain text. Packing slip: same lines, NO prices,
+/// totals or tenders. Tint formula rides under its line.
+fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
+    let get = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+    let mut out = String::new();
+    out.push_str(&format!("{}\n", get("store_name")));
+    out.push_str(if packing { "PACKING SLIP\n" } else { "INVOICE\n" });
+    let doc = {
+        let d = get("invoice_number");
+        if d.is_empty() { get("doc_number") } else { d }
+    };
+    out.push_str(&format!("Document: {doc}\n"));
+    let created = get("created_at");
+    if !created.is_empty() {
+        out.push_str(&format!("Date: {}\n", &created[..created.len().min(16)].replace('T', " ")));
+    }
+    let cust = &v["customer"];
+    let cname = cust["name"].as_str().unwrap_or("").trim();
+    if !cname.is_empty() {
+        let acct = cust["account_number"].as_str().unwrap_or("").trim();
+        out.push_str(&format!(
+            "Customer: {cname}{}\n",
+            if acct.is_empty() { String::new() } else { format!(" ({acct})") }
+        ));
+    }
+    if let Some(job) = v["job_name"].as_str().filter(|j| !j.trim().is_empty()) {
+        out.push_str(&format!("Job: {job}\n"));
+    }
+    if let Some(po) = v["po_number"].as_str().filter(|j| !j.trim().is_empty()) {
+        out.push_str(&format!("PO: {po}\n"));
+    }
+    if packing {
+        if let Some(ship) = v.get("ship_to").filter(|s| !s.is_null()) {
+            let parts: Vec<String> = ["name", "address_line1", "address_line2", "city", "province", "postal_code"]
+                .iter()
+                .filter_map(|k| ship[*k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string))
+                .collect();
+            if !parts.is_empty() {
+                out.push_str(&format!("Ship to: {}\n", parts.join(", ")));
+            }
+        }
+    }
+    out.push_str(&"-".repeat(72));
+    out.push('\n');
+    if let Some(lines) = v["lines"].as_array() {
+        for l in lines {
+            let sku = l["sku"].as_str().unwrap_or("");
+            let desc = l["description"].as_str().unwrap_or("");
+            let qty = fmt_dec_qty(&l["qty"]);
+            let uom = l["uom"].as_str().unwrap_or("");
+            if packing {
+                out.push_str(&format!("{qty:>6} {uom:<6} {sku:<16} {desc}\n"));
+            } else {
+                out.push_str(&format!(
+                    "{qty:>6} {uom:<6} {sku:<16} {desc}  @ {}  = {}\n",
+                    fmt_dec_money(&l["unit_price"]),
+                    fmt_dec_money(&l["line_total"])
+                ));
+            }
+            if let Some(tint) = l.get("tint").filter(|t| !t.is_null()) {
+                let formula: Vec<String> = tint["formula"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|f| {
+                                format!(
+                                    "{} {} oz",
+                                    f["code"].as_str().unwrap_or("?"),
+                                    fmt_dec_qty(&f["oz"])
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "         Tint: {} {}{}\n",
+                    tint["color_code"].as_str().unwrap_or(""),
+                    tint["color_name"].as_str().unwrap_or(""),
+                    if formula.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", formula.join(" + "))
+                    }
+                ));
+            }
+            if let Some(prompts) = l["prompt_answers"].as_array() {
+                for pa in prompts {
+                    let answer = pa["answer"].as_str().unwrap_or("").trim();
+                    if !answer.is_empty() {
+                        out.push_str(&format!(
+                            "         {}: {answer}\n",
+                            pa["text"].as_str().unwrap_or("Note")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out.push_str(&"-".repeat(72));
+    out.push('\n');
+    if !packing {
+        let t = &v["totals"];
+        out.push_str(&format!("Subtotal: {}\n", fmt_dec_money(&t["subtotal"])));
+        if fmt_dec_money(&t["discounts"]) != "$0.00" {
+            out.push_str(&format!("Discounts: -{}\n", fmt_dec_money(&t["discounts"])));
+        }
+        if fmt_dec_money(&t["eco_fee_total"]) != "$0.00" {
+            out.push_str(&format!("Eco fees: {}\n", fmt_dec_money(&t["eco_fee_total"])));
+        }
+        out.push_str(&format!("GST: {}\n", fmt_dec_money(&t["gst"])));
+        out.push_str(&format!("PST: {}\n", fmt_dec_money(&t["pst"])));
+        out.push_str(&format!("TOTAL: {}\n", fmt_dec_money(&t["grand_total"])));
+        if let Some(tenders) = v["tenders"].as_array() {
+            for td in tenders {
+                out.push_str(&format!(
+                    "Paid {}: {}\n",
+                    td["label"].as_str().unwrap_or("tender"),
+                    fmt_dec_money(&td["amount"])
+                ));
+            }
+        }
+        if fmt_dec_money(&t["change_due"]) != "$0.00" {
+            out.push_str(&format!("Change due: {}\n", fmt_dec_money(&t["change_due"])));
+        }
+    }
+    out.push_str("\nThank you.\n");
+    out
+}
 
 fn parse_milli(s: &str) -> i64 {
     let s = s.trim();
@@ -1169,6 +1516,7 @@ fn load_db(
          COALESCE(c.email,''), COALESCE(c.phone,''), COALESCE(c.address_line1,''), \
          COALESCE(c.city,''), COALESCE(c.province,''), COALESCE(c.postal_code,''), \
          COALESCE((SELECT name FROM price_levels WHERE id=c.price_level_id),''), \
+         COALESCE(c.price_level_id,''), \
          COALESCE(c.credit_limit,'0'), c.charge_enabled, c.credit_hold, \
          COALESCE(c.payment_terms,''), c.require_po_number, c.require_job_name, \
          COALESCE(c.notes,'') FROM customers c \
@@ -1190,12 +1538,13 @@ fn load_db(
                 r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
                 r.get::<_, String>(13)?,
-                r.get::<_, i64>(14)?,
+                r.get::<_, String>(14)?,
                 r.get::<_, i64>(15)?,
-                r.get::<_, String>(16)?,
-                r.get::<_, i64>(17)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, String>(17)?,
                 r.get::<_, i64>(18)?,
-                r.get::<_, String>(19)?,
+                r.get::<_, i64>(19)?,
+                r.get::<_, String>(20)?,
             ))
         }) {
             for row in rows.flatten() {
@@ -1213,6 +1562,7 @@ fn load_db(
                     province,
                     postal,
                     price_level,
+                    price_level_id,
                     credit,
                     charge,
                     hold,
@@ -1242,6 +1592,7 @@ fn load_db(
                     province,
                     postal,
                     price_level,
+                    price_level_id,
                     credit_limit_cents: parse_cents(&credit),
                     charge_enabled: charge != 0,
                     credit_hold: hold != 0,
@@ -1567,7 +1918,7 @@ impl App {
         };
         let daily = load_daily_work(&db_path);
         let colours = load_colours(&db_path);
-        Self {
+        let mut app = Self {
             products,
             customers,
             vendors,
@@ -1664,11 +2015,34 @@ impl App {
             sansin_queried: Vec::new(),
             nav_top: load_nav_top(),
             theme: load_theme(),
+            last_txn: None,
+            doc_view: None,
+            void_open: false,
+            void_reason: String::new(),
+            draft_prompt: load_draft_from(&draft_path()),
+            draft_sig: String::new(),
             screenshot_out,
             frames: 0,
             started,
             first_frame_ms: None,
+        };
+        // Autosave baseline = the seeded cart, so merely launching
+        // never writes a draft; the first real mutation does. A
+        // pending recovery prompt also blocks autosave until the
+        // operator chooses (see autosave_draft).
+        app.draft_sig = app.ticket_sig();
+        // Screenshot/demo harness (labelled DEMO in the preview):
+        // --demo-doc invoice|packing, --demo-void.
+        let args: Vec<String> = std::env::args().collect();
+        for w in args.windows(2) {
+            if w[0] == "--demo-doc" {
+                app.demo_doc(&w[1]);
+            }
         }
+        if args.iter().any(|a| a == "--demo-void") {
+            app.void_open = true;
+        }
+        app
     }
 
     fn unit_cents(&self, p: &Product) -> i64 {
@@ -2524,6 +2898,177 @@ fn selftest_checkout() -> i32 {
         }
         eprintln!("SELFTEST slice6 MCP formula + snapshot + statement run/list ok");
     }
+    // Slice 9: draft round-trip, void-reason/guardrail refusals,
+    // price-level body, invoice/packing render, live invoice fetch
+    // + email queue (real status), Gold preview via price_level_id.
+    {
+        let draft = DraftTicket {
+            version: 1,
+            saved_unix: 1,
+            lines: vec![DraftLine {
+                product_id: product_id.clone(),
+                sku: "SELFTEST-1".into(),
+                qty: 3,
+                note: Some("Gennex 32 shots/fl oz · OC-130".into()),
+            }],
+            customer_id: Some(cust_id.clone()),
+            customer_label: "Selftest Painters".into(),
+            price_level: 1,
+            job_name: "Site A".into(),
+            po_number: "PO-9".into(),
+            tender_kind: 2,
+            cash_text: String::new(),
+        };
+        let draft_file = dir.join("ticket-draft-selftest.json");
+        save_draft_to(&draft_file, &draft).expect("save draft");
+        let back = load_draft_from(&draft_file).expect("load draft");
+        if back.lines.len() != 1
+            || back.lines[0].qty != 3
+            || back.customer_id.as_deref() != Some(cust_id.as_str())
+            || back.price_level != 1
+            || back.po_number != "PO-9"
+            || back.tender_kind != 2
+        {
+            eprintln!("SELFTEST FAIL draft round-trip");
+            return 1;
+        }
+        let cust = Customer {
+            id: cust_id.clone(),
+            account: "ST-1".into(),
+            cust_type: "contractor".into(),
+            name: "Selftest Painters".into(),
+            contact: String::new(),
+            email: "crew@example.invalid".into(),
+            phone: String::new(),
+            address: String::new(),
+            city: String::new(),
+            province: String::new(),
+            postal: String::new(),
+            price_level: "Gold".into(),
+            price_level_id: PRICE_LEVELS[1].2.to_string(),
+            credit_limit_cents: 50000,
+            charge_enabled: true,
+            credit_hold: false,
+            terms: "NET30".into(),
+            require_po: true,
+            require_job: true,
+            notes: String::new(),
+            search_text: String::new(),
+        };
+        if level_index_for_customer(&cust) != 1
+            || price_level_uuid(1).map(|u| u.to_string()).as_deref()
+                != Some(PRICE_LEVELS[1].2)
+        {
+            eprintln!("SELFTEST FAIL customer price level auto-apply");
+            return 1;
+        }
+        // require-PO refusal, then require-job, then clean pass.
+        if guardrail_blocker(&cust, "", "Site A", 0, 10000)
+            .map(|m| m.contains("PO number"))
+            != Some(true)
+            || guardrail_blocker(&cust, "PO-9", "", 0, 10000)
+                .map(|m| m.contains("job name"))
+                != Some(true)
+            || guardrail_blocker(&cust, "PO-9", "Site A", 0, 10000).is_some()
+        {
+            eprintln!("SELFTEST FAIL require PO/job guardrail");
+            return 1;
+        }
+        let mut held = cust.clone();
+        held.credit_hold = true;
+        if guardrail_blocker(&held, "PO-9", "Site A", 2, 10000)
+            .map(|m| m.contains("CREDIT HOLD"))
+            != Some(true)
+            || guardrail_blocker(&held, "PO-9", "Site A", 0, 10000).is_some()
+        {
+            eprintln!("SELFTEST FAIL credit-hold guardrail (charge blocked, cash allowed)");
+            return 1;
+        }
+        // Invoice vs packing render: tint line present in both,
+        // prices/totals only on the invoice.
+        let inv = serde_json::json!({
+            "store_name": "Selftest Store", "invoice_number": doc,
+            "doc_number": doc, "created_at": "2026-12-25T10:00:00Z",
+            "customer": {"name": "Selftest Painters", "account_number": "ST-1"},
+            "job_name": "Site A", "po_number": "PO-9", "ship_to": null,
+            "lines": [{"sku": "SELFTEST-1", "description": "Selftest Gallon",
+                       "qty": "1", "uom": "gal", "unit_price": "80.0000",
+                       "line_total": "80.0000",
+                       "tint": {"color_code": "OC-130", "color_name": "Cloud White",
+                                "formula": [{"code": "Y3", "oz": "0.078"}]},
+                       "prompt_answers": []}],
+            "totals": {"subtotal": "80.0000", "discounts": "0", "eco_fee_total": "0",
+                       "gst": "4.0000", "pst": "5.6000", "grand_total": "89.6000",
+                       "change_due": "0"},
+            "tenders": [{"label": "Cash", "amount": "89.6000"}]
+        });
+        let invoice_text = render_doc_text(&inv, false);
+        let packing_text = render_doc_text(&inv, true);
+        if !invoice_text.contains("INVOICE")
+            || !invoice_text.contains("Tint: OC-130 Cloud White")
+            || !invoice_text.contains("TOTAL: $89.60")
+            || !packing_text.contains("PACKING SLIP")
+            || !packing_text.contains("Tint: OC-130")
+            || packing_text.contains('$')
+            || packing_text.contains("TOTAL")
+            || fmt_dec_money(&serde_json::json!("1.005")) != "$1.01"
+        {
+            eprintln!("SELFTEST FAIL invoice/packing render:\n{invoice_text}\n---\n{packing_text}");
+            return 1;
+        }
+        // Live edge: invoice fetch for the completed sale, email
+        // queue with real status, Gold preview via price_level_id
+        // (entered price stays list $100, level rule makes $80).
+        let (status, fetched) =
+            http_get(&base, &format!("/pos/transactions/{tx_id}/invoice"), Some(&token))
+                .expect("invoice fetch");
+        if status != 200 || fetched["doc_number"].as_str() != Some(doc.as_str()) {
+            eprintln!("SELFTEST FAIL invoice fetch: {}", edge_error(status, &fetched));
+            return 1;
+        }
+        let (status, queued) = http_post(
+            &base,
+            "/pos/email/queue",
+            &serde_json::json!({
+                "recipient": "crew@example.invalid",
+                "subject": format!("Invoice {doc} — Selftest Store"),
+                "body": invoice_text,
+                "customer_id": cust_id,
+                "transaction_id": tx_id,
+                "attachment_type": "invoice",
+                "attachment_ref": doc,
+            }),
+            Some(&token),
+        )
+        .expect("email queue");
+        let row_status = queued["status"].as_str().unwrap_or("");
+        if (status != 200 && status != 201)
+            || !matches!(row_status, "queued" | "sent" | "failed")
+        {
+            eprintln!("SELFTEST FAIL email queue: {}", edge_error(status, &queued));
+            return 1;
+        }
+        let mut gold = body.clone();
+        gold["price_level_id"] = serde_json::json!(PRICE_LEVELS[1].2);
+        if !gold["lines"][0]["manual_discount_pct"].is_null() {
+            eprintln!("SELFTEST FAIL level sale must not carry manual_discount_pct");
+            return 1;
+        }
+        let (status, prev) =
+            http_post(&base, "/pos/carts/price-preview", &gold, Some(&token))
+                .expect("gold preview");
+        if status != 200 || money_cents(&prev["subtotal"]) != 8000 {
+            eprintln!(
+                "SELFTEST FAIL gold preview subtotal={} {}",
+                prev["subtotal"],
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        eprintln!(
+            "SELFTEST slice9 draft+guardrails+invoice/packing+email({row_status})+gold-level ok"
+        );
+    }
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
@@ -2870,6 +3415,7 @@ impl eframe::App for App {
                 });
         }
 
+        self.autosave_draft();
         // ---- main ----
         egui::CentralPanel::default()
             .frame(
@@ -2886,6 +3432,7 @@ impl eframe::App for App {
                 Screen::Reports => self.reports_screen(ui),
                 Screen::Settings => self.settings_screen(ui),
             });
+        self.modals(&ctx);
     }
 }
 
@@ -3015,12 +3562,17 @@ impl App {
                 rp_domain::Currency::Cad,
             )
         };
+        // Slice 9 price-reason fix: entered unit price is LIST and
+        // the real price_level_id rides the sale, so the edge
+        // matrix rule (Gold 20% off list, seeded by
+        // ensure_price_levels) prices the line and the audit trail
+        // records a level discount — not a manual one. Sending the
+        // already-discounted price here would double-discount.
         let lines: Vec<rp_edge::SaleLineInput> = self
             .cart
             .iter()
             .map(|l| {
                 let pr = &self.products[l.product];
-                let off = PRICE_LEVELS[self.price_level].1;
                 rp_edge::SaleLineInput {
                     product_id: pr.id.parse().unwrap_or_default(),
                     sku: pr.sku.clone(),
@@ -3031,18 +3583,10 @@ impl App {
                     } else {
                         pr.uom.clone()
                     },
-                    unit_price: money(self.unit_cents(pr)),
+                    unit_price: money(pr.list_cents),
                     unit_cost: money(pr.cost_cents),
-                    list_unit_price: if off > 0 {
-                        Some(money(pr.list_cents))
-                    } else {
-                        None
-                    },
-                    manual_discount_pct: if off > 0 {
-                        Some(rust_decimal::Decimal::from(off))
-                    } else {
-                        None
-                    },
+                    list_unit_price: None,
+                    manual_discount_pct: None,
                     prompt_answers: Vec::new(),
                 }
             })
@@ -3053,7 +3597,7 @@ impl App {
                 .and_then(|i| self.customers.get(i))
                 .and_then(|c| c.id.parse().ok()),
             job_id: None,
-            price_level_id: None,
+            price_level_id: price_level_uuid(self.price_level),
             job_name: if self.job_name.trim().is_empty() {
                 None
             } else {
@@ -3082,6 +3626,566 @@ impl App {
             discount_card_number: None,
         };
         serde_json::to_value(&input).unwrap_or_default()
+    }
+
+    /// Signature of everything the draft persists; autosave writes
+    /// only when it changes (every mutation, no per-frame IO).
+    fn ticket_sig(&self) -> String {
+        format!(
+            "{:?}|{:?}|{}|{}|{}|{}|{}",
+            self.cart
+                .iter()
+                .map(|l| (l.product, l.qty, l.note.clone()))
+                .collect::<Vec<_>>(),
+            self.till_customer,
+            self.price_level,
+            self.job_name,
+            self.po_number,
+            self.tender_kind,
+            self.cash_text
+        )
+    }
+
+    fn current_draft(&self) -> DraftTicket {
+        let cust = self.till_customer.and_then(|i| self.customers.get(i));
+        DraftTicket {
+            version: 1,
+            saved_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            lines: self
+                .cart
+                .iter()
+                .map(|l| {
+                    let pr = &self.products[l.product];
+                    DraftLine {
+                        product_id: pr.id.clone(),
+                        sku: pr.sku.clone(),
+                        qty: l.qty,
+                        note: l.note.clone(),
+                    }
+                })
+                .collect(),
+            customer_id: cust.map(|c| c.id.clone()),
+            customer_label: cust
+                .map(|c| format!("{} — {}", c.account, c.name))
+                .unwrap_or_else(|| "Walk-in".into()),
+            price_level: self.price_level,
+            job_name: self.job_name.clone(),
+            po_number: self.po_number.clone(),
+            tender_kind: self.tender_kind,
+            cash_text: self.cash_text.clone(),
+        }
+    }
+
+    /// Persist the ticket on every mutation; an emptied cart
+    /// removes the draft. Blocked while a recovery prompt is up
+    /// (the seeded cart must never overwrite the crashed ticket).
+    fn autosave_draft(&mut self) {
+        if self.draft_prompt.is_some() {
+            return;
+        }
+        let sig = self.ticket_sig();
+        if sig == self.draft_sig {
+            return;
+        }
+        self.draft_sig = sig;
+        if self.cart.is_empty() {
+            clear_draft_file();
+        } else if let Err(e) = save_draft_to(&draft_path(), &self.current_draft()) {
+            self.status_msg = Some((true, format!("Ticket autosave failed: {e}")));
+        }
+    }
+
+    fn apply_draft(&mut self, draft: DraftTicket) {
+        let mut cart = Vec::new();
+        let mut missing = 0;
+        for l in &draft.lines {
+            match self.products.iter().position(|p| p.id == l.product_id) {
+                Some(i) => cart.push(CartLine {
+                    product: i,
+                    qty: l.qty.max(1),
+                    note: l.note.clone(),
+                }),
+                None => missing += 1,
+            }
+        }
+        self.cart = cart;
+        self.selected_line = if self.cart.is_empty() { None } else { Some(0) };
+        self.till_customer = draft
+            .customer_id
+            .as_ref()
+            .and_then(|id| self.customers.iter().position(|c| &c.id == id));
+        self.price_level = draft.price_level.min(PRICE_LEVELS.len() - 1);
+        self.job_name = draft.job_name;
+        self.po_number = draft.po_number;
+        self.tender_kind = draft.tender_kind.min(2);
+        self.cash_text = draft.cash_text;
+        self.return_tx = None;
+        self.preview = None;
+        // Draft file stays until Complete/Void/Hold or the next
+        // mutation rewrites it — a second crash still recovers.
+        self.draft_sig = self.ticket_sig();
+        self.status_msg = Some((
+            missing > 0,
+            format!(
+                "Recovered unsaved ticket — {} lines{}.",
+                self.cart.len(),
+                if missing > 0 {
+                    format!(", {missing} unknown products skipped")
+                } else {
+                    String::new()
+                }
+            ),
+        ));
+    }
+
+    /// Screenshot/demo preview from the current cart, labelled
+    /// DEMO — never presented as a real completed sale.
+    fn demo_doc(&mut self, kind: &str) {
+        let packing = kind == "packing";
+        let (sub, gst, pst, total) = self.totals();
+        let dec = |cents: i64| format!("{}.{:02}", cents / 100, (cents % 100).abs());
+        let lines: Vec<serde_json::Value> = self
+            .cart
+            .iter()
+            .map(|l| {
+                let pr = &self.products[l.product];
+                let unit = self.unit_cents(pr);
+                serde_json::json!({
+                    "sku": pr.sku, "description": pr.name, "qty": l.qty.to_string(),
+                    "uom": if pr.uom.is_empty() { "Each".into() } else { pr.uom.clone() },
+                    "unit_price": dec(unit), "line_total": dec(unit * l.qty),
+                    "tint": l.note.as_ref().map(|n| serde_json::json!({
+                        "color_code": "", "color_name": n, "formula": [] })),
+                    "prompt_answers": []
+                })
+            })
+            .collect();
+        let v = serde_json::json!({
+            "store_name": self.store_name, "invoice_number": "DEMO",
+            "doc_number": "DEMO", "created_at": "",
+            "customer": {"name": "Demo customer", "account_number": "DEMO"},
+            "job_name": null, "po_number": null, "ship_to": null,
+            "lines": lines,
+            "totals": {"subtotal": dec(sub), "discounts": "0", "eco_fee_total": "0",
+                       "gst": dec(gst), "pst": dec(pst), "grand_total": dec(total),
+                       "change_due": "0"},
+            "tenders": [{"label": "Cash", "amount": dec(total)}]
+        });
+        self.doc_view = Some(DocView {
+            title: if packing {
+                "Packing slip — DEMO preview".into()
+            } else {
+                "Invoice — DEMO preview".into()
+            },
+            file_stem: "demo".into(),
+            text: render_doc_text(&v, packing),
+        });
+    }
+
+    /// F8 invoice / F7 packing slip for the last completed
+    /// transaction, rendered from the edge InvoiceView.
+    fn fetch_doc(&mut self, packing: bool) {
+        let what = if packing { "Packing slip" } else { "Invoice" };
+        let Some(last) = self.last_txn.clone() else {
+            self.status_msg = Some((
+                true,
+                format!("{what}: no completed sale yet this session — complete a sale first (F4)."),
+            ));
+            return;
+        };
+        let Some((base, token)) = self.edge_auth(what) else {
+            return;
+        };
+        match http_get(
+            &base,
+            &format!("/pos/transactions/{}/invoice", last.id),
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                self.doc_view = Some(DocView {
+                    title: format!("{what} — {}", last.doc),
+                    file_stem: format!(
+                        "{}-{}",
+                        if packing { "packing" } else { "invoice" },
+                        last.doc
+                    ),
+                    text: render_doc_text(&v, packing),
+                });
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("{what} failed: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("{what} failed: {e}"))),
+        }
+    }
+
+    /// F12: email the last invoice via the edge email queue. The
+    /// returned row's real status is reported — queued (no SMTP)
+    /// is never dressed up as sent.
+    fn email_last(&mut self) {
+        let Some(last) = self.last_txn.clone() else {
+            self.status_msg = Some((
+                true,
+                "Email: no completed sale yet this session — complete a sale first (F4).".into(),
+            ));
+            return;
+        };
+        let email = if !last.customer_email.trim().is_empty() {
+            last.customer_email.trim().to_string()
+        } else {
+            self.till_customer
+                .and_then(|i| self.customers.get(i))
+                .map(|c| c.email.trim().to_string())
+                .unwrap_or_default()
+        };
+        if email.is_empty() || !email.contains('@') {
+            self.status_msg = Some((
+                true,
+                format!(
+                    "Email: {} has no email address on file — add one on the customer record, or print with F8.",
+                    last.customer_name
+                ),
+            ));
+            return;
+        }
+        let Some((base, token)) = self.edge_auth("Email") else {
+            return;
+        };
+        let body_text = match http_get(
+            &base,
+            &format!("/pos/transactions/{}/invoice", last.id),
+            Some(&token),
+        ) {
+            Ok((200, v)) => render_doc_text(&v, false),
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Email failed: {}", edge_error(status, &v)),
+                ));
+                return;
+            }
+            Err(e) => {
+                self.status_msg = Some((true, format!("Email failed: {e}")));
+                return;
+            }
+        };
+        let payload = serde_json::json!({
+            "recipient": email,
+            "subject": format!("Invoice {} — {}", last.doc, self.store_name),
+            "body": body_text,
+            "customer_id": last.customer_id,
+            "transaction_id": last.id,
+            "attachment_type": "invoice",
+            "attachment_ref": last.doc,
+        });
+        match http_post(&base, "/pos/email/queue", &payload, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let row_status = v["status"].as_str().unwrap_or("queued").to_string();
+                let err = v["error"].as_str().unwrap_or("").trim().to_string();
+                self.status_msg = Some((
+                    row_status == "failed",
+                    match row_status.as_str() {
+                        "sent" => format!("Invoice {} emailed to {email}.", last.doc),
+                        "failed" => format!(
+                            "Invoice {} email to {email} failed: {err} (kept in the sent log for retry).",
+                            last.doc
+                        ),
+                        _ => format!(
+                            "Invoice {} queued for {email} — not sent yet{}.",
+                            last.doc,
+                            if err.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({err})")
+                            }
+                        ),
+                    },
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Email failed: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Email failed: {e}"))),
+        }
+    }
+
+    fn open_void(&mut self) {
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Nothing to void — cart is empty.".into()));
+            return;
+        }
+        if self.reason_codes.is_empty() {
+            self.refresh_reasons();
+        }
+        self.void_reason.clear();
+        self.void_open = true;
+    }
+
+    fn confirm_void(&mut self) {
+        let reason = self.void_reason.trim().to_string();
+        if reason.is_empty() {
+            self.status_msg = Some((true, "Void needs a reason.".into()));
+            return;
+        }
+        let n = self.cart.len();
+        self.cart.clear();
+        self.selected_line = None;
+        self.return_tx = None;
+        self.preview = None;
+        self.void_open = false;
+        clear_draft_file();
+        self.draft_sig = self.ticket_sig();
+        // The ticket was never persisted to the store DB, so there
+        // is no transaction to void server-side; the reason is
+        // recorded in the status line the operator sees.
+        self.status_msg = Some((
+            false,
+            format!("Sale voided — {n} lines cleared. Reason: {reason}"),
+        ));
+    }
+
+    /// Slice 9 modals: recovery prompt, void confirm, doc preview.
+    fn modals(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
+        if let Some(draft) = self.draft_prompt.clone() {
+            let mut recover = false;
+            let mut discard = false;
+            egui::Window::new("Recover unsaved ticket?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!(
+                        "A ticket was autosaved and never completed: {} lines, customer {}.",
+                        draft.lines.len(),
+                        draft.customer_label
+                    ));
+                    for l in draft.lines.iter().take(8) {
+                        ui.label(
+                            egui::RichText::new(format!("  {} x {}", l.qty, l.sku))
+                                .color(theme.muted),
+                        );
+                    }
+                    if draft.lines.len() > 8 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "  …and {} more",
+                                draft.lines.len() - 8
+                            ))
+                            .color(theme.muted),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Recover ticket")
+                                        .color(theme.on_accent),
+                                )
+                                .fill(theme.success),
+                            )
+                            .clicked()
+                        {
+                            recover = true;
+                        }
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Discard ticket"))
+                            .clicked()
+                        {
+                            discard = true;
+                        }
+                    });
+                });
+            if recover {
+                self.draft_prompt = None;
+                self.screen = Screen::Till;
+                self.apply_draft(draft);
+            } else if discard {
+                self.draft_prompt = None;
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.status_msg = Some((false, "Unsaved ticket discarded.".into()));
+            }
+        }
+        if self.void_open {
+            let mut confirm = false;
+            let mut cancel = false;
+            let presets: Vec<String> = if self.reason_codes.is_empty() {
+                [
+                    "Customer changed mind",
+                    "Wrong items",
+                    "Duplicate ticket",
+                    "Other",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+            } else {
+                self.reason_codes.iter().map(|(_, n)| n.clone()).collect()
+            };
+            egui::Window::new("Void this sale?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!(
+                        "{} lines will be cleared. Pick or type a reason — void is never one accidental keypress.",
+                        self.cart.len()
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in &presets {
+                            let selected = &self.void_reason == preset;
+                            if ui.selectable_label(selected, preset).clicked() {
+                                self.void_reason = preset.clone();
+                            }
+                        }
+                    });
+                    ui.add_sized(
+                        [440.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.void_reason)
+                            .hint_text("Reason (required)"),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Void sale").color(theme.on_accent),
+                                )
+                                .fill(theme.error),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Keep sale"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.confirm_void();
+            } else if cancel {
+                self.void_open = false;
+            }
+        }
+        if let Some(doc) = self.doc_view.clone() {
+            let mut close = false;
+            let mut print = false;
+            let mut save = false;
+            egui::Window::new(&doc.title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(720.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(520.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&doc.text)
+                                    .font(egui::FontId::new(
+                                        13.5,
+                                        egui::FontFamily::Monospace,
+                                    ))
+                                    .color(theme.ink),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [200.0, 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Print").color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            print = true;
+                        }
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Save .txt"))
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui
+                            .add_sized([200.0, 38.0], egui::Button::new("Close"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            if print {
+                use std::io::Write;
+                let result = std::process::Command::new("lp")
+                    .arg("-t")
+                    .arg(&doc.title)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut child| {
+                        if let Some(stdin) = child.stdin.as_mut() {
+                            let _ = stdin.write_all(doc.text.as_bytes());
+                        }
+                        child.wait_with_output()
+                    });
+                self.status_msg = Some(match result {
+                    Ok(out) if out.status.success() => {
+                        (false, format!("Sent {} to the system printer.", doc.title))
+                    }
+                    Ok(out) => (
+                        true,
+                        format!(
+                            "Print failed: {} — use Save .txt.",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                    ),
+                    Err(_) => (
+                        true,
+                        "No system printer command (lp) available — use Save .txt.".into(),
+                    ),
+                });
+            }
+            if save {
+                let dir = std::path::PathBuf::from(
+                    std::env::var("HOME").unwrap_or_default(),
+                )
+                .join("Downloads");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("{}.txt", doc.file_stem));
+                self.status_msg = Some(match std::fs::write(&path, &doc.text) {
+                    Ok(()) => (false, format!("Saved {}", path.display())),
+                    Err(e) => (true, format!("Save failed: {e}")),
+                });
+            }
+            if close {
+                self.doc_view = None;
+            }
+        }
     }
 
     fn edge_auth(&mut self, what: &str) -> Option<(String, String)> {
@@ -3201,6 +4305,8 @@ impl App {
             Ok((status, v)) if status == 200 || status == 201 => {
                 let id = v["hold_id"].as_str().unwrap_or("?").to_string();
                 self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
                 self.selected_line = None;
                 self.preview = None;
                 self.refresh_holds();
@@ -3293,6 +4399,8 @@ impl App {
             Ok((status, v)) if status == 200 || status == 201 => {
                 let id = v["transaction_id"].as_str().unwrap_or("?").to_string();
                 self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
                 self.selected_line = None;
                 self.preview = None;
                 self.status_msg = Some((
@@ -3464,7 +4572,27 @@ impl App {
                     .as_str()
                     .unwrap_or("?")
                     .to_string();
+                self.last_txn = Some(LastTxn {
+                    id: v["transaction_id"].as_str().unwrap_or("").to_string(),
+                    doc: rdoc.clone(),
+                    customer_id: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.id.clone()),
+                    customer_name: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Walk-in".into()),
+                    customer_email: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.email.clone())
+                        .unwrap_or_default(),
+                });
                 self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
                 self.selected_line = None;
                 self.return_tx = None;
                 self.preview = None;
@@ -3499,95 +4627,25 @@ impl App {
             self.status_msg = Some((true, "Cart is empty.".into()));
             return;
         }
-        let (_, _, _, total) = self.totals();
-        let tender_cents = match self.tender_kind {
-            0 => {
-                let c = parse_cents(&self.cash_text);
-                if c <= 0 {
-                    total
-                } else {
-                    c
-                }
+        // Slice 9 guardrails: require PO/job, credit hold (charge).
+        if let Some(c) = self
+            .till_customer
+            .and_then(|i| self.customers.get(i))
+            .cloned()
+        {
+            let (_, _, _, total) = self.totals();
+            if let Some(block) =
+                guardrail_blocker(&c, &self.po_number, &self.job_name, self.tender_kind, total)
+            {
+                self.status_msg = Some((true, block));
+                return;
             }
-            _ => total,
-        };
-        let kind = match self.tender_kind {
-            0 => rp_edge::TenderKind::Cash,
-            1 => rp_edge::TenderKind::Card,
-            _ => rp_edge::TenderKind::ChargeAccount,
-        };
-        let money = |cents: i64| {
-            rp_domain::Money::new(
-                rust_decimal::Decimal::new(cents, 2),
-                rp_domain::Currency::Cad,
-            )
-        };
-        let lines: Vec<rp_edge::SaleLineInput> = self
-            .cart
-            .iter()
-            .map(|l| {
-                let pr = &self.products[l.product];
-                let off = PRICE_LEVELS[self.price_level].1;
-                rp_edge::SaleLineInput {
-                    product_id: pr.id.parse().unwrap_or_default(),
-                    sku: pr.sku.clone(),
-                    description: pr.name.clone(),
-                    qty: rust_decimal::Decimal::from(l.qty),
-                    uom: if pr.uom.is_empty() {
-                        "Each".into()
-                    } else {
-                        pr.uom.clone()
-                    },
-                    unit_price: money(self.unit_cents(pr)),
-                    unit_cost: money(pr.cost_cents),
-                    list_unit_price: if off > 0 {
-                        Some(money(pr.list_cents))
-                    } else {
-                        None
-                    },
-                    manual_discount_pct: if off > 0 {
-                        Some(rust_decimal::Decimal::from(off))
-                    } else {
-                        None
-                    },
-                    prompt_answers: Vec::new(),
-                }
-            })
-            .collect();
-        let input = rp_edge::SaleInput {
-            customer_id: self
-                .till_customer
-                .and_then(|i| self.customers.get(i))
-                .and_then(|c| c.id.parse().ok()),
-            job_id: None,
-            price_level_id: None,
-            job_name: if self.job_name.trim().is_empty() {
-                None
-            } else {
-                Some(self.job_name.trim().to_string())
-            },
-            salesperson_id: None,
-            lines,
-            tenders: vec![rp_edge::TenderInput {
-                kind,
-                amount: Some(money(tender_cents)),
-                reference: None,
-            }],
-            po_number: if self.po_number.trim().is_empty() {
-                None
-            } else {
-                Some(self.po_number.trim().to_string())
-            },
-            signature: None,
-            fulfilment_mode: None,
-            required_by: None,
-            ship_to: None,
-            discount_card_number: None,
-        };
-        let body = serde_json::to_value(&input).unwrap_or_default();
+        }
+        let body = self.sale_body(true);
         match http_post(&base, "/pos/transactions", &body, Some(&token)) {
             Ok((status, v)) if status == 200 || status == 201 => {
                 let doc = v["doc_number"].as_str().unwrap_or("?").to_string();
+                let tx_id = v["transaction_id"].as_str().unwrap_or("").to_string();
                 let grand = v["grand_total"]["amount"]
                     .as_str()
                     .unwrap_or("?")
@@ -3596,14 +4654,31 @@ impl App {
                     .as_str()
                     .unwrap_or("0")
                     .to_string();
+                let cust = self
+                    .till_customer
+                    .and_then(|i| self.customers.get(i))
+                    .cloned();
+                self.last_txn = Some(LastTxn {
+                    id: tx_id,
+                    doc: doc.clone(),
+                    customer_id: cust.as_ref().map(|c| c.id.clone()),
+                    customer_name: cust
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Walk-in".into()),
+                    customer_email: cust.map(|c| c.email).unwrap_or_default(),
+                });
                 self.cart.clear();
                 self.cash_text.clear();
                 self.selected_line = None;
+                self.preview = None;
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
                 self.status_msg = Some((
                     false,
                     format!(
                         "Sale {doc} complete — total ${grand}, change ${change}. \
-                     Recorded in DB copy only."
+                     F8 print invoice · F7 packing slip · F12 email."
                     ),
                 ));
             }
@@ -4011,6 +5086,10 @@ impl App {
                 egui::Key::F6,
                 egui::Key::F7,
                 egui::Key::F8,
+                egui::Key::F9,
+                egui::Key::F10,
+                egui::Key::F11,
+                egui::Key::F12,
             ]
             .iter()
             .position(|k| i.key_pressed(*k))
@@ -4019,11 +5098,10 @@ impl App {
         match fkey {
             Some(4) => self.complete_sale(),
             Some(5) => self.park_hold(),
-            Some(6) => {
-                self.cart.clear();
-                self.selected_line = None;
-                self.status_msg = Some((false, "Sale voided (cart cleared).".into()));
-            }
+            Some(6) => self.open_void(),
+            Some(7) => self.fetch_doc(true),
+            Some(8) => self.fetch_doc(false),
+            Some(12) => self.email_last(),
             Some(2) => {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
@@ -4066,6 +5144,7 @@ impl App {
                         );
                         if self.till_customer.is_some() && ui.button("Clear").clicked() {
                             self.till_customer = None;
+                            self.price_level = 0;
                         }
                     });
                 });
@@ -4108,13 +5187,47 @@ impl App {
                             egui::RichText::new(PRICE_LEVELS[self.price_level].0).size(15.0),
                         )
                         .show_ui(ui, |ui| {
-                            for (i, (name, _)) in PRICE_LEVELS.iter().enumerate() {
+                            for (i, (name, _, _)) in PRICE_LEVELS.iter().enumerate() {
                                 ui.selectable_value(&mut self.price_level, i, *name);
                             }
                         });
                 });
             });
         });
+        if let Some(c) = self
+            .till_customer
+            .and_then(|i| self.customers.get(i))
+            .cloned()
+        {
+            let mut flags: Vec<String> = Vec::new();
+            if c.require_po {
+                flags.push(if self.po_number.trim().is_empty() {
+                    "PO REQUIRED (missing)".into()
+                } else {
+                    "PO required ✓".into()
+                });
+            }
+            if c.require_job {
+                flags.push(if self.job_name.trim().is_empty() {
+                    "JOB REQUIRED (missing)".into()
+                } else {
+                    "Job required ✓".into()
+                });
+            }
+            if c.credit_hold {
+                flags.push("CREDIT HOLD — charge blocked".into());
+            } else if !c.charge_enabled {
+                flags.push("Charge not enabled".into());
+            }
+            if !flags.is_empty() {
+                ui.label(
+                    egui::RichText::new(flags.join("  ·  "))
+                        .strong()
+                        .size(15.0)
+                        .color(theme.error),
+                );
+            }
+        }
         ui.add_space(8.0);
         // Scan/search + fixed results panel (never a popup)
         card(theme, ui, |ui| {
@@ -4968,6 +6081,9 @@ impl App {
                                 4 => complete_clicked = true,
                                 5 => rail_msg = Some("hold".into()),
                                 6 => void_clicked = true,
+                                7 => rail_msg = Some("packing".into()),
+                                8 => rail_msg = Some("invoice".into()),
+                                12 => rail_msg = Some("email".into()),
                                 2 => rail_msg = Some("search".into()),
                                 n => {
                                     rail_msg = Some(format!("F{n} is not wired in this slice yet."))
@@ -4983,13 +6099,17 @@ impl App {
             self.complete_sale();
         }
         if void_clicked {
-            self.cart.clear();
-            self.selected_line = None;
-            self.status_msg = Some((false, "Sale voided (cart cleared).".into()));
+            self.open_void();
         }
         if let Some(msg) = rail_msg {
             if msg == "hold" {
                 self.park_hold();
+            } else if msg == "packing" {
+                self.fetch_doc(true);
+            } else if msg == "invoice" {
+                self.fetch_doc(false);
+            } else if msg == "email" {
+                self.email_last();
             } else if msg == "search" {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
@@ -6441,6 +7561,21 @@ impl App {
                                 .clicked()
                             {
                                 self.till_customer = Some(di);
+                                self.price_level = level_index_for_customer(&c);
+                                let mut notes = vec![format!(
+                                    "Price level {} applied from customer record.",
+                                    PRICE_LEVELS[self.price_level].0
+                                )];
+                                if c.require_po {
+                                    notes.push("PO required.".into());
+                                }
+                                if c.require_job {
+                                    notes.push("Job required.".into());
+                                }
+                                if c.credit_hold {
+                                    notes.push("CREDIT HOLD — charge blocked.".into());
+                                }
+                                self.status_msg = Some((c.credit_hold, notes.join(" ")));
                                 self.screen = Screen::Till;
                             }
                         });
@@ -7018,7 +8153,7 @@ impl App {
                                 .strong()
                                 .color(theme.accent),
                         );
-                        for (name, off) in PRICE_LEVELS {
+                        for (name, off, _) in PRICE_LEVELS {
                             ui.horizontal(|ui| {
                                 ui.add_sized([150.0, 20.0], egui::Label::new(name));
                                 ui.label(money(pr.list_cents * (100 - off) / 100));
@@ -7230,6 +8365,10 @@ fn main() -> eframe::Result {
             "--cust-detail" => {
                 cust_detail_arg = true;
             }
+            "--demo-doc" => {
+                i += 1; // value read by App::new
+            }
+            "--demo-void" => {}
             "--nav" | "--theme" => {
                 i += 1; // value read by load_nav_top / load_theme
             }
