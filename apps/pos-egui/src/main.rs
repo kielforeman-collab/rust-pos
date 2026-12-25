@@ -3209,7 +3209,15 @@ impl App {
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_height(28.0);
+                    // Fixed panel, sized to content: product row +
+                    // colour header + up to 4 colour rows. The grid
+                    // below shrinks internally (available_height).
+                    let panel_h = if q.len() < 2 {
+                        28.0
+                    } else {
+                        38.0 + 30.0 + (self.colour_hits.len().max(1) as f32) * 32.0
+                    };
+                    ui.set_height(panel_h);
                     if q.len() < 2 {
                         ui.label(
                             egui::RichText::new(
