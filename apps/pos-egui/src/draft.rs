@@ -49,6 +49,26 @@ pub(crate) struct DraftTicket {
     pub(crate) job_id: Option<String>,
 }
 
+/// Current draft schema version. Slice 24 (v2) changed the tender
+/// kind index order from [Cash, Card, Charge] to
+/// [Cash, Visa, Mastercard, Amex, Debit, E-Transfer, On Account].
+pub(crate) const DRAFT_VERSION: u32 = 2;
+
+/// Map a stored draft's tender_kind into the current index order.
+/// v1: 0 Cash -> 0, 1 Card -> 1 Visa, 2 Charge -> 6 On Account.
+/// v2: clamp to the 0..6 PAYMENT_KINDS range. Pure for selftest.
+pub(crate) fn map_draft_tender_kind(version: u32, kind: usize) -> usize {
+    match version {
+        1 => match kind {
+            0 => 0,
+            1 => 1,
+            2 => 6,
+            _ => 0,
+        },
+        _ => kind.min(PAYMENT_KINDS.len() - 1),
+    }
+}
+
 pub(crate) fn draft_path() -> std::path::PathBuf {
     if let Ok(v) = std::env::var("RP_EGUI_DRAFT_PATH") {
         if !v.trim().is_empty() {
@@ -76,7 +96,7 @@ pub(crate) fn save_draft_to(path: &std::path::Path, draft: &DraftTicket) -> Resu
 pub(crate) fn load_draft_from(path: &std::path::Path) -> Option<DraftTicket> {
     let text = std::fs::read_to_string(path).ok()?;
     let draft: DraftTicket = serde_json::from_str(&text).ok()?;
-    if draft.version == 1 && !draft.lines.is_empty() {
+    if (draft.version == 1 || draft.version == 2) && !draft.lines.is_empty() {
         Some(draft)
     } else {
         None
@@ -112,7 +132,7 @@ pub(crate) fn render_doc_text(v: &serde_json::Value, packing: bool) -> String {
     if !created.is_empty() {
         out.push_str(&format!(
             "Date: {}\n",
-            &created[..created.len().min(16)].replace('T', " ")
+            created[..created.len().min(16)].replace('T', " ")
         ));
     }
     let cust = &v["customer"];

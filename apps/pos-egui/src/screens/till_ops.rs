@@ -583,27 +583,30 @@ impl App {
         true
     }
 
-    pub(crate) fn complete_sale(&mut self) {
+    /// Post the sale through the edge. Returns true only when the
+    /// sale completed (the slice 24 tender modal closes only then;
+    /// errors keep the modal open with status_text shown).
+    pub(crate) fn complete_sale(&mut self) -> bool {
         if self.return_tx.is_some() {
             self.process_return();
-            return;
+            return false;
         }
         let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
             self.status_msg = Some((
                 true,
-                "Checkout needs COPY MODE (--checkout-db) and sign-in.".into(),
+                "Sign in on the Till to complete sales (live mode or COPY MODE).".into(),
             ));
-            return;
+            return false;
         };
         if self.cart.is_empty() {
             self.status_msg = Some((true, "Cart is empty.".into()));
-            return;
+            return false;
         }
         // Slice 21: split/guardrail checks run against the
         // edge preview total when present (contract/manual).
         let total = self.tender_base_cents();
         if self.below_cost_blocked() {
-            return;
+            return false;
         }
         // Slice 10 split tender: validate before anything posts.
         if self.split_on {
@@ -614,14 +617,14 @@ impl App {
                 .collect();
             if let Err(e) = split_tender_check(&rows, total) {
                 self.status_msg = Some((true, e));
-                return;
+                return false;
             }
         }
-        // Slice 9 guardrails: require PO/job, credit hold (charge).
-        // A charge row inside a split counts as charge. Slice 10:
+        // Slice 9 guardrails: require PO/job, credit hold (On Account).
+        // An On Account row inside a split counts as On Account. Slice 10:
         // a verified manager override bypasses the block once.
-        let effective_kind = if self.split_on && self.split_rows.iter().any(|r| r.kind == 2) {
-            2
+        let effective_kind = if self.split_on && self.split_rows.iter().any(|r| r.kind == 6) {
+            6
         } else {
             self.tender_kind
         };
@@ -639,7 +642,7 @@ impl App {
                         true,
                         format!("{block} Manager override PIN can approve this ticket."),
                     ));
-                    return;
+                    return false;
                 }
             }
         }
@@ -672,6 +675,8 @@ impl App {
                 });
                 self.cart.clear();
                 self.cash_text.clear();
+                self.tender_open = false;
+                self.tender_focus_pending = false;
                 self.split_on = false;
                 self.split_rows.clear();
                 self.override_approved = None;
@@ -697,12 +702,17 @@ impl App {
                      F8 print invoice · F7 packing slip · F12 email."
                     ),
                 ));
+                true
             }
             Ok((status, v)) => {
                 self.status_msg =
                     Some((true, format!("Checkout failed: {}", edge_error(status, &v))));
+                false
             }
-            Err(e) => self.status_msg = Some((true, format!("Checkout failed: {e}"))),
+            Err(e) => {
+                self.status_msg = Some((true, format!("Checkout failed: {e}")));
+                false
+            }
         }
     }
     /// Slice 20 Order Type routing: the Complete button / F4
@@ -713,7 +723,27 @@ impl App {
         match till_primary_action(self.order_type, self.return_tx.is_some()) {
             "quote" => self.record_quote(),
             "hold" => self.park_hold(),
-            _ => self.complete_sale(),
+            "return" => {
+                self.complete_sale();
+            }
+            _ => {
+                // Slice 24: Sale opens the tender modal (F4/button).
+                // Checkout preconditions still fail fast in plain
+                // language, before any dialog opens.
+                if self.cart.is_empty() {
+                    self.status_msg = Some((true, "Cart is empty.".into()));
+                    return;
+                }
+                if self.edge_base.is_none() || self.session.is_none() {
+                    self.status_msg = Some((
+                        true,
+                        "Sign in on the Till to complete sales (live mode or COPY MODE).".into(),
+                    ));
+                    return;
+                }
+                self.tender_open = true;
+                self.tender_focus_pending = true;
+            }
         }
     }
 

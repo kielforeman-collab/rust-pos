@@ -9,22 +9,14 @@ impl App {
         // Slice 21: tender against the edge preview total when
         // present (contract/manual prices included), pre-surcharge.
         let total = self.tender_base_cents();
+        // Slice 24: cash uses the tendered amount (empty = exact
+        // total); every non-cash kind tenders the exact total and
+        // maps to its branded edge kind.
         let tender_cents = match self.tender_kind {
-            0 => {
-                let c = parse_cents(&self.cash_text);
-                if c <= 0 {
-                    total
-                } else {
-                    c
-                }
-            }
+            0 => cash_tendered_cents(&self.cash_text, total),
             _ => total,
         };
-        let kind = match self.tender_kind {
-            0 => rp_edge::TenderKind::Cash,
-            1 => rp_edge::TenderKind::Card,
-            _ => rp_edge::TenderKind::ChargeAccount,
-        };
+        let kind = payment_tender_kind(self.tender_kind);
         let money = |cents: i64| {
             rp_domain::Money::new(
                 rust_decimal::Decimal::new(cents, 2),
@@ -98,11 +90,7 @@ impl App {
                 self.split_rows
                     .iter()
                     .map(|r| rp_edge::TenderInput {
-                        kind: match r.kind {
-                            0 => rp_edge::TenderKind::Cash,
-                            1 => rp_edge::TenderKind::Card,
-                            _ => rp_edge::TenderKind::ChargeAccount,
-                        },
+                        kind: payment_tender_kind(r.kind),
                         amount: Some(money(parse_cents(&r.amount_text))),
                         reference: None,
                     })
@@ -166,7 +154,7 @@ impl App {
     pub(crate) fn current_draft(&self) -> DraftTicket {
         let cust = self.till_customer.and_then(|i| self.customers.get(i));
         DraftTicket {
-            version: 1,
+            version: DRAFT_VERSION,
             saved_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -260,7 +248,8 @@ impl App {
         self.price_level = draft.price_level.min(PRICE_LEVELS.len() - 1);
         self.job_name = draft.job_name;
         self.po_number = draft.po_number;
-        self.tender_kind = draft.tender_kind.min(2);
+        // Slice 24: v1 [Cash, Card, Charge] migrates to v2; v2 clamps.
+        self.tender_kind = map_draft_tender_kind(draft.version, draft.tender_kind);
         self.cash_text = draft.cash_text;
         self.salesperson_pick = draft
             .salesperson_id

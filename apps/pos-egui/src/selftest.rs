@@ -632,11 +632,13 @@ pub(crate) fn selftest_checkout() -> i32 {
         }
         let mut held = cust.clone();
         held.credit_hold = true;
-        if guardrail_blocker(&held, "PO-9", "Site A", 2, 10000).map(|m| m.contains("CREDIT HOLD"))
+        if guardrail_blocker(&held, "PO-9", "Site A", 6, 10000)
+            .map(|m| m.contains("CREDIT HOLD") && m.contains("On Account"))
             != Some(true)
             || guardrail_blocker(&held, "PO-9", "Site A", 0, 10000).is_some()
+            || guardrail_blocker(&cust, "PO-9", "Site A", 6, 10000).is_some()
         {
-            eprintln!("SELFTEST FAIL credit-hold guardrail (charge blocked, cash allowed)");
+            eprintln!("SELFTEST FAIL On Account credit-hold guardrail (blocked, cash allowed)");
             return 1;
         }
         // Invoice vs packing render: tint line present in both,
@@ -2255,14 +2257,6 @@ pub(crate) fn selftest_checkout() -> i32 {
             || till_primary_action(2, false) != "hold"
             || till_primary_action(1, true) != "return"
             || ORDER_TYPES != ["Sale", "Quote", "Hold"]
-            || CASH_DENOMS
-                != [
-                    ("$5", 500),
-                    ("$10", 1000),
-                    ("$20", 2000),
-                    ("$50", 5000),
-                    ("$100", 10000),
-                ]
             || misc_entry(" Delivery ", "2", "25.00") != Ok(("Delivery".to_string(), 2, 2500))
             || misc_entry("", "1", "5.00").is_ok()
             || misc_entry("x", "0", "5.00").is_ok()
@@ -2858,6 +2852,132 @@ pub(crate) fn selftest_checkout() -> i32 {
             return 1;
         }
         eprintln!("SELFTEST slice21 discount+below-cost-pin+contract/job ok");
+    }
+
+    // Slice 24: tender modal payment kinds + letter keys + split
+    // check with new kinds + draft v1 migration. Pure assertions.
+    {
+        if PAYMENT_KINDS
+            != [
+                ("Cash", 'C'),
+                ("Visa", 'V'),
+                ("Mastercard", 'M'),
+                ("Amex", 'A'),
+                ("Debit", 'D'),
+                ("E-Transfer", 'E'),
+                ("On Account", 'O'),
+            ]
+            || PAYMENT_KINDS.iter().any(|(label, _)| *label == "Charge")
+        {
+            eprintln!("SELFTEST FAIL slice24 PAYMENT_KINDS");
+            return 1;
+        }
+        for (i, (_, letter)) in PAYMENT_KINDS.iter().enumerate() {
+            if payment_kind_for_letter(*letter) != Some(i)
+                || payment_kind_for_letter(letter.to_ascii_lowercase()) != Some(i)
+            {
+                eprintln!("SELFTEST FAIL slice24 letter mapping {letter} -> {i}");
+                return 1;
+            }
+        }
+        if payment_kind_for_letter('X').is_some() || payment_kind_for_letter('9').is_some() {
+            eprintln!("SELFTEST FAIL slice24 unknown letter mapping");
+            return 1;
+        }
+        let expected_kinds = [
+            rp_edge::TenderKind::Cash,
+            rp_edge::TenderKind::Visa,
+            rp_edge::TenderKind::Mastercard,
+            rp_edge::TenderKind::Amex,
+            rp_edge::TenderKind::Debit,
+            rp_edge::TenderKind::ETransfer,
+            rp_edge::TenderKind::ChargeAccount,
+        ];
+        for (i, want) in expected_kinds.iter().enumerate() {
+            if payment_tender_kind(i) != *want {
+                eprintln!("SELFTEST FAIL slice24 payment_tender_kind {i}");
+                return 1;
+            }
+        }
+        if cash_tendered_cents("", 11200) != 11200
+            || cash_tendered_cents("120.00", 11200) != 12000
+            || cash_tendered_cents("100.00", 11200) != 10000
+        {
+            eprintln!("SELFTEST FAIL slice24 cash_tendered_cents");
+            return 1;
+        }
+        let visa_over = split_tender_check(&[(1, 12000)], 11200)
+            .err()
+            .unwrap_or_default();
+        if split_tender_check(&[(0, 12000)], 11200) != Ok((12000, 800))
+            || split_tender_check(&[(1, 12000)], 11200).is_ok()
+            || split_tender_check(&[(0, 5000)], 11200).is_ok()
+            || split_tender_check(&[(0, 6000), (1, 5200)], 11200) != Ok((11200, 0))
+            || split_tender_check(&[(6, 11200)], 11200) != Ok((11200, 0))
+            || split_tender_check(&[(0, 2000), (5, 2000), (6, 7200)], 11200) != Ok((11200, 0))
+            || !visa_over.contains("Non-cash")
+        {
+            eprintln!("SELFTEST FAIL slice24 split_tender_check: {visa_over}");
+            return 1;
+        }
+        if DRAFT_VERSION != 2
+            || map_draft_tender_kind(1, 0) != 0
+            || map_draft_tender_kind(1, 1) != 1
+            || map_draft_tender_kind(1, 2) != 6
+            || map_draft_tender_kind(1, 9) != 0
+            || map_draft_tender_kind(2, 0) != 0
+            || map_draft_tender_kind(2, 5) != 5
+            || map_draft_tender_kind(2, 6) != 6
+            || map_draft_tender_kind(2, 99) != 6
+        {
+            eprintln!("SELFTEST FAIL slice24 draft tender mapping");
+            return 1;
+        }
+        let draft_v1 = DraftTicket {
+            version: 1,
+            saved_unix: 4,
+            lines: vec![DraftLine {
+                product_id: product_id.clone(),
+                sku: "SELFTEST-1".into(),
+                qty: 1,
+                note: None,
+                misc_desc: None,
+                misc_unit_cents: None,
+                disc_unit_cents: None,
+                disc_pct_x100: None,
+                disc_reason: None,
+            }],
+            customer_id: None,
+            customer_label: "Walk-in".into(),
+            price_level: 0,
+            job_name: String::new(),
+            po_number: String::new(),
+            tender_kind: 2,
+            cash_text: String::new(),
+            salesperson_id: None,
+            order_type: 0,
+            job_id: None,
+        };
+        let draft_v1_file = dir.join("ticket-draft-selftest24-v1.json");
+        save_draft_to(&draft_v1_file, &draft_v1).expect("save draft24 v1");
+        let back_v1 = load_draft_from(&draft_v1_file).expect("load draft24 v1");
+        if back_v1.version != 1 || map_draft_tender_kind(back_v1.version, back_v1.tender_kind) != 6
+        {
+            eprintln!("SELFTEST FAIL slice24 draft v1 migration");
+            return 1;
+        }
+        let mut draft_v2 = draft_v1;
+        draft_v2.version = DRAFT_VERSION;
+        draft_v2.tender_kind = 5;
+        let draft_v2_file = dir.join("ticket-draft-selftest24-v2.json");
+        save_draft_to(&draft_v2_file, &draft_v2).expect("save draft24 v2");
+        let back_v2 = load_draft_from(&draft_v2_file).expect("load draft24 v2");
+        if back_v2.version != 2 || map_draft_tender_kind(back_v2.version, back_v2.tender_kind) != 5
+        {
+            eprintln!("SELFTEST FAIL slice24 draft v2 load");
+            return 1;
+        }
+        eprintln!("SELFTEST slice24 tender kinds+letters+split+guardrail+draft-v1 ok");
     }
 
     println!(
