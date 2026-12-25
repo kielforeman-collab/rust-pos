@@ -659,7 +659,7 @@ impl App {
                         "Point of Sale — till: search/scan, colours, tender, split tender, returns.",
                         "Inventory — stock, items, pricing; Customers — records, jobs, charge accounts.",
                         "Purchasing — POs; Reports — edge reports (day-end/GL pending).",
-                        "Settings — store, tax, users, hardware, pricing, tint, backup.",
+                        "Settings — store, tax/eco rates (BC EHF UNVERIFIED), users, hardware, pricing, tint, backup, SMTP email.",
                     ] {
                         ui.label(line);
                     }

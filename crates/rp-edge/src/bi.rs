@@ -436,7 +436,7 @@ impl Edge {
                     .to_string(),
             ));
         };
-        let Some(config) = self.smtp_config()? else {
+        let Some(config) = self.smtp_config().await? else {
             let deliveries = rp_reports::read_outbox_manifest(&dir)?;
             let total = deliveries.len();
             let skipped = deliveries.iter().filter(|d| d.status == "sent").count();

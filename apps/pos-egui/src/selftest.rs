@@ -3000,6 +3000,63 @@ pub(crate) fn selftest_checkout() -> i32 {
         eprintln!("SELFTEST slice24 tender kinds+letters+split+guardrail+draft-v1 ok");
     }
 
+    // Slice 26: tax/eco + SMTP editor pure assertions (live
+    // endpoint checks land with the backend contract; no real
+    // DB, password never printed).
+    {
+        use crate::screens::settings::{
+            parse_tax_eco_response, rate_percent_label, smtp_post_body, tax_eco_changes,
+            valid_decimal_text,
+        };
+        if valid_decimal_text("0.09975", 1).as_deref() != Some("0.09975")
+            || valid_decimal_text("5%", 1).is_some()
+            || valid_decimal_text("-1", 1000).is_some()
+            || rate_percent_label("0.05").as_deref() != Some("5%")
+        {
+            eprintln!("SELFTEST FAIL slice26 decimal validation");
+            return 1;
+        }
+        let v = serde_json::json!({
+            "tax_rates": [{"id": "t1", "kind": "GST", "rate": "0.05"}],
+            "eco_fee_rates": [{"id": "e1", "category": "stain",
+                           "min_volume_ml": 101, "max_volume_ml": 1000, "fee": "0.75"}],
+            "preset_rates_unverified": true,
+            "unverified_note": "UNVERIFIED: BC EHF sample table"
+        });
+        let (tax, eco, label) = parse_tax_eco_response(&v);
+        if tax.len() != 1
+            || eco.len() != 1
+            || !label.contains("UNVERIFIED")
+            || tax_eco_changes(&tax, &eco)
+                .map(|c| !c.is_empty())
+                .unwrap_or(true)
+        {
+            eprintln!("SELFTEST FAIL slice26 tax-eco parse/body");
+            return 1;
+        }
+        let body = smtp_post_body(
+            "mail.example.com",
+            "587",
+            "starttls",
+            "store@example.com",
+            "",
+            "store@example.com",
+            true,
+        );
+        match body {
+            Ok(b) if b["password"] == "" && b["tls"] == "starttls" => {}
+            _ => {
+                eprintln!("SELFTEST FAIL slice26 smtp blank-password body");
+                return 1;
+            }
+        }
+        if smtp_post_body("mail.example.com", "0", "tls", "", "", "a@b.co", false).is_ok() {
+            eprintln!("SELFTEST FAIL slice26 smtp bad port accepted");
+            return 1;
+        }
+        eprintln!("SELFTEST slice26 tax-eco+smtp validation ok");
+    }
+
     println!(
         "SELFTEST OK doc={} grand_total={} change_due={} preview=112.00 \
               hold+resume ok quote ok return_doc={} refund={} db={}",
