@@ -12,12 +12,25 @@ pub(crate) fn not_implemented(mode: &str) -> ! {
     std::process::exit(2);
 }
 
-pub(crate) fn parse_date(text: Option<String>) -> Result<NaiveDate, String> {
+/// Parse an optional `--date`; `default` (store-local today,
+/// slice 21) applies when omitted — never UTC today, which is
+/// tomorrow every evening west of UTC.
+pub(crate) fn parse_date(text: Option<String>, default: NaiveDate) -> Result<NaiveDate, String> {
     match text {
-        None => Ok(chrono::Utc::now().date_naive()),
+        None => Ok(default),
         Some(text) => {
             NaiveDate::from_str(&text).map_err(|_| format!("date must be YYYY-MM-DD, got {text:?}"))
         }
+    }
+}
+
+/// Store-local today for CLI date defaults (slice 21), via the
+/// store row's IANA timezone; UTC only when the store row is
+/// absent/unparseable (the `store_timezone` fallback).
+pub(crate) async fn store_today(pool: &rp_db::AnyPool, store_id: uuid::Uuid) -> NaiveDate {
+    match rp_reports::store_timezone(pool, store_id).await {
+        Ok((_, tz)) => rp_reports::local_today(tz),
+        Err(_) => chrono::Utc::now().date_naive(),
     }
 }
 

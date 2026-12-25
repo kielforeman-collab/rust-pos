@@ -29,7 +29,7 @@ pub async fn daily_usage(
     let org = org_id(&state)?;
     let store = store_id(query.store_id, &state)?;
     let explicit_date = match query.date {
-        Some(_) => Some(report_date(query.date)?),
+        Some(_) => Some(report_date(query.date, chrono::Utc::now().date_naive())?),
         None => None,
     };
     let store_row = rp_db::get_store(&pool, store).await.map_err(db_err)?;
@@ -63,7 +63,11 @@ pub async fn low_stock(
 ) -> ApiResult<serde_json::Value> {
     let pool = pool(&state)?;
     let store = store_id(query.store_id, &state)?;
-    let date = report_date(query.date)?;
+    // Store-local default, like daily-usage above (slice 21).
+    let (_, tz) = rp_reports::store_timezone(&pool, store)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let date = report_date(query.date, rp_reports::local_today(tz))?;
     rp_reports::low_stock_report(&pool, store, date, &[])
         .await
         .map(|report| Json(serde_json::to_value(report).expect("report serialises")))

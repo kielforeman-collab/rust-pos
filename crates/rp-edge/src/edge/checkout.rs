@@ -169,32 +169,60 @@ pub(super) fn reject_gift_card_tender(kind: TenderKind) -> Result<(), EdgeError>
 }
 
 impl Edge {
-    /// Below-cost manual discounts need a Manager/Admin at the
-    /// till. There is no override credential in `SaleInput` —
-    /// the manager-override PIN flow is a separate verify call
-    /// the till makes — so the server-side gate is the signed-in
-    /// cashier's role (`PosPriceOverride`, Manager/Admin only):
-    /// a manually discounted line priced below cost is rejected
-    /// unless that user holds it. Scoped to manual-discount
-    /// lines only: matrix / promo / discount-card pricing below
-    /// cost is a configured pricing decision, not a clerk edit,
-    /// and stays allowed. Cost is the higher of the line's
-    /// entered cost and the product's stored standard cost, so
-    /// understating the entered cost cannot slip under the gate.
-    /// An unknown cashier (no session, no till, user row not
-    /// synced, unmapped role) fails closed.
-    async fn enforce_below_cost_manual_discounts(
+    /// Below-cost manual discounts need manager authority.
+    /// Two ways to hold it (slice 21): the signed-in cashier's
+    /// own role (`PosPriceOverride`, Manager/Admin only), or a
+    /// manager override PIN verified for this ticket — the till
+    /// names the approver in `price_override_approver_id` and
+    /// checkout honours it only when that user holds
+    /// `PosPriceOverride` AND a successful `override` audit row
+    /// for them exists from the last 15 minutes, so naming a
+    /// manager without their PIN approves nothing. Returns the
+    /// validated approver (stamped on price exceptions), or
+    /// `None` when no valid approval was claimed.
+    /// Scoped to manual lines only (discount % or explicit
+    /// manual unit price): matrix / promo / discount-card
+    /// pricing below cost is a configured pricing decision,
+    /// not a clerk edit, and stays allowed. Cost is the higher
+    /// of the line's entered cost and the product's stored
+    /// standard cost, so understating the entered cost cannot
+    /// slip under the gate. Unknown users fail closed.
+    pub(crate) async fn enforce_below_cost_manual_discounts(
         &self,
         input: &SaleInput,
         priced: &crate::pricing::PricedSale,
         cashier_id: Option<Uuid>,
-    ) -> Result<(), EdgeError> {
+    ) -> Result<Option<Uuid>, EdgeError> {
+        // Validate a claimed approver once, whether or not any
+        // line turns out below cost: the stamp on the price
+        // exception must name a real approval, never a claim.
+        let validated_approver = match input.price_override_approver_id {
+            Some(approver_id) => {
+                let holds_permission = rp_db::get_user_by_id(&self.pool, approver_id)
+                    .await
+                    .ok()
+                    .and_then(|user| rp_auth::role_from_id(user.role_id))
+                    .is_some_and(|role| role.has_permission(rp_auth::Permission::PosPriceOverride));
+                let recently_verified = holds_permission
+                    && rp_db::recent_override_approval(
+                        &self.pool,
+                        self.config.org_id,
+                        approver_id,
+                        Utc::now() - chrono::Duration::minutes(15),
+                    )
+                    .await
+                    .unwrap_or(false);
+                recently_verified.then_some(approver_id)
+            }
+            None => None,
+        };
         let mut below_cost: Vec<String> = Vec::new();
         for (entered, line) in input.lines.iter().zip(&priced.lines) {
-            let Some(discount_pct) = entered.manual_discount_pct else {
-                continue;
-            };
-            if discount_pct <= Decimal::ZERO {
+            let manual = entered
+                .manual_discount_pct
+                .is_some_and(|pct| pct > Decimal::ZERO)
+                || entered.manual_unit_price.is_some();
+            if !manual {
                 continue;
             }
             let stored_cost = rp_db::get_product(&self.pool, line.product_id)
@@ -211,8 +239,8 @@ impl Edge {
                 ));
             }
         }
-        if below_cost.is_empty() {
-            return Ok(());
+        if below_cost.is_empty() || validated_approver.is_some() {
+            return Ok(validated_approver);
         }
         let actor = match cashier_id {
             Some(actor) => Some(actor),
@@ -231,10 +259,11 @@ impl Edge {
             None => false,
         };
         if allowed {
-            Ok(())
+            Ok(validated_approver)
         } else {
             Err(EdgeError::Forbidden(format!(
-                "manual discount below cost requires a Manager or Admin: {}",
+                "manual discount below cost requires a Manager or Admin \
+                 (manager override PIN): {}",
                 below_cost.join("; ")
             )))
         }
@@ -385,7 +414,8 @@ impl Edge {
         // Below-cost manual discount gate: after pricing (the
         // final unit price is what counts), before any tender
         // resolution or card authorization.
-        self.enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
+        let validated_approver = self
+            .enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
             .await?;
         let pre_surcharge = priced
             .subtotal
@@ -637,17 +667,38 @@ impl Edge {
                     },
                 )
                 .await?;
-                // Price exception (Wave 5 #18): one audit row per
-                // manually discounted line, in the same
-                // transaction as the sale. The till already folded
-                // the discount into `unit_price`; pricing may have
-                // moved the final price further (matrix / promo),
-                // so original / edited / final are all recorded.
-                if let Some(discount_pct) = input.lines[index].manual_discount_pct
-                    && discount_pct > Decimal::ZERO
-                {
-                    let entered = &input.lines[index];
+                // Price exception (Wave 5 #18, slice 21): one
+                // audit row per manually discounted line, in the
+                // same transaction as the sale. Wave 5 tills fold
+                // the discount into `unit_price` and pricing may
+                // move the final price further (matrix / promo);
+                // slice 21 explicit manual prices ARE the final
+                // price. Original / edited / final, the clerk's
+                // reason and the validated approver are all
+                // recorded so the row says what actually happened.
+                let entered_line = &input.lines[index];
+                let manual_pct = entered_line
+                    .manual_discount_pct
+                    .filter(|pct| *pct > Decimal::ZERO);
+                if manual_pct.is_some() || entered_line.manual_unit_price.is_some() {
+                    let entered = entered_line;
                     let final_price = line.unit_price.amount();
+                    let original_price = entered
+                        .list_unit_price
+                        .unwrap_or(entered.unit_price)
+                        .amount();
+                    // A manual price with no reported percent
+                    // derives it from original -> final, so the
+                    // report never shows a 0% manual edit.
+                    let discount_pct = manual_pct.unwrap_or_else(|| {
+                        if original_price.is_zero() {
+                            Decimal::ZERO
+                        } else {
+                            ((original_price - final_price) / original_price
+                                * Decimal::from(100))
+                            .round_dp(4)
+                        }
+                    });
                     let margin_amount = final_price - line.unit_cost.amount();
                     let margin_pct = if final_price.is_zero() {
                         None
@@ -668,16 +719,23 @@ impl Edge {
                             sku: line.sku.clone(),
                             description: line.description.clone(),
                             qty: line.qty,
-                            original_unit_price: entered
-                                .list_unit_price
+                            original_unit_price: original_price,
+                            edited_unit_price: entered
+                                .manual_unit_price
                                 .unwrap_or(entered.unit_price)
                                 .amount(),
-                            edited_unit_price: entered.unit_price.amount(),
                             final_unit_price: final_price,
                             unit_cost: line.unit_cost.amount(),
                             margin_amount,
                             margin_pct,
                             discount_pct,
+                            reason: entered
+                                .manual_discount_reason
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|reason| !reason.is_empty())
+                                .map(str::to_string),
+                            approved_by_user_id: validated_approver,
                             created_at: now,
                         },
                     )

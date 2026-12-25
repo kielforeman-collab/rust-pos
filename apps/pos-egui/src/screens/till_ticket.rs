@@ -6,7 +6,9 @@ use crate::*;
 
 impl App {
     pub(crate) fn sale_body(&self, with_tender: bool) -> serde_json::Value {
-        let (_, _, _, total) = self.totals();
+        // Slice 21: tender against the edge preview total when
+        // present (contract/manual prices included), pre-surcharge.
+        let total = self.tender_base_cents();
         let tender_cents = match self.tender_kind {
             0 => {
                 let c = parse_cents(&self.cash_text);
@@ -55,8 +57,18 @@ impl App {
                     },
                     unit_price: money(self.line_list_cents(l)),
                     unit_cost: money(pr.cost_cents),
-                    list_unit_price: None,
-                    manual_discount_pct: None,
+                    // Slice 21: manual discount/override. List
+                    // stays the entered price; the explicit
+                    // manual unit price is the final price (no
+                    // level/contract stacking), pct + reason
+                    // record why on the price exception.
+                    list_unit_price: l.disc.as_ref().map(|_| money(self.line_list_cents(l))),
+                    manual_discount_pct: l
+                        .disc
+                        .as_ref()
+                        .map(|d| rust_decimal::Decimal::new(d.pct_x100, 2)),
+                    manual_discount_reason: l.disc.as_ref().map(|d| d.reason.clone()),
+                    manual_unit_price: l.disc.as_ref().map(|d| money(d.unit_cents)),
                     prompt_answers: Vec::new(),
                 }
             })
@@ -66,7 +78,9 @@ impl App {
                 .till_customer
                 .and_then(|i| self.customers.get(i))
                 .and_then(|c| c.id.parse().ok()),
-            job_id: None,
+            // Slice 21: picked customer job, so job contract
+            // pricing rules apply at the edge.
+            job_id: self.job_pick.as_ref().and_then(|id| id.parse().ok()),
             price_level_id: price_level_uuid(self.price_level),
             job_name: if self.job_name.trim().is_empty() {
                 None
@@ -112,6 +126,12 @@ impl App {
             required_by: None,
             ship_to: None,
             discount_card_number: None,
+            // Slice 21: manager who PIN-approved this ticket;
+            // the edge validates it against the override audit.
+            price_override_approver_id: self
+                .override_approver_id
+                .as_ref()
+                .and_then(|id| id.parse().ok()),
         };
         serde_json::to_value(&input).unwrap_or_default()
     }
@@ -120,10 +140,16 @@ impl App {
     /// only when it changes (every mutation, no per-frame IO).
     pub(crate) fn ticket_sig(&self) -> String {
         format!(
-            "{:?}|{:?}|{}|{}|{}|{}|{}|{:?}|{}",
+            "{:?}|{:?}|{}|{}|{}|{}|{}|{:?}|{}|{:?}",
             self.cart
                 .iter()
-                .map(|l| (l.product, l.qty, l.note.clone(), l.misc.clone()))
+                .map(|l| (
+                    l.product,
+                    l.qty,
+                    l.note.clone(),
+                    l.misc.clone(),
+                    l.disc.clone()
+                ))
                 .collect::<Vec<_>>(),
             self.till_customer,
             self.price_level,
@@ -132,7 +158,8 @@ impl App {
             self.tender_kind,
             self.cash_text,
             self.salesperson_pick,
-            self.order_type
+            self.order_type,
+            self.job_pick
         )
     }
 
@@ -156,6 +183,9 @@ impl App {
                         note: l.note.clone(),
                         misc_desc: l.misc.as_ref().map(|(d, _)| d.clone()),
                         misc_unit_cents: l.misc.as_ref().map(|(_, c)| *c),
+                        disc_unit_cents: l.disc.as_ref().map(|d| d.unit_cents),
+                        disc_pct_x100: l.disc.as_ref().map(|d| d.pct_x100),
+                        disc_reason: l.disc.as_ref().map(|d| d.reason.clone()),
                     }
                 })
                 .collect(),
@@ -173,6 +203,7 @@ impl App {
                 .and_then(|i| self.salespeople.get(i))
                 .map(|(id, _)| id.clone()),
             order_type: self.order_type,
+            job_id: self.job_pick.clone(),
         }
     }
 
@@ -208,6 +239,14 @@ impl App {
                         (Some(d), Some(c)) => Some((d.clone(), c)),
                         _ => None,
                     },
+                    disc: match (l.disc_unit_cents, l.disc_pct_x100, &l.disc_reason) {
+                        (Some(unit_cents), Some(pct_x100), Some(reason)) => Some(LineDiscount {
+                            unit_cents,
+                            pct_x100,
+                            reason: reason.clone(),
+                        }),
+                        _ => None,
+                    },
                 }),
                 None => missing += 1,
             }
@@ -228,6 +267,7 @@ impl App {
             .as_ref()
             .and_then(|id| self.salespeople.iter().position(|(sid, _)| sid == id));
         self.order_type = draft.order_type.min(2);
+        self.job_pick = draft.job_id;
         self.return_tx = None;
         self.preview = None;
         // Draft file stays until Complete/Void/Hold or the next

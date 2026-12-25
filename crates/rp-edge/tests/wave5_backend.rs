@@ -334,6 +334,8 @@ fn sale_input(manual_discount_pct: Option<Decimal>) -> SaleInput {
             unit_cost: money("50.0000"),
             list_unit_price,
             manual_discount_pct,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![TenderInput {
@@ -347,6 +349,7 @@ fn sale_input(manual_discount_pct: Option<Decimal>) -> SaleInput {
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
         job_name: None,
         price_level_id: None,
     }
@@ -419,6 +422,114 @@ async fn checkout_manual_discount_records_price_exception() {
         .await
         .unwrap();
     assert_eq!(report.summary.count, 1);
+}
+
+/// Slice 21: explicit manual unit price is the final price,
+/// reason + validated approver land on the exception, and a
+/// below-cost manual price needs manager authority — cashier
+/// alone refused, naming a manager without a recent PIN
+/// verification refused, recent override audit approves.
+#[tokio::test]
+async fn manual_unit_price_below_cost_needs_validated_approver() {
+    let (edge, users) = seeded_edge().await;
+    let today = Utc::now().date_naive();
+    let manual_sale = |unit: &str, approver: Option<Uuid>| {
+        let mut input = sale_input(Some(dec("60")));
+        input.lines[0].unit_price = money("100.0000");
+        input.lines[0].list_unit_price = Some(money("100.0000"));
+        input.lines[0].manual_unit_price = Some(money(unit));
+        input.lines[0].manual_discount_reason = Some("damaged can".to_string());
+        input.price_override_approver_id = approver;
+        input
+    };
+    // Below cost ($40 < $50 cost), cashier, no approver: refused.
+    let err = edge
+        .checkout_as(
+            manual_sale("40.0000", None),
+            &MockTerminal::new(),
+            Some(users.cashier.id()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below cost"), "{err}");
+    // Naming the manager without a PIN verification: refused.
+    let err = edge
+        .checkout_as(
+            manual_sale("40.0000", Some(users.manager.id())),
+            &MockTerminal::new(),
+            Some(users.cashier.id()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below cost"), "{err}");
+    // A stale override audit (an hour old) does not approve.
+    // (record_audit_log stamps now, so write the row directly
+    // via a backdated insert is not exposed; instead verify
+    // the recent-approval helper window directly.)
+    assert!(
+        !rp_db::recent_override_approval(
+            edge.pool(),
+            Uuid::from_u128(ORG_ID),
+            users.manager.id(),
+            Utc::now() - chrono::Duration::minutes(15),
+        )
+        .await
+        .unwrap()
+    );
+    // Manager PIN verified (audit row written by the verify
+    // path): the same sale completes at the manual price.
+    rp_db::verify_manager_override(
+        edge.pool(),
+        "manager@example.invalid",
+        &rp_auth::OverrideCredential::Pin(rp_auth_http::test_support::TEST_PIN.to_string()),
+        "Below-cost line discount: BM-REGAL-1G",
+        Some(users.cashier.id()),
+    )
+    .await
+    .unwrap();
+    let completed = edge
+        .checkout_as(
+            manual_sale("40.0000", Some(users.manager.id())),
+            &MockTerminal::new(),
+            Some(users.cashier.id()),
+        )
+        .await
+        .unwrap();
+    // 2 x $40 manual + US/CA tax on $80.
+    assert!(completed.grand_total.amount() > dec("80"));
+    let report = edge
+        .price_exception_report(Uuid::from_u128(STORE_ID), today, today)
+        .await
+        .unwrap();
+    assert_eq!(report.summary.count, 1);
+    let row = &report.exceptions[0];
+    assert_eq!(row.original_unit_price.amount(), dec("100.0000"));
+    assert_eq!(row.edited_unit_price.amount(), dec("40.0000"));
+    assert_eq!(row.final_unit_price.amount(), dec("40.0000"));
+    assert_eq!(row.reason.as_deref(), Some("damaged can"));
+    assert_eq!(row.approved_by_user_id, Some(users.manager.id()));
+    // Above-cost manual price needs no approver and records
+    // no approver stamp even if one is named without a PIN
+    // audit for a different manager... (manager audit is
+    // recent here, so use the cashier as named approver:
+    // no permission, never stamped).
+    edge.checkout_as(
+        manual_sale("90.0000", Some(users.cashier.id())),
+        &MockTerminal::new(),
+        Some(users.cashier.id()),
+    )
+    .await
+    .unwrap();
+    let report = edge
+        .price_exception_report(Uuid::from_u128(STORE_ID), today, today)
+        .await
+        .unwrap();
+    assert_eq!(report.summary.count, 2);
+    assert_eq!(report.exceptions[1].approved_by_user_id, None);
+    assert_eq!(
+        report.exceptions[1].final_unit_price.amount(),
+        dec("90.0000")
+    );
 }
 
 async fn call(

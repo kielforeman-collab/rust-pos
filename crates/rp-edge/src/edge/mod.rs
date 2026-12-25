@@ -683,6 +683,8 @@ impl Edge {
                     promotion_id: l.promotion_id,
                     promotion_name: l.promotion_name.clone(),
                     discount_card_applied: l.discount_card_applied,
+                    rule_id: l.rule_id,
+                    manual_price_applied: l.manual_price_applied,
                 })
                 .collect(),
             subtotal: priced.subtotal,
@@ -744,6 +746,29 @@ impl Edge {
             {
                 return Err(EdgeError::InvalidInput(
                     "line prices must use the store currency".to_string(),
+                ));
+            }
+            // Slice 21 manual price / reason: same up-front
+            // refusal for nonsense that would poison pricing or
+            // the exception report.
+            if let Some(manual) = line.manual_unit_price {
+                if manual.currency() != self.currency() {
+                    return Err(EdgeError::InvalidInput(
+                        "line prices must use the store currency".to_string(),
+                    ));
+                }
+                if manual.amount() < Decimal::ZERO {
+                    return Err(EdgeError::InvalidInput(format!(
+                        "manual unit price must not be negative: {}",
+                        manual.amount()
+                    )));
+                }
+            }
+            if let Some(reason) = &line.manual_discount_reason
+                && reason.trim().chars().count() > 200
+            {
+                return Err(EdgeError::InvalidInput(
+                    "manual discount reason must be 200 characters or fewer".to_string(),
                 ));
             }
         }
@@ -941,6 +966,8 @@ pub(crate) mod test_support {
                 unit_cost: Money::from_units(50, Currency::Usd),
                 list_unit_price: None,
                 manual_discount_pct: None,
+                manual_discount_reason: None,
+                manual_unit_price: None,
                 prompt_answers: Vec::new(),
             }],
             tenders: vec![TenderInput {
@@ -954,6 +981,7 @@ pub(crate) mod test_support {
             required_by: None,
             ship_to: None,
             discount_card_number: None,
+            price_override_approver_id: None,
         }
     }
 

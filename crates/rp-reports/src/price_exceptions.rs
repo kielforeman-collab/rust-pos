@@ -64,6 +64,14 @@ pub struct PriceExceptionRow {
     /// What this line's manual edit gave away:
     /// `(original - edited) * qty`.
     pub discount_amount: Money,
+    /// Clerk-entered reason (slice 21); `None` from older tills.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Manager/Admin whose override PIN approved the price
+    /// (slice 21), validated at checkout; `None` when no
+    /// approval was needed/given.
+    #[serde(default)]
+    pub approved_by_user_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -124,6 +132,9 @@ impl PriceExceptionReport {
                 },
                 row.cashier_name.as_deref().unwrap_or("—"),
             ));
+            if let Some(reason) = &row.reason {
+                out.push_str(&format!("    reason: {reason}\n"));
+            }
         }
         out
     }
@@ -142,11 +153,11 @@ fn csv_field(field: &str) -> String {
 /// three unit prices, cost, margin, discount percent and amount.
 pub fn render_price_exceptions_csv(report: &PriceExceptionReport) -> String {
     let mut out = String::from(
-        "created_at,doc_number,cashier_id,cashier_name,sku,description,qty,original_unit_price,edited_unit_price,final_unit_price,unit_cost,margin_amount,margin_pct,discount_pct,discount_amount\n",
+        "created_at,doc_number,cashier_id,cashier_name,sku,description,qty,original_unit_price,edited_unit_price,final_unit_price,unit_cost,margin_amount,margin_pct,discount_pct,discount_amount,reason,approved_by_user_id\n",
     );
     for row in &report.exceptions {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             row.created_at.to_rfc3339(),
             csv_field(&row.doc_number),
             row.cashier_id.map(|id| id.to_string()).unwrap_or_default(),
@@ -165,6 +176,10 @@ pub fn render_price_exceptions_csv(report: &PriceExceptionReport) -> String {
             },
             row.discount_pct,
             row.discount_amount.amount(),
+            csv_field(row.reason.as_deref().unwrap_or_default()),
+            row.approved_by_user_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
         ));
     }
     out
@@ -225,6 +240,8 @@ pub async fn price_exception_report(
                 margin_pct: row.margin_pct,
                 discount_pct: row.discount_pct,
                 discount_amount: Money::new(discount_amount, currency),
+                reason: row.reason,
+                approved_by_user_id: row.approved_by_user_id,
                 created_at: row.created_at,
             }
         })
@@ -371,6 +388,8 @@ mod tests {
                     Some((margin / final_dec * Decimal::from(100)).round_dp(4))
                 },
                 discount_pct: dec(discount_pct),
+                reason: None,
+                approved_by_user_id: None,
                 created_at: created,
             },
         )

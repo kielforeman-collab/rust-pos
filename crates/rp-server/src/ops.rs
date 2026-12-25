@@ -13,7 +13,7 @@ use rp_jobs::{
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::db::{open_pool, parse_date, store_currency};
+use crate::db::{open_pool, parse_date, store_currency, store_today};
 
 pub(crate) async fn run_reports(
     db: String,
@@ -23,14 +23,14 @@ pub(crate) async fn run_reports(
     date: Option<String>,
     currency_flag: Option<String>,
 ) -> ! {
-    let date = match parse_date(date) {
+    let pool = open_pool(&db).await;
+    let date = match parse_date(date, store_today(&pool, store_id).await) {
         Ok(date) => date,
         Err(err) => {
             eprintln!("rp-server reports: {err}");
             std::process::exit(2);
         }
     };
-    let pool = open_pool(&db).await;
     let value = match kind.as_str() {
         "daily-usage" => {
             let currency = store_currency(&pool, store_id, currency_flag).await;
@@ -157,7 +157,8 @@ pub(crate) async fn run_jobs(args: JobsRunArgs) -> ! {
         email_outbox,
         email_recipients,
     } = args;
-    let report_date = match parse_date(date) {
+    let pool = open_pool(&db).await;
+    let report_date = match parse_date(date, store_today(&pool, store_id).await) {
         Ok(date) => date,
         Err(err) => {
             eprintln!("rp-server jobs run: {err}");
@@ -176,7 +177,6 @@ pub(crate) async fn run_jobs(args: JobsRunArgs) -> ! {
         },
         None => Decimal::from_str("1.5").unwrap(),
     };
-    let pool = open_pool(&db).await;
     let currency = store_currency(&pool, store_id, currency_flag).await;
     let mut ctx = JobContext::new(pool, org_id, store_id, currency);
     ctx.report_date = Some(report_date);
@@ -217,8 +217,7 @@ pub(crate) async fn run_jobs(args: JobsRunArgs) -> ! {
     std::process::exit(0);
 }
 
-pub(crate) fn default_period() -> String {
-    let today = chrono::Utc::now().date_naive();
+pub(crate) fn default_period(today: NaiveDate) -> String {
     let (year, month) = if today.month() == 1 {
         (today.year() - 1, 12)
     } else {
@@ -235,12 +234,15 @@ pub(crate) async fn run_statements(
     out: Option<PathBuf>,
     typst_bin: Option<PathBuf>,
 ) -> ! {
-    let period = period.unwrap_or_else(default_period);
+    let pool = open_pool(&db).await;
+    let period = match period {
+        Some(period) => period,
+        None => default_period(store_today(&pool, store_id).await),
+    };
     if NaiveDate::parse_from_str(&format!("{period}-01"), "%Y-%m-%d").is_err() {
         eprintln!("rp-server statements run: --period must be YYYY-MM, got {period:?}");
         std::process::exit(2);
     }
-    let pool = open_pool(&db).await;
     let currency = store_currency(&pool, store_id, None).await;
     let (org_name, store_name) = match (
         rp_db::get_organization(&pool, org_id).await,
@@ -504,7 +506,7 @@ async fn run_journal_export(
             std::process::exit(2);
         }
     };
-    let today = chrono::Utc::now().date_naive();
+    let today = store_today(&pool, store_id).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let start = match start {
         None => month_start,

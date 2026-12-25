@@ -76,11 +76,23 @@ fn bi_range(
     ))
 }
 
+/// Store-local today for BI date defaults (slice 21): the
+/// reports bucket by store-local date, so a UTC default asked
+/// for tomorrow every evening west of UTC. `store_id` is the
+/// queried store, else this edge's store.
+async fn bi_today(edge: &Edge, store_id: Option<Uuid>) -> NaiveDate {
+    let store_id = store_or_default(edge, store_id);
+    match rp_reports::store_timezone(edge.pool(), store_id).await {
+        Ok((_, tz)) => rp_reports::local_today(tz),
+        Err(_) => chrono::Utc::now().date_naive(),
+    }
+}
+
 pub(super) async fn bi_kpi(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiKpiQuery>,
 ) -> Result<Json<KpiDashboard>, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let (start, end) = bi_range(&query.start, &query.end, today, today)?;
     let as_of = match &query.as_of {
         None => end,
@@ -103,7 +115,7 @@ pub(super) async fn bi_dashboard(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiKpiQuery>,
 ) -> Result<Json<DashboardAggregate>, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let (start, end) = bi_range(&query.start, &query.end, today, today)?;
     edge.dashboard_aggregate(store_or_default(&edge, query.store_id), start, end)
         .await
@@ -150,7 +162,7 @@ pub(super) async fn bi_slow_stock(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiSlowStockQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let as_of = bi_date("as_of", &query.as_of, today)?;
     let slow_months = bi_months("slow_months", &query.slow_months, 6)?;
     let dead_months = bi_months("dead_months", &query.dead_months, 12)?;
@@ -203,7 +215,7 @@ pub(super) async fn bi_credit_hold(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiCreditHoldQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, None).await;
     let as_of = bi_date("as_of", &query.as_of, today)?;
     let report = edge.credit_hold_report(as_of).await.map_err(err_response)?;
     match query.format.as_deref() {
@@ -231,7 +243,7 @@ pub(super) async fn bi_eco(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiEcoQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, None).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let (start, end) = bi_range(&query.start, &query.end, month_start, today)?;
     let report = edge
@@ -264,7 +276,7 @@ pub(super) async fn bi_tax_remittance(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiEcoQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, None).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let (start, end) = bi_range(&query.start, &query.end, month_start, today)?;
     if start > end {
@@ -299,7 +311,7 @@ pub(super) async fn bi_inquiry(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiInquiryQuery>,
 ) -> Result<Json<Vec<InquiryRow>>, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let (start, end) = bi_range(&query.start, &query.end, today, today)?;
     let inquiry = AdHocInquiry {
         start,
@@ -341,7 +353,7 @@ pub(super) async fn bi_accounting_export(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiAccountingExportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let (start, end) = bi_range(&query.start, &query.end, month_start, today)?;
     let journal =
@@ -401,7 +413,7 @@ pub(super) async fn bi_price_exceptions(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiPriceExceptionsQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let (from, to) = match &query.date {
         Some(_) if query.from.is_some() || query.to.is_some() => {
             return Err(bad_request(
@@ -464,7 +476,7 @@ pub(super) async fn bi_sales_reports(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiSalesReportsQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let from = bi_date("from", &query.from, month_start)?;
     let to = bi_date("to", &query.to, today)?;
@@ -655,7 +667,7 @@ pub(super) async fn bi_same_store(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiSameStoreQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let from = bi_date("from", &query.from, month_start)?;
     let to = bi_date("to", &query.to, today)?;
@@ -701,10 +713,11 @@ pub struct BiStandardReportQuery {
 
 /// Month-to-date `[from, to]` defaults shared by the standard
 /// period reports; a reversed range is a 400.
-fn standard_range(
+async fn standard_range(
+    edge: &Edge,
     query: &BiStandardReportQuery,
 ) -> Result<(NaiveDate, NaiveDate), (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(edge, query.store_id).await;
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let from = bi_date("from", &query.from, month_start)?;
     let to = bi_date("to", &query.to, today)?;
@@ -735,7 +748,7 @@ pub(super) async fn bi_sales_breakdown(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiStandardReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let (from, to) = standard_range(&query)?;
+    let (from, to) = standard_range(&edge, &query).await?;
     let dimension = standard_dimension(&query, rp_reports::SalesDimension::Category)?;
     let report = edge
         .sales_breakdown_report(store_or_default(&edge, query.store_id), from, to, dimension)
@@ -756,7 +769,7 @@ pub(super) async fn bi_gross_margin(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiStandardReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let (from, to) = standard_range(&query)?;
+    let (from, to) = standard_range(&edge, &query).await?;
     let dimension = standard_dimension(&query, rp_reports::SalesDimension::Category)?;
     if !matches!(
         dimension,
@@ -786,7 +799,7 @@ pub(super) async fn bi_returns_by_reason(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiStandardReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let (from, to) = standard_range(&query)?;
+    let (from, to) = standard_range(&edge, &query).await?;
     let report = edge
         .returns_by_reason_report(store_or_default(&edge, query.store_id), from, to)
         .await
@@ -806,7 +819,7 @@ pub(super) async fn bi_open_documents(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiStandardReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let today = chrono::Utc::now().date_naive();
+    let today = bi_today(&edge, query.store_id).await;
     let as_of = bi_date("as_of", &query.as_of, today)?;
     let report = edge
         .open_documents_aging_report(store_or_default(&edge, query.store_id), as_of)
@@ -828,7 +841,7 @@ pub(super) async fn bi_shrinkage(
     State(edge): State<Arc<Edge>>,
     Query(query): Query<BiStandardReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
-    let (from, to) = standard_range(&query)?;
+    let (from, to) = standard_range(&edge, &query).await?;
     let report = edge
         .shrinkage_report(query.store_id, from, to)
         .await

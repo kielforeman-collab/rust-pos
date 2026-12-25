@@ -91,9 +91,20 @@ impl JobContext {
         }
     }
 
-    /// The date a daily job reports on.
-    pub fn report_date(&self) -> NaiveDate {
-        self.report_date.unwrap_or_else(|| Utc::now().date_naive())
+    /// The date a daily job reports on: the explicit override,
+    /// else store-local today (slice 21 — UTC today asked for
+    /// tomorrow's empty report every evening west of UTC, the
+    /// same class slice 3 fixed for the HQ daily-usage report).
+    /// A missing/unparseable store timezone falls back to UTC,
+    /// labelled as such by `store_timezone`.
+    pub async fn report_date(&self) -> NaiveDate {
+        if let Some(date) = self.report_date {
+            return date;
+        }
+        match rp_reports::store_timezone(&self.pool, self.store_id).await {
+            Ok((_, tz)) => rp_reports::local_today(tz),
+            Err(_) => Utc::now().date_naive(),
+        }
     }
 }
 

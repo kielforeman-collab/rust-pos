@@ -17,6 +17,14 @@ pub(crate) struct DraftLine {
     pub(crate) misc_desc: Option<String>,
     #[serde(default)]
     pub(crate) misc_unit_cents: Option<i64>,
+    /// Slice 21 line discount/override (unit cents, pct x100,
+    /// reason) — a recovered ticket keeps its manual price.
+    #[serde(default)]
+    pub(crate) disc_unit_cents: Option<i64>,
+    #[serde(default)]
+    pub(crate) disc_pct_x100: Option<i64>,
+    #[serde(default)]
+    pub(crate) disc_reason: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -36,6 +44,9 @@ pub(crate) struct DraftTicket {
     pub(crate) salesperson_id: Option<String>,
     #[serde(default)]
     pub(crate) order_type: usize,
+    /// Slice 21 picked customer job (contract pricing).
+    #[serde(default)]
+    pub(crate) job_id: Option<String>,
 }
 
 pub(crate) fn draft_path() -> std::path::PathBuf {

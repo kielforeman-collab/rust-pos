@@ -120,6 +120,9 @@ pub struct PricedLine {
     /// True when the discount-card candidate beat the
     /// matrix/level and promo prices on this line.
     pub discount_card_applied: bool,
+    /// True when an explicit manual unit price (slice 21) set
+    /// this line, replacing matrix/promo/card pricing.
+    pub manual_price_applied: bool,
 }
 
 /// Priced lines plus the pre-surcharge totals.
@@ -328,6 +331,22 @@ pub async fn price_lines(
                 discount_card_applied = true;
             }
         }
+        // Explicit manual unit price (slice 21): the clerk's
+        // entered price IS the final price. It replaces — never
+        // stacks with — matrix/contract, promo and card pricing,
+        // so what the till showed is what the customer pays.
+        // The winning rule/promo/card naming is cleared: none
+        // of them set this price.
+        let mut manual_price_applied = false;
+        let mut rule_id = outcome.rule_id;
+        if let Some(manual) = line.manual_unit_price {
+            unit_price = manual;
+            manual_price_applied = true;
+            rule_id = None;
+            promotion_id = None;
+            promotion_name = None;
+            discount_card_applied = false;
+        }
         let line_total = unit_price.mul_decimal(qty);
         let (tax_amount, eco_fee) =
             tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty, tax_exemption.exempt)?;
@@ -346,10 +365,11 @@ pub async fn price_lines(
             line_total,
             tax_amount,
             eco_fee_amount: eco_fee,
-            rule_id: outcome.rule_id,
+            rule_id,
             promotion_id,
             promotion_name,
             discount_card_applied,
+            manual_price_applied,
         });
     }
 

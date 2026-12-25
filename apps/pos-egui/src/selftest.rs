@@ -86,6 +86,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             ),
             list_unit_price: None,
             manual_discount_pct: None,
+            manual_discount_reason: None,
+            manual_unit_price: None,
             prompt_answers: Vec::new(),
         }],
         tenders: vec![rp_edge::TenderInput {
@@ -102,6 +104,7 @@ pub(crate) fn selftest_checkout() -> i32 {
         required_by: None,
         ship_to: None,
         discount_card_number: None,
+        price_override_approver_id: None,
     };
     let body = serde_json::to_value(&input).expect("serialize sale");
     let (status, sale) =
@@ -551,6 +554,9 @@ pub(crate) fn selftest_checkout() -> i32 {
                 note: Some("Gennex 32 shots/fl oz · OC-130".into()),
                 misc_desc: None,
                 misc_unit_cents: None,
+                disc_unit_cents: None,
+                disc_pct_x100: None,
+                disc_reason: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -561,6 +567,7 @@ pub(crate) fn selftest_checkout() -> i32 {
             cash_text: String::new(),
             salesperson_id: None,
             order_type: 0,
+            job_id: None,
         };
         let draft_file = dir.join("ticket-draft-selftest.json");
         save_draft_to(&draft_file, &draft).expect("save draft");
@@ -2505,6 +2512,9 @@ pub(crate) fn selftest_checkout() -> i32 {
                 note: Some("Miscellaneous".into()),
                 misc_desc: Some("Delivery charge (selftest)".into()),
                 misc_unit_cents: Some(2500),
+                disc_unit_cents: None,
+                disc_pct_x100: None,
+                disc_reason: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -2515,6 +2525,7 @@ pub(crate) fn selftest_checkout() -> i32 {
             cash_text: "60.00".into(),
             salesperson_id: Some(rep_id.clone()),
             order_type: 1,
+            job_id: None,
         };
         let draft20_file = dir.join("ticket-draft-selftest20.json");
         save_draft_to(&draft20_file, &draft20).expect("save draft20");
@@ -2528,6 +2539,325 @@ pub(crate) fn selftest_checkout() -> i32 {
             return 1;
         }
         eprintln!("SELFTEST slice20 misc+salesperson+order-type+AR+map ok");
+    }
+
+    // Slice 21: per-line discount/override (manual price is
+    // final, reason + approver recorded), below-cost PIN gate,
+    // contract + job pricing at preview, draft keeps discount.
+    {
+        // Pure helpers: exact integer percent math.
+        if parse_pct_x100("10") != Some(1000)
+            || parse_pct_x100("12.5") != Some(1250)
+            || parse_pct_x100("12.555") != Some(1256)
+            || parse_pct_x100("abc").is_some()
+            || discounted_unit_cents(10000, 1000) != 9000
+            || discounted_unit_cents(9999, 1250) != 8749
+            || pct_x100_from_prices(10000, 9000) != 1000
+            || discount_entry(0, "10", "", "damaged can", 10000)
+                != Ok(LineDiscount {
+                    unit_cents: 9000,
+                    pct_x100: 1000,
+                    reason: "damaged can".into(),
+                })
+            || discount_entry(1, "", "85.00", "goodwill", 10000).map(|d| (d.unit_cents, d.pct_x100))
+                != Ok((8500, 1500))
+            || discount_entry(0, "10", "", "  ", 10000).is_ok()
+            || discount_entry(0, "0", "", "x", 10000).is_ok()
+            || discount_entry(1, "", "100.00", "x", 10000).is_ok()
+        {
+            eprintln!("SELFTEST FAIL slice21 discount helpers");
+            return 1;
+        }
+        let line21 = |manual: &str, pct: &str, reason: &str| {
+            serde_json::json!({
+                "product_id": product_id,
+                "sku": "SELFTEST-1",
+                "description": "Selftest Gallon",
+                "qty": "1",
+                "uom": "gal",
+                "unit_price": {"amount": "100.00", "currency": "Cad"},
+                "unit_cost": {"amount": "50.00", "currency": "Cad"},
+                "list_unit_price": {"amount": "100.00", "currency": "Cad"},
+                "manual_discount_pct": pct,
+                "manual_discount_reason": reason,
+                "manual_unit_price": {"amount": manual, "currency": "Cad"},
+                "prompt_answers": []
+            })
+        };
+        let sale21 = |line: serde_json::Value, approver: Option<&str>| {
+            serde_json::json!({
+                "customer_id": cust_id,
+                "job_id": null,
+                "price_level_id": null,
+                "job_name": null,
+                "salesperson_id": null,
+                "lines": [line],
+                "tenders": [{
+                    "kind": "Cash",
+                    "amount": {"amount": "120.00", "currency": "Cad"},
+                    "reference": null
+                }],
+                "po_number": null,
+                "signature": null,
+                "fulfilment_mode": null,
+                "required_by": null,
+                "ship_to": null,
+                "discount_card_number": null,
+                "price_override_approver_id": approver
+            })
+        };
+        // Contract price at preview: customer+product rule
+        // (fixed $88, seeded slice 5) wins and names its rule.
+        let mut contract = sale21(line21("90.00", "10", "x"), None);
+        contract["lines"][0]["manual_unit_price"] = serde_json::Value::Null;
+        contract["lines"][0]["manual_discount_pct"] = serde_json::Value::Null;
+        contract["lines"][0]["list_unit_price"] = serde_json::Value::Null;
+        let (status, prev) = http_post(&base, "/pos/carts/price-preview", &contract, Some(&token))
+            .expect("contract preview");
+        if status != 200
+            || money_cents(&prev["lines"][0]["unit_price"]) != 8800
+            || prev["lines"][0]["rule_id"].is_null()
+            || prev["lines"][0]["manual_price_applied"].as_bool() != Some(false)
+        {
+            eprintln!(
+                "SELFTEST FAIL slice21 contract preview: {}",
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        // Job contract pricing: job+product fixed $77 rule
+        // (priority 0) beats the customer rule when job_id rides.
+        let jobs21 = load_customer_jobs(&db.to_string_lossy(), &cust_id);
+        if jobs21.len() != 1 {
+            eprintln!("SELFTEST FAIL slice21 job load: {jobs21:?}");
+            return 1;
+        }
+        let job21_id = jobs21[0].0.clone();
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 21");
+            conn.execute(
+                "INSERT INTO pricing_rules (id, org_id, priority, job_id, product_id, \
+                 min_qty, calc_method, calc_value) VALUES (?1, ?2, 0, ?3, ?4, '1', 'fixed', '77.00')",
+                rusqlite::params![
+                    uuid::Uuid::now_v7().to_string(),
+                    org_id,
+                    job21_id,
+                    product_id
+                ],
+            )
+            .expect("seed job pricing rule");
+        }
+        let mut job_contract = contract.clone();
+        job_contract["job_id"] = serde_json::json!(job21_id);
+        let (status, prev) = http_post(
+            &base,
+            "/pos/carts/price-preview",
+            &job_contract,
+            Some(&token),
+        )
+        .expect("job contract preview");
+        if status != 200 || money_cents(&prev["lines"][0]["unit_price"]) != 7700 {
+            eprintln!(
+                "SELFTEST FAIL slice21 job contract preview: {}",
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        // Manual price replaces contract: $90 manual beats the
+        // $88 contract rule, preview flags it manual, no rule.
+        let manual_body = sale21(line21("90.00", "10", "damaged can (selftest)"), None);
+        let (status, prev) = http_post(
+            &base,
+            "/pos/carts/price-preview",
+            &manual_body,
+            Some(&token),
+        )
+        .expect("manual preview");
+        if status != 200
+            || money_cents(&prev["lines"][0]["unit_price"]) != 9000
+            || prev["lines"][0]["manual_price_applied"].as_bool() != Some(true)
+            || !prev["lines"][0]["rule_id"].is_null()
+            || money_cents(&prev["grand_total"]) != 10080
+        {
+            eprintln!(
+                "SELFTEST FAIL slice21 manual preview: {}",
+                edge_error(status, &prev)
+            );
+            return 1;
+        }
+        let (status, sale) =
+            http_post(&base, "/pos/transactions", &manual_body, Some(&token)).expect("manual sale");
+        if (status != 200 && status != 201) || money_cents(&sale["grand_total"]) != 10080 {
+            eprintln!(
+                "SELFTEST FAIL slice21 manual sale: {}",
+                edge_error(status, &sale)
+            );
+            return 1;
+        }
+        // Price exception records original/edited/final/reason.
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 21b");
+            let row: (String, String, String, String, Option<String>) = conn
+                .query_row(
+                    "SELECT original_unit_price, edited_unit_price, final_unit_price, \
+                     discount_pct, reason FROM price_exceptions \
+                     WHERE reason = 'damaged can (selftest)'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .expect("price exception row");
+            if !row.0.starts_with("100")
+                || !row.1.starts_with("90")
+                || !row.2.starts_with("90")
+                || !row.3.starts_with("10")
+            {
+                eprintln!("SELFTEST FAIL slice21 exception row: {row:?}");
+                return 1;
+            }
+        }
+        // Below cost: a Cashier cashier is refused, a forged
+        // approver (the cashier themself) is refused, then the
+        // manager PIN flow approves and stamps the approver.
+        let (status, v) = http_post(
+            &base,
+            "/admin/users",
+            &serde_json::json!({"email":"cashier21@example.invalid","display_name":"Cashier 21",
+                "role":"Cashier","password":"cashier21-throwaway","active":true}),
+            Some(&token),
+        )
+        .expect("create cashier21");
+        let cashier21_id = v["id"].as_str().unwrap_or("").to_string();
+        if status != 201 || cashier21_id.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice21 create cashier: {}",
+                edge_error(status, &v)
+            );
+            return 1;
+        }
+        let (status, login) = http_post(
+            &base,
+            "/pos/auth/login",
+            &serde_json::json!({"email":"cashier21@example.invalid",
+                "password":"cashier21-throwaway"}),
+            None,
+        )
+        .expect("cashier21 login");
+        let cashier_token = login["token"].as_str().unwrap_or("").to_string();
+        if status != 200 || cashier_token.is_empty() {
+            eprintln!(
+                "SELFTEST FAIL slice21 cashier login: {}",
+                edge_error(status, &login)
+            );
+            return 1;
+        }
+        let below = sale21(line21("40.00", "60", "below cost (selftest)"), None);
+        let (status, refused) = http_post(&base, "/pos/transactions", &below, Some(&cashier_token))
+            .expect("below-cost sale");
+        if status == 200 || status == 201 {
+            eprintln!("SELFTEST FAIL slice21 below-cost sale not refused");
+            return 1;
+        }
+        let forged = sale21(
+            line21("40.00", "60", "below cost (selftest)"),
+            Some(&cashier21_id),
+        );
+        let (status, _) = http_post(&base, "/pos/transactions", &forged, Some(&cashier_token))
+            .expect("forged approver sale");
+        if status == 200 || status == 201 {
+            eprintln!("SELFTEST FAIL slice21 forged approver not refused: {refused}");
+            return 1;
+        }
+        // Manager PIN verify (admin PIN set in slice 10), then
+        // the same sale naming that approver completes.
+        let admin21_id: String = {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 21c");
+            conn.query_row(
+                "SELECT id FROM users WHERE email = 'selftest@example.invalid'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("admin id 21")
+        };
+        let (status, ok) = http_post(
+            &base,
+            "/pos/auth/override-verify",
+            &serde_json::json!({"user_id": admin21_id, "pin": "4821",
+                "reason_code": "Below-cost line discount: SELFTEST-1"}),
+            Some(&cashier_token),
+        )
+        .expect("override verify 21");
+        if status != 200 {
+            eprintln!(
+                "SELFTEST FAIL slice21 override verify: {}",
+                edge_error(status, &ok)
+            );
+            return 1;
+        }
+        let approved = sale21(
+            line21("40.00", "60", "below cost (selftest)"),
+            Some(&admin21_id),
+        );
+        let (status, sale) = http_post(&base, "/pos/transactions", &approved, Some(&cashier_token))
+            .expect("approved below-cost sale");
+        if (status != 200 && status != 201) || money_cents(&sale["grand_total"]) != 4480 {
+            eprintln!(
+                "SELFTEST FAIL slice21 approved below-cost sale: {}",
+                edge_error(status, &sale)
+            );
+            return 1;
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open selftest db 21d");
+            let approver: Option<String> = conn
+                .query_row(
+                    "SELECT approved_by_user_id FROM price_exceptions \
+                     WHERE reason = 'below cost (selftest)'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("approved exception row");
+            if approver.as_deref() != Some(admin21_id.as_str()) {
+                eprintln!("SELFTEST FAIL slice21 approver stamp: {approver:?}");
+                return 1;
+            }
+        }
+        // Draft round-trip keeps discount + job.
+        let draft21 = DraftTicket {
+            version: 1,
+            saved_unix: 3,
+            lines: vec![DraftLine {
+                product_id: product_id.clone(),
+                sku: "SELFTEST-1".into(),
+                qty: 1,
+                note: None,
+                misc_desc: None,
+                misc_unit_cents: None,
+                disc_unit_cents: Some(9000),
+                disc_pct_x100: Some(1000),
+                disc_reason: Some("damaged can".into()),
+            }],
+            customer_id: Some(cust_id.clone()),
+            customer_label: "Selftest Painters".into(),
+            price_level: 0,
+            job_name: jobs21[0].1.clone(),
+            po_number: String::new(),
+            tender_kind: 0,
+            cash_text: "100.00".into(),
+            salesperson_id: None,
+            order_type: 0,
+            job_id: Some(job21_id.clone()),
+        };
+        let draft21_file = dir.join("ticket-draft-selftest21.json");
+        save_draft_to(&draft21_file, &draft21).expect("save draft21");
+        let back21 = load_draft_from(&draft21_file).expect("load draft21");
+        if back21.lines[0].disc_unit_cents != Some(9000)
+            || back21.lines[0].disc_reason.as_deref() != Some("damaged can")
+            || back21.job_id.as_deref() != Some(job21_id.as_str())
+        {
+            eprintln!("SELFTEST FAIL slice21 draft round-trip");
+            return 1;
+        }
+        eprintln!("SELFTEST slice21 discount+below-cost-pin+contract/job ok");
     }
 
     println!(

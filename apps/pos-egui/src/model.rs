@@ -131,6 +131,20 @@ pub(crate) struct Customer {
     pub(crate) ship_instructions: String,
 }
 
+/// Slice 21 per-line manual discount/override: the clerk's
+/// entered unit price IS the final price (edge
+/// `manual_unit_price` — level/contract/promo do not stack).
+/// `pct_x100` is percent off list in hundredths (10% = 1000),
+/// derived from list -> unit when the clerk typed a price.
+/// Money stays integer cents; the reason is required by the
+/// dialog and recorded on the price exception.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LineDiscount {
+    pub(crate) unit_cents: i64,
+    pub(crate) pct_x100: i64,
+    pub(crate) reason: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct CartLine {
     pub(crate) product: usize,
@@ -142,4 +156,6 @@ pub(crate) struct CartLine {
     /// store tax apply exactly as for any other line (labelled in
     /// the dialog); no eco fee unless the MISC item carries one.
     pub(crate) misc: Option<(String, i64)>,
+    /// Slice 21 manual discount/override on this line.
+    pub(crate) disc: Option<LineDiscount>,
 }

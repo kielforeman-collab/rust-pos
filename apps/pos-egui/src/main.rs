@@ -13,6 +13,20 @@
 //! tender card pinned Complete (below-fold fix), AR statements +
 //! CCP export preview, integrated-payments stub labelled honest. Day-end cash summary / GL ledger layouts
 //! await Kiel's screenshots and are labelled pending, never invented.
+//! Slice 21 v0.23.0 counter/audit: per-line discount/price
+//! override at Till (percent off list or set unit price, reason
+//! required; the manual price IS the final price — level/
+//! contract/promo do not stack; below cost needs a manager
+//! override PIN, enforced in the GUI and by the edge, which
+//! validates the approver against the recent override audit
+//! and stamps reason + approver on the price exception,
+//! migration 0046), contract/special pricing visible at Till
+//! (customer job picker sends job_id; edge preview line prices
+//! + contract/manual labels on cart lines; tender/split run
+//! against the preview total), cash denominations + Complete
+//! pinned visible at 1366x768 (only split/sign-in scroll), and
+//! store-local date defaults (rp-jobs report date, rp-server
+//! CLI, BI handlers, HQ low-stock/AR-aging).
 //! Slice 20 v0.22.0 counter completeness: F3 Misc (entered
 //! description/qty/unit price on the catalog MISC item — clear
 //! error when no MISC item exists; entered price is list, edge
@@ -254,9 +268,19 @@ struct App {
     map_open: bool,
     map_job_rows: Vec<(String, String)>, // (job label, site address)
     ar_cache: Option<(String, Option<(i64, i64, i64)>)>, // customer_id -> (balance, overdue, open) cents
-    status_msg: Option<(bool, String)>,                  // (is_error, text)
+    // slice 21: line discount dialog, customer job pick
+    // (contract pricing), preview line prices
+    disc_open: bool,
+    disc_mode: usize, // 0 percent off list, 1 set unit price
+    disc_pct_text: String,
+    disc_price_text: String,
+    disc_reason: String,
+    job_pick: Option<String>,                           // customer_jobs.id
+    job_cache: Option<(String, Vec<(String, String)>)>, // customer_id -> (job_id, label)
+    preview_lines: Vec<(i64, bool, bool)>, // (unit cents, rule won, manual) per cart line
+    status_msg: Option<(bool, String)>,    // (is_error, text)
     // price-preview from edge (authoritative totals when present)
-    preview: Option<(i64, i64, i64, i64)>, // subtotal, tax, eco+fees, grand
+    preview: Option<(i64, i64, i64, i64, i64)>, // subtotal, tax, eco, pos fee, grand
     preview_sig: String,
     // holds / quotes / returns
     hold_ids: Vec<String>,
@@ -467,6 +491,7 @@ struct App {
     override_pin: String,
     override_reason: String,
     override_approved: Option<String>, // approver label, one-shot
+    override_approver_id: Option<String>, // approver user id (slice 21)
     guardrail_blocked: Option<String>,
     // slice 11: Daily Work row actions, F1 help
     help_open: bool,
@@ -712,6 +737,103 @@ const CASH_DENOMS: [(&str, i64); 5] = [
     ("$100", 10000),
 ];
 
+/// Parse a percent like "10" / "12.5" into hundredths of a
+/// percent (10% = 1000), exact integer math, no float. Slice 21.
+fn parse_pct_x100(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('%').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit()) || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let whole: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let frac2 = format!("{frac:0<2}");
+    let frac: i64 = frac2[..2].parse().ok()?;
+    // Third decimal rounds half-up into hundredths.
+    let round = if frac2.len() > 2 && frac2.as_bytes()[2] >= b'5' {
+        1
+    } else {
+        0
+    };
+    Some(whole * 100 + frac + round)
+}
+
+/// Unit cents after `pct_x100` percent off `list_cents`,
+/// rounded half-up to the cent. Slice 21.
+fn discounted_unit_cents(list_cents: i64, pct_x100: i64) -> i64 {
+    let num = list_cents as i128 * (10_000 - pct_x100) as i128;
+    ((num + 5_000) / 10_000) as i64
+}
+
+/// Percent off (hundredths) implied by list -> unit, half-up.
+fn pct_x100_from_prices(list_cents: i64, unit_cents: i64) -> i64 {
+    if list_cents <= 0 {
+        return 0;
+    }
+    let num = (list_cents - unit_cents) as i128 * 10_000;
+    ((num + (list_cents as i128) / 2) / list_cents as i128) as i64
+}
+
+/// Validate a slice 21 discount entry. Mode 0: percent off
+/// list; mode 1: set unit price. Reason is required — it is
+/// recorded on the price exception. Returns the LineDiscount.
+fn discount_entry(
+    mode: usize,
+    pct_text: &str,
+    price_text: &str,
+    reason: &str,
+    list_cents: i64,
+) -> Result<LineDiscount, String> {
+    let reason = reason.trim().to_string();
+    if reason.is_empty() {
+        return Err("Discount needs a reason — it is recorded with the sale.".into());
+    }
+    if reason.chars().count() > 200 {
+        return Err("Discount reason must be 200 characters or fewer.".into());
+    }
+    if list_cents <= 0 {
+        return Err("This line has no list price to discount.".into());
+    }
+    let (unit_cents, pct_x100) = if mode == 1 {
+        let unit = parse_cents(price_text);
+        if unit < 0 {
+            return Err("Unit price cannot be below $0.00.".into());
+        }
+        if unit >= list_cents {
+            return Err(format!(
+                "Unit price {} is not below list {} — no discount to record.",
+                money(unit),
+                money(list_cents)
+            ));
+        }
+        (unit, pct_x100_from_prices(list_cents, unit))
+    } else {
+        let pct = parse_pct_x100(pct_text)
+            .ok_or_else(|| "Discount percent must be a number like 10 or 12.5.".to_string())?;
+        if pct <= 0 || pct > 10_000 {
+            return Err("Discount percent must be over 0 and at most 100.".into());
+        }
+        (discounted_unit_cents(list_cents, pct), pct)
+    };
+    Ok(LineDiscount {
+        unit_cents,
+        pct_x100,
+        reason,
+    })
+}
+
 /// Last completed transaction, kept so F7/F8/F12 act on it after
 /// the cart has cleared. Customer email/name are snapshotted at
 /// completion (the till customer may change before F12).
@@ -789,6 +911,7 @@ impl App {
                 qty: 2,
                 note: Some("Gennex 32 shots/fl oz · OC-130".into()),
                 misc: None,
+                disc: None,
             });
         }
         if let Some(i) = find("8110-001") {
@@ -797,6 +920,7 @@ impl App {
                 qty: 1,
                 note: Some("Sansin · 48 shots/fl oz".into()),
                 misc: None,
+                disc: None,
             });
         }
         if let Some(i) = find_name("Bennett", "roller") {
@@ -805,6 +929,7 @@ impl App {
                 qty: 1,
                 note: None,
                 misc: None,
+                disc: None,
             });
         }
         if let Some(i) = find_name("Pintar", "brush") {
@@ -813,6 +938,7 @@ impl App {
                 qty: 2,
                 note: None,
                 misc: None,
+                disc: None,
             });
         }
         let inv_detail = if inv_detail_arg && !products.is_empty() {
@@ -855,6 +981,14 @@ impl App {
             map_open: false,
             map_job_rows: Vec::new(),
             ar_cache: None,
+            disc_open: false,
+            disc_mode: 0,
+            disc_pct_text: String::new(),
+            disc_price_text: String::new(),
+            disc_reason: String::new(),
+            job_pick: None,
+            job_cache: None,
+            preview_lines: Vec::new(),
             status_msg: None,
             preview: None,
             preview_sig: String::new(),
@@ -1020,6 +1154,7 @@ impl App {
             override_pin: String::new(),
             override_reason: String::new(),
             override_approved: None,
+            override_approver_id: None,
             guardrail_blocked: None,
             help_open: false,
             layaway_pay: None,
@@ -1170,6 +1305,36 @@ impl App {
             app.misc_price = "25.00".into();
             app.misc_open = true;
         }
+        if args.iter().any(|a| a == "--demo-discount") {
+            // Screenshot harness (seed/selftest DB): Till with a
+            // manual line discount applied + cash tendered, so
+            // denominations/Complete pinned layout shows.
+            app.screen = Screen::Till;
+            if !app.customers.is_empty() {
+                app.till_customer = Some(0);
+                app.price_level = level_index_for_customer(&app.customers[0]);
+            }
+            if app.cart.is_empty() {
+                // First priced product (MISC is $0, no discount).
+                if let Some(idx) = app.products.iter().position(|pr| pr.list_cents > 0) {
+                    app.cart.push(CartLine {
+                        product: idx,
+                        qty: 1,
+                        note: None,
+                        misc: None,
+                        disc: None,
+                    });
+                }
+            }
+            if let Some(line) = app.cart.first_mut() {
+                let list = app.products[line.product].list_cents;
+                line.disc = discount_entry(0, "10", "", "seed demo discount", list).ok();
+            }
+            app.selected_line = Some(0);
+            app.tender_kind = 0;
+            app.cash_text = "100.00".into();
+            app.draft_sig = app.ticket_sig();
+        }
         if args.iter().any(|a| a == "--demo-map") {
             app.screen = Screen::Till;
             if !app.customers.is_empty() {
@@ -1271,8 +1436,24 @@ impl App {
     }
 
     fn line_unit_cents(&self, l: &CartLine) -> i64 {
+        // Slice 21: a manual discount/override price IS the
+        // final unit price — the level does not stack on it.
+        if let Some(d) = &l.disc {
+            return d.unit_cents;
+        }
         let off = PRICE_LEVELS[self.price_level].1;
         self.line_list_cents(l) * (100 - off) / 100
+    }
+
+    /// Pre-surcharge total for the tender amount itself: the
+    /// card surcharge is added by the edge on top of the
+    /// tendered amount, so tendering the preview grand (which
+    /// includes the fee) would over-tender a card.
+    fn tender_base_cents(&self) -> i64 {
+        match self.preview {
+            Some((sub, tax, eco, _, _)) => sub + tax + eco,
+            None => self.totals().3,
+        }
     }
 
     fn line_name(&self, l: &CartLine) -> String {
@@ -1572,6 +1753,7 @@ impl eframe::App for App {
         self.slice10_modals(&ctx);
         self.slice11_modals(&ctx);
         self.slice20_modals(&ctx);
+        self.slice21_modals(&ctx);
     }
 }
 
@@ -1667,6 +1849,7 @@ fn main() -> eframe::Result {
             | "--demo-price-import"
             | "--demo-labels"
             | "--demo-misc"
+            | "--demo-discount"
             | "--demo-map"
             | "--demo-edi" => {}
             "--settings-tab" => {

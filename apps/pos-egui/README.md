@@ -161,3 +161,17 @@ settings) plus `draft.rs`, `db_load.rs`, `selftest.rs`,
 `app_common.rs` — verbatim moves, `pub(crate)` only. Audit gap:
 paid-in-full layaway ($0 balance) completes from Daily Work
 (stock posts, no payment row; $0 card refused).
+Slice 21 (v0.23.0) counter/audit: per-line discount/price
+override on the selected cart line (percent off list or set
+unit price, reason required; the manual price is the final
+price — level/contract/promo do not stack; below cost needs a
+manager override PIN, enforced in the GUI and by the edge,
+which validates the named approver against the recent
+override audit and stamps reason + approver on the price
+exception, migration 0046), contract/special pricing visible
+at Till (customer job picker sends `job_id`; edge preview
+line prices with contract/manual labels; tender and split
+checks run against the preview total), cash denominations +
+Complete pinned visible at 1366x768 (only split/sign-in
+scroll), and store-local date defaults in rp-jobs, the
+rp-server CLI, BI handlers and HQ low-stock/AR-aging.

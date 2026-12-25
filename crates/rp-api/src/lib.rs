@@ -158,10 +158,15 @@ fn store_id(
     })
 }
 
-/// `?date=YYYY-MM-DD`, defaulting to today (UTC).
-fn report_date(date: Option<String>) -> Result<NaiveDate, (StatusCode, Json<ErrorResponse>)> {
+/// `?date=YYYY-MM-DD`, defaulting to `default` — store-local
+/// today at every call site (slice 21; UTC today is tomorrow
+/// every evening west of UTC).
+fn report_date(
+    date: Option<String>,
+    default: NaiveDate,
+) -> Result<NaiveDate, (StatusCode, Json<ErrorResponse>)> {
     match date {
-        None => Ok(chrono::Utc::now().date_naive()),
+        None => Ok(default),
         Some(text) => NaiveDate::from_str(&text).map_err(|_| {
             err(
                 StatusCode::BAD_REQUEST,

@@ -213,6 +213,32 @@ pub async fn record_audit_log(pool: &AnyPool, entry: &NewAuditLog) -> Result<Uui
     insert_audit_log_exec(pool, entry).await
 }
 
+/// Was there a successful manager-override verification by
+/// `approver_user_id` at or after `since` (slice 21)? The
+/// below-cost checkout gate uses this to honour a till's
+/// claimed approver only when the PIN was actually verified
+/// server-side recently — naming a manager in the sale body
+/// is never enough on its own. `created_at` compares as
+/// RFC 3339 text, the convention `list_audit_logs` documents.
+pub async fn recent_override_approval(
+    pool: &AnyPool,
+    org_id: Uuid,
+    approver_user_id: Uuid,
+    since: DateTime<Utc>,
+) -> Result<bool, DbError> {
+    let row = sqlx::query(
+        "SELECT id FROM audit_logs WHERE org_id = $1 AND action = $2 \
+         AND approver_user_id = $3 AND created_at >= $4 LIMIT 1",
+    )
+    .bind(uuid_str(org_id))
+    .bind(action::OVERRIDE)
+    .bind(uuid_str(approver_user_id))
+    .bind(dt_str(since))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
 fn audit_from_row(row: &sqlx::any::AnyRow) -> Result<AuditLogEntry, DbError> {
     let parse_json = |name: &str| -> Result<Option<serde_json::Value>, DbError> {
         match opt_text_col(row, name)? {

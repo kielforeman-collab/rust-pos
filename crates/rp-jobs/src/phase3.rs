@@ -54,7 +54,7 @@ pub fn register_phase3_jobs(runner: &JobRunner) {
         },
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
-                let period = previous_month(ctx.report_date());
+                let period = previous_month(ctx.report_date().await);
                 let org = rp_db::get_organization(&ctx.pool, ctx.org_id)
                     .await
                     .map_err(JobError::Db)?;
@@ -122,7 +122,7 @@ pub fn register_phase3_jobs(runner: &JobRunner) {
                 // Assess the month just ended: the report date is
                 // the 1st, so the period is the previous calendar
                 // month and overdue is measured as of its last day.
-                let as_of = ctx.report_date() - chrono::Duration::days(1);
+                let as_of = ctx.report_date().await - chrono::Duration::days(1);
                 let (period_start, period_end) = rp_ar::period_for(as_of);
                 // The store's saved policy (default rate, grace
                 // days, minimums) governs the automatic run; the
