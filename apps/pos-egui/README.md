@@ -45,3 +45,25 @@ email_sent_log, unified colour search stub in the Till field
 (local color_catalog + formula-history index, (system, code)
 rows, Gennex 32 / Sansin 48, sub-5 ms target shown; ColorX/Sansin
 MCP formula fetch labelled pending, not faked).
+Slice 9 (v0.11.0) "Hand over the ticket": F8 invoice / F7 packing
+slip preview + system-printer (`lp`) / Save .txt from the last
+completed transaction, rendered from the edge
+`GET /pos/transactions/{id}/invoice` (packing slip carries no
+prices; tint formula rides under its line); F12 emails that invoice
+via `POST /pos/email/queue` and reports the row's real
+queued/sent/failed status (no SMTP = queued, never fake-sent; no
+customer email = plain refusal). Ticket autosaves to
+`~/.config/rust-pos-egui/ticket-draft.json` on every mutation
+(write-then-rename; `RP_EGUI_DRAFT_PATH` overrides) and offers
+"Recover unsaved ticket?" on launch; clears on Complete/Void/Hold/
+Quote. F6 Void asks confirm + reason (return-reason codes when
+loaded, presets otherwise). Price-reason fix: the real fixed
+`price_level_id` rides the sale and the entered unit price is list
+(the edge matrix rule applies the level), so level discounts are no
+longer mislabelled `manual_discount_pct`; attaching a customer
+auto-applies their price level (Clear resets to Retail).
+Guardrails at Complete: require-PO / require-job block with
+plain-language prompts; credit hold / charge-not-enabled / sale
+alone over credit limit block Charge only (cash/card still work).
+Demo/screenshot harness: `--demo-doc invoice|packing`, `--demo-void`
+(labelled DEMO).
