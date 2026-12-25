@@ -1,0 +1,619 @@
+//! till_ops screen + its App methods. Slice 16 modular
+//! screens split: moved verbatim from main.rs,
+//! pub(crate) visibility only, no behaviour change.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn edge_auth(&mut self, what: &str) -> Option<(String, String)> {
+        match (self.edge_base.clone(), self.session.clone()) {
+            (Some(b), Some((t, _))) => Some((b, t)),
+            _ => {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "{what} needs sign-in. Use \"Enable live mode\" on Customers                          (or COPY MODE) and sign in on Till first."
+                    ),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Authoritative totals from POST /pos/carts/price-preview,
+    /// refreshed only when the cart signature changes.
+    pub(crate) fn refresh_preview(&mut self) {
+        if self.cart.is_empty() || self.return_tx.is_some() {
+            self.preview = None;
+            self.preview_sig.clear();
+            return;
+        }
+        let sig = format!(
+            "{}|{}|{:?}|{}",
+            self.price_level,
+            self.till_customer.map(|i| i as i64).unwrap_or(-1),
+            self.cart
+                .iter()
+                .map(|l| (l.product, l.qty))
+                .collect::<Vec<_>>(),
+            self.tender_kind
+        );
+        if sig == self.preview_sig {
+            return;
+        }
+        self.preview_sig = sig;
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            self.preview = None;
+            return;
+        };
+        let body = self.sale_body(true);
+        match http_post(&base, "/pos/carts/price-preview", &body, Some(&token)) {
+            Ok((200, v)) => {
+                self.preview = Some((
+                    money_cents(&v["subtotal"]),
+                    money_cents(&v["tax_total"]),
+                    money_cents(&v["eco_fee_total"]) + money_cents(&v["pos_fee_total"]),
+                    money_cents(&v["grand_total"]),
+                ));
+            }
+            Ok((status, v)) => {
+                self.preview = None;
+                self.status_msg = Some((
+                    true,
+                    format!("Price preview failed: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => {
+                self.preview = None;
+                self.status_msg = Some((true, format!("Price preview failed: {e}")));
+            }
+        }
+    }
+
+    pub(crate) fn refresh_holds(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            return;
+        };
+        if let Ok((200, v)) = http_get(&base, "/pos/holds", Some(&token)) {
+            self.hold_ids = v["hold_ids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.hold_pick = 0;
+        }
+    }
+
+    pub(crate) fn refresh_reasons(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            return;
+        };
+        if let Ok((200, v)) = http_get(&base, "/pos/return-reason-codes", Some(&token)) {
+            if let Some(a) = v.as_array() {
+                self.reason_codes = a
+                    .iter()
+                    .filter_map(|r| {
+                        Some((
+                            r["id"].as_str()?.to_string(),
+                            r["name"]
+                                .as_str()
+                                .unwrap_or(r["code"].as_str()?)
+                                .to_string(),
+                        ))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    pub(crate) fn park_hold(&mut self) {
+        let Some((base, token)) = self.edge_auth("Hold") else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to hold.".into()));
+            return;
+        }
+        let body = self.sale_body(false);
+        match http_post(&base, "/pos/holds", &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let id = v["hold_id"].as_str().unwrap_or("?").to_string();
+                self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.selected_line = None;
+                self.preview = None;
+                self.refresh_holds();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Held — hold {}… ({} parked). Resume from the Holds list.",
+                        &id[..id.len().min(8)],
+                        self.hold_ids.len()
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Hold failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Hold failed: {e}"))),
+        }
+    }
+
+    pub(crate) fn resume_hold(&mut self) {
+        let Some(id) = self.hold_ids.get(self.hold_pick).cloned() else {
+            // Still route through edge_auth so a signed-out click
+            // explains itself instead of silently doing nothing.
+            if self.edge_auth("Resume hold").is_some() {
+                self.status_msg = Some((true, "No parked holds.".into()));
+            }
+            return;
+        };
+        self.resume_hold_id(&id);
+    }
+
+    pub(crate) fn record_quote(&mut self) {
+        let Some((base, token)) = self.edge_auth("Quote") else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to quote.".into()));
+            return;
+        }
+        let body = self.sale_body(false);
+        match http_post(&base, "/pos/quotes", &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let id = v["transaction_id"].as_str().unwrap_or("?").to_string();
+                self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.selected_line = None;
+                self.preview = None;
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Quote saved — {}… Recorded in DB copy only.",
+                        &id[..id.len().min(8)]
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Quote failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Quote failed: {e}"))),
+        }
+    }
+
+    pub(crate) fn find_return(&mut self) {
+        let Some((base, token)) = self.edge_auth("Return lookup") else {
+            return;
+        };
+        let q = self.return_doc.trim().to_string();
+        if q.is_empty() {
+            self.status_msg = Some((true, "Enter a document number to return.".into()));
+            return;
+        }
+        let enc: String = q
+            .chars()
+            .map(|c| match c {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+                _ => format!("%{:02X}", c as u32),
+            })
+            .collect();
+        match http_get(
+            &base,
+            &format!("/pos/transactions/search?q={enc}&doc_type=sale&page_size=8"),
+            Some(&token),
+        ) {
+            Ok((200, v)) => {
+                self.return_hits = v["rows"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|r| {
+                                Some((
+                                    r["id"].as_str()?.to_string(),
+                                    r["doc_number"].as_str()?.to_string(),
+                                    r["grand_total"].as_str().unwrap_or("?").to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.status_msg = Some((
+                    self.return_hits.is_empty(),
+                    format!(
+                        "{} sale(s) match — pick one to load its lines.",
+                        self.return_hits.len()
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Return lookup failed: {}", edge_error(status, &v)),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return lookup failed: {e}"))),
+        }
+    }
+
+    pub(crate) fn load_return(&mut self, tx_id: &str, doc: &str) {
+        let Some((base, token)) = self.edge_auth("Return") else {
+            return;
+        };
+        match http_get(&base, &format!("/pos/transactions/{tx_id}"), Some(&token)) {
+            Ok((200, v)) => {
+                let mut cart = Vec::new();
+                if let Some(lines) = v["lines"].as_array() {
+                    for l in lines {
+                        let pid = l["product_id"].as_str().unwrap_or("");
+                        let qty: i64 = l["qty"]
+                            .as_str()
+                            .and_then(|q| q.parse::<f64>().ok())
+                            .or_else(|| l["qty"].as_f64())
+                            .map(|q| q.round() as i64)
+                            .unwrap_or(1);
+                        if let Some(i) = self.products.iter().position(|p| p.id == pid) {
+                            cart.push(CartLine {
+                                product: i,
+                                qty: qty.max(1),
+                                note: Some(format!("Return of {doc}")),
+                            });
+                        }
+                    }
+                }
+                if cart.is_empty() {
+                    self.status_msg = Some((
+                        true,
+                        "That sale has no returnable lines in the catalog.".into(),
+                    ));
+                    return;
+                }
+                self.cart = cart;
+                self.selected_line = Some(0);
+                self.return_tx = Some((tx_id.to_string(), doc.to_string()));
+                self.return_hits.clear();
+                if self.reason_codes.is_empty() {
+                    self.refresh_reasons();
+                }
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Returning {doc} — adjust quantities (x removes a line), \
+                     pick a reason, then Process Return. Refund is priced \
+                     from the original sale by the edge."
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Return load failed: {}", edge_error(status, &v)),
+                ))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return load failed: {e}"))),
+        }
+    }
+
+    pub(crate) fn process_return(&mut self) {
+        let Some((base, token)) = self.edge_auth("Return") else {
+            return;
+        };
+        let Some((tx_id, doc)) = self.return_tx.clone() else {
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "No lines to return.".into()));
+            return;
+        }
+        let Some((reason_id, _)) = self.reason_codes.get(self.reason_pick).cloned() else {
+            self.status_msg = Some((
+                true,
+                "No return reason codes loaded — sign in again.".into(),
+            ));
+            return;
+        };
+        let lines: Vec<serde_json::Value> = self
+            .cart
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "product_id": self.products[l.product].id,
+                    "qty": l.qty.to_string(),
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "reason_code_id": reason_id, "lines": lines });
+        match http_post(
+            &base,
+            &format!("/pos/transactions/{tx_id}/return"),
+            &body,
+            Some(&token),
+        ) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let rdoc = v["doc_number"].as_str().unwrap_or("?").to_string();
+                let grand = v["grand_total"]["amount"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string();
+                self.last_txn = Some(LastTxn {
+                    id: v["transaction_id"].as_str().unwrap_or("").to_string(),
+                    doc: rdoc.clone(),
+                    customer_id: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.id.clone()),
+                    customer_name: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Walk-in".into()),
+                    customer_email: self
+                        .till_customer
+                        .and_then(|i| self.customers.get(i))
+                        .map(|c| c.email.clone())
+                        .unwrap_or_default(),
+                });
+                self.cart.clear();
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.selected_line = None;
+                self.return_tx = None;
+                self.preview = None;
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Return {rdoc} for {doc} complete — refund ${grand}. \
+                     Recorded in DB copy only."
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((true, format!("Return failed: {}", edge_error(status, &v))))
+            }
+            Err(e) => self.status_msg = Some((true, format!("Return failed: {e}"))),
+        }
+    }
+
+    /// Slice 10 F11 Deposit: layaway deposit on the current
+    /// ticket. Edge validates amount (positive, not over total);
+    /// no inventory moves, balance stays owing on the layaway.
+    pub(crate) fn take_deposit(&mut self) {
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            self.status_msg = Some((true, "Deposit needs sign-in (live/copy mode) first.".into()));
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+            return;
+        }
+        let cents = parse_cents(&self.deposit_text);
+        let (_, _, _, total) = self.totals();
+        if cents <= 0 || cents > total {
+            self.status_msg = Some((
+                true,
+                format!(
+                    "Deposit must be over $0 and not over the total {}.",
+                    money(total)
+                ),
+            ));
+            return;
+        }
+        let mut sale = self.sale_body(false);
+        sale["tenders"] = serde_json::json!([]);
+        let deposit = serde_json::json!({
+            "kind": if self.deposit_kind == 1 { "Card" } else { "Cash" },
+            "amount": {"amount": format!("{}.{:02}", cents / 100, cents % 100), "currency": "Cad"},
+            "reference": null,
+        });
+        match http_post(
+            &base,
+            "/pos/layaways",
+            &serde_json::json!({"sale": sale, "deposit": deposit}),
+            Some(&token),
+        ) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                self.deposit_open = false;
+                self.deposit_text.clear();
+                self.cart.clear();
+                self.split_on = false;
+                self.split_rows.clear();
+                self.override_approved = None;
+                self.preview = None;
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Deposit {} taken — layaway {} open, {} still owing. See Daily Work.",
+                        money(cents),
+                        v["transaction_id"].as_str().unwrap_or("?"),
+                        money(total - cents)
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg =
+                    Some((true, format!("Deposit failed: {}", edge_error(status, &v))));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Deposit failed: {e}"))),
+        }
+    }
+
+    /// Slice 10 manager override: approvers are Manager/Admin
+    /// users loaded read-only from the store DB (id + label only,
+    /// never PIN hashes). Verification is the edge's job and is
+    /// audit-logged there; the PIN is cleared either way.
+    pub(crate) fn open_override(&mut self) {
+        if self.override_users.is_empty() {
+            self.override_users = load_override_users(&self.db_path);
+        }
+        if self.override_reason.trim().is_empty() {
+            self.override_reason = self
+                .guardrail_blocked
+                .clone()
+                .unwrap_or_else(|| "counter override".into());
+        }
+        self.override_pin.clear();
+        self.override_open = true;
+    }
+
+    pub(crate) fn verify_override(&mut self) {
+        let Some((user_id, label)) = self.override_users.get(self.override_pick).cloned() else {
+            self.status_msg = Some((
+                true,
+                "No Manager/Admin user found in the store DB to approve.".into(),
+            ));
+            return;
+        };
+        if self.override_pin.trim().is_empty() || self.override_reason.trim().is_empty() {
+            self.status_msg = Some((true, "Override needs the manager PIN and a reason.".into()));
+            return;
+        }
+        let Some(base) = self.edge_base.clone() else {
+            self.status_msg = Some((
+                true,
+                "Override needs live/copy mode (edge) to verify the PIN.".into(),
+            ));
+            return;
+        };
+        let body = serde_json::json!({
+            "user_id": user_id,
+            "pin": self.override_pin.trim(),
+            "reason_code": self.override_reason.trim(),
+        });
+        let token = self.session.as_ref().map(|(t, _)| t.clone());
+        let result = http_post(&base, "/pos/auth/override-verify", &body, token.as_deref());
+        self.override_pin.clear();
+        match result {
+            Ok((status, _v)) if status == 200 || status == 201 => {
+                self.override_open = false;
+                self.override_approved = Some(label.clone());
+                self.status_msg = Some((
+                    false,
+                    format!("Manager override approved by {label} — this ticket only. Complete the sale now."),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg = Some((
+                    true,
+                    format!("Override refused: {}", edge_error(status, &v)),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Override failed: {e}"))),
+        }
+    }
+
+    pub(crate) fn complete_sale(&mut self) {
+        if self.return_tx.is_some() {
+            self.process_return();
+            return;
+        }
+        let (Some(base), Some((token, _))) = (self.edge_base.clone(), self.session.clone()) else {
+            self.status_msg = Some((
+                true,
+                "Checkout needs COPY MODE (--checkout-db) and sign-in.".into(),
+            ));
+            return;
+        };
+        if self.cart.is_empty() {
+            self.status_msg = Some((true, "Cart is empty.".into()));
+            return;
+        }
+        let (_, _, _, total) = self.totals();
+        // Slice 10 split tender: validate before anything posts.
+        if self.split_on {
+            let rows: Vec<(usize, i64)> = self
+                .split_rows
+                .iter()
+                .map(|r| (r.kind, parse_cents(&r.amount_text)))
+                .collect();
+            if let Err(e) = split_tender_check(&rows, total) {
+                self.status_msg = Some((true, e));
+                return;
+            }
+        }
+        // Slice 9 guardrails: require PO/job, credit hold (charge).
+        // A charge row inside a split counts as charge. Slice 10:
+        // a verified manager override bypasses the block once.
+        let effective_kind = if self.split_on && self.split_rows.iter().any(|r| r.kind == 2) {
+            2
+        } else {
+            self.tender_kind
+        };
+        if self.override_approved.is_none() {
+            if let Some(c) = self
+                .till_customer
+                .and_then(|i| self.customers.get(i))
+                .cloned()
+            {
+                if let Some(block) =
+                    guardrail_blocker(&c, &self.po_number, &self.job_name, effective_kind, total)
+                {
+                    self.guardrail_blocked = Some(block.clone());
+                    self.status_msg = Some((
+                        true,
+                        format!("{block} Manager override PIN can approve this ticket."),
+                    ));
+                    return;
+                }
+            }
+        }
+        let body = self.sale_body(true);
+        match http_post(&base, "/pos/transactions", &body, Some(&token)) {
+            Ok((status, v)) if status == 200 || status == 201 => {
+                let doc = v["doc_number"].as_str().unwrap_or("?").to_string();
+                let tx_id = v["transaction_id"].as_str().unwrap_or("").to_string();
+                let grand = v["grand_total"]["amount"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string();
+                let change = v["change_due"]["amount"]
+                    .as_str()
+                    .unwrap_or("0")
+                    .to_string();
+                let cust = self
+                    .till_customer
+                    .and_then(|i| self.customers.get(i))
+                    .cloned();
+                self.last_txn = Some(LastTxn {
+                    id: tx_id,
+                    doc: doc.clone(),
+                    customer_id: cust.as_ref().map(|c| c.id.clone()),
+                    customer_name: cust
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Walk-in".into()),
+                    customer_email: cust.map(|c| c.email).unwrap_or_default(),
+                });
+                self.cart.clear();
+                self.cash_text.clear();
+                self.split_on = false;
+                self.split_rows.clear();
+                self.override_approved = None;
+                self.guardrail_blocked = None;
+                self.selected_line = None;
+                self.preview = None;
+                clear_draft_file();
+                self.draft_sig = self.ticket_sig();
+                self.status_msg = Some((
+                    false,
+                    format!(
+                        "Sale {doc} complete — total ${grand}, change ${change}. \
+                     F8 print invoice · F7 packing slip · F12 email."
+                    ),
+                ));
+            }
+            Ok((status, v)) => {
+                self.status_msg =
+                    Some((true, format!("Checkout failed: {}", edge_error(status, &v))));
+            }
+            Err(e) => self.status_msg = Some((true, format!("Checkout failed: {e}"))),
+        }
+    }
+}

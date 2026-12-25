@@ -51,14 +51,18 @@ edge_client::*; use theme::*;` so no call site changed.
    report table/CSV helpers `cell_text`/`report_table`/`table_to_csv`).
 3. `mcp` — self-contained; only `config` + `format` deps. ✅ done slice 14 (519 lines).
 4. `model` — types every screen shares; do before screens. ✅ done slice 15 (Product/Colour/QueueRow/DailyWork/Customer/CartLine).
-5. `draft` (+ `render_doc_text`).
-6. `db_load` — read-only loaders.
-7. `selftest` — 1,300 lines out in one verbatim move.
-8. Screens, smallest first: `reports`, `purchasing`,
-   `inventory`, `customers`, `settings` (+ first-run),
-   `daily_work`, and `till` **last** in sub-steps.
-9. `app.rs` shell remains in `main.rs` (or moves once screens
-   are out); `App` fields become `pub(crate)` as screens leave.
+5. ✅ `draft` (+ `render_doc_text`) — slice 16.
+6. ✅ `db_load` — read-only loaders — slice 16.
+7. ✅ `selftest` — verbatim move — slice 16.
+8. ✅ Screens — slice 16, all in one verbatim pass (mechanical
+   extraction, methods only): `screens/{till,till_ops,
+   till_ticket,modals,colour,daily_work,customers,inventory,
+   purchasing,reports,settings}.rs` + `app_common.rs`.
+   `main.rs` 12,786 → ~1,450 lines (App struct/new/shell/main).
+   App fields stayed private: screen modules are descendants
+   of the crate root, so no field visibility change was needed.
+9. Remaining: `app.rs` shell extraction is optional now;
+   settings (1,962) and till (1,389) are the largest files.
 
 Each step: verbatim move, `cargo fmt`, clippy (no new
 warnings), release build, `--selftest-checkout` identical,

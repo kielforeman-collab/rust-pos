@@ -570,9 +570,19 @@ impl Edge {
                 self.currency().code()
             )));
         }
-        if tendered.is_negative() || tendered.is_zero() {
+        // Slice 16: a layaway deposited in full at creation has a
+        // $0 balance and no completion path — a $0 cash tender now
+        // completes it (stock posts, no payment row). $0 with a
+        // balance owing, or on card, is still refused plainly.
+        if tendered.is_negative() || (tendered.is_zero() && !balance.is_zero()) {
             return Err(EdgeError::InvalidInput(
                 "layaway payment must be positive".to_string(),
+            ));
+        }
+        if tendered.is_zero() && tender.kind.is_card() {
+            return Err(EdgeError::InvalidInput(
+                "nothing owing — complete a paid-in-full layaway with Cash, no card charge"
+                    .to_string(),
             ));
         }
         if tendered.amount() > balance {
@@ -667,19 +677,23 @@ impl Edge {
             let completed = balance_after.is_zero();
 
             let payment_id = Uuid::now_v7();
-            rp_db::insert_payment(
-                &mut *db_tx,
-                &PaymentRow {
-                    id: payment_id,
-                    transaction_id: id,
-                    tender: payment.tender.as_str().to_string(),
-                    amount: payment.amount.amount(),
-                    reference: payment.reference.clone(),
-                    authorization: payment.authorization.clone(),
-                    created_at: now,
-                },
-            )
-            .await?;
+            // $0 completion (paid in full at creation): no payment
+            // row — nothing was tendered now.
+            if !tendered.is_zero() {
+                rp_db::insert_payment(
+                    &mut *db_tx,
+                    &PaymentRow {
+                        id: payment_id,
+                        transaction_id: id,
+                        tender: payment.tender.as_str().to_string(),
+                        amount: payment.amount.amount(),
+                        reference: payment.reference.clone(),
+                        authorization: payment.authorization.clone(),
+                        created_at: now,
+                    },
+                )
+                .await?;
+            }
             rp_db::update_layaway_totals_exec(
                 &mut *db_tx,
                 id,

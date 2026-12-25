@@ -153,3 +153,11 @@ Colour rows show rgb_hex swatches; Colour history modal lists
 stored formulas (edge signed-in, local read-only otherwise)
 and parks the picked (system, code). Modular split step 4:
 `src/model.rs` verbatim.
+Slice 16 (v0.18.0) modular screens split: `main.rs` 12,786 ->
+~1,450 lines. Screens are `impl App` blocks under
+`src/screens/` (till, till_ops, till_ticket, modals, colour,
+daily_work, customers, inventory, purchasing, reports,
+settings) plus `draft.rs`, `db_load.rs`, `selftest.rs`,
+`app_common.rs` — verbatim moves, `pub(crate)` only. Audit gap:
+paid-in-full layaway ($0 balance) completes from Daily Work
+(stock posts, no payment row; $0 card refused).

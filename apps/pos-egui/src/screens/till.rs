@@ -1,0 +1,1389 @@
+//! till screen + its App methods. Slice 16 modular
+//! screens split: moved verbatim from main.rs,
+//! pub(crate) visibility only, no behaviour change.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn till(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        if self.colour_history_open {
+            let mut open = true;
+            let mut pick: Option<(String, String)> = None;
+            egui::Window::new("Colour history")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(640.0)
+                .default_pos([360.0, 110.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Stored formulas, newest first. Pick one to park that                              (system, code) colour — then add a base.",
+                        )
+                        .size(15.0)
+                        .color(theme.muted),
+                    );
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (label, system, code) in self.colour_history_lines.clone() {
+                            if code.is_empty() {
+                                ui.label(egui::RichText::new(label).size(15.0));
+                            } else if ui
+                                .add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                pick = Some((system, code));
+                            }
+                        }
+                    });
+                });
+            if !open {
+                self.colour_history_open = false;
+            }
+            if let Some((system, code)) = pick {
+                self.colour_history_open = false;
+                let found = self.colours.iter().position(|c| {
+                    c.code.eq_ignore_ascii_case(&code)
+                        && (c.system.to_lowercase().contains(&system.to_lowercase())
+                            || system.to_lowercase().contains("gennex")
+                                && c.system.to_lowercase().contains("gennex"))
+                });
+                match found {
+                    Some(ci) => self.attach_colour(ci),
+                    None => {
+                        self.status_msg = Some((
+                            true,
+                            format!(
+                                "{system} {code} is not in the local colour index — search it above."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        // F-keys mirror the right rail.
+        let fkey = ui.ctx().input(|i| {
+            [
+                egui::Key::F1,
+                egui::Key::F2,
+                egui::Key::F3,
+                egui::Key::F4,
+                egui::Key::F5,
+                egui::Key::F6,
+                egui::Key::F7,
+                egui::Key::F8,
+                egui::Key::F9,
+                egui::Key::F10,
+                egui::Key::F11,
+                egui::Key::F12,
+            ]
+            .iter()
+            .position(|k| i.key_pressed(*k))
+            .map(|n| n + 1)
+        });
+        match fkey {
+            Some(1) => {} // F1 Help toggles globally in App::ui
+            Some(11) => {
+                if self.cart.is_empty() {
+                    self.status_msg =
+                        Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+                } else {
+                    self.deposit_open = true;
+                }
+            }
+            Some(4) => self.complete_sale(),
+            Some(5) => self.park_hold(),
+            Some(6) => self.open_void(),
+            Some(7) => self.fetch_doc(true),
+            Some(8) => self.fetch_doc(false),
+            Some(12) => self.email_last(),
+            Some(2) => {
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
+            }
+            Some(n) => {
+                self.status_msg = Some((false, format!("F{n} is not wired in this slice yet.")));
+            }
+            None => {}
+        }
+
+        self.refresh_preview();
+        self.header(ui, "Point of Sale", "Till 1 · Order Entry");
+        // Customer / job strip (legacy counter top)
+        card(theme, ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Order Type")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    ui.add_sized([110.0, 34.0], egui::Button::new("Sale"));
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Customer")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let who = self
+                            .till_customer
+                            .and_then(|i| self.customers.get(i))
+                            .map(|c| format!("{} — {}", c.account, c.name))
+                            .unwrap_or_else(|| "CASH — Walk-in".to_string());
+                        ui.add_sized(
+                            [230.0, 34.0],
+                            egui::Label::new(egui::RichText::new(who).strong()),
+                        );
+                        if self.till_customer.is_some() && ui.button("Clear").clicked() {
+                            self.till_customer = None;
+                            self.price_level = 0;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Job / Ship To")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    ui.add_sized(
+                        [190.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.job_name)
+                            .hint_text("Temp - for this order only"),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Purchase Order")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    ui.add_sized(
+                        [120.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.po_number),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Price Level")
+                            .size(15.0)
+                            .color(theme.muted),
+                    );
+                    egui::ComboBox::from_id_salt("price_level")
+                        .width(140.0)
+                        .height(34.0)
+                        .selected_text(
+                            egui::RichText::new(PRICE_LEVELS[self.price_level].0).size(15.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, (name, _, _)) in PRICE_LEVELS.iter().enumerate() {
+                                ui.selectable_value(&mut self.price_level, i, *name);
+                            }
+                        });
+                });
+            });
+        });
+        if let Some(c) = self
+            .till_customer
+            .and_then(|i| self.customers.get(i))
+            .cloned()
+        {
+            let mut flags: Vec<String> = Vec::new();
+            if c.require_po {
+                flags.push(if self.po_number.trim().is_empty() {
+                    "PO REQUIRED (missing)".into()
+                } else {
+                    "PO required ✓".into()
+                });
+            }
+            if c.require_job {
+                flags.push(if self.job_name.trim().is_empty() {
+                    "JOB REQUIRED (missing)".into()
+                } else {
+                    "Job required ✓".into()
+                });
+            }
+            if c.credit_hold {
+                flags.push("CREDIT HOLD — charge blocked".into());
+            } else if !c.charge_enabled {
+                flags.push("Charge not enabled".into());
+            }
+            if !flags.is_empty() {
+                ui.label(
+                    egui::RichText::new(flags.join("  ·  "))
+                        .strong()
+                        .size(15.0)
+                        .color(theme.error),
+                );
+            }
+        }
+        ui.add_space(8.0);
+        // Scan/search + fixed results panel (never a popup)
+        card(theme, ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Scan / Search  (F2)")
+                        .strong()
+                        .color(theme.accent),
+                );
+                if ui.button("Colour history").clicked() {
+                    self.load_colour_history();
+                }
+                ui.add_sized(
+                    [ui.available_width() - 300.0, 36.0],
+                    egui::TextEdit::singleline(&mut self.till_search)
+                        .id(egui::Id::new("till_search"))
+                        .hint_text("SKU, UPC, product, colour or customer…")
+                        .font(egui::FontId::new(16.0, egui::FontFamily::Proportional)),
+                );
+            });
+            ui.add_space(6.0);
+            self.refresh_colour_hits();
+            let q = self.till_search.trim().to_lowercase();
+            let hits: Vec<usize> = if q.len() >= 2 {
+                self.products
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.search_text.contains(&q))
+                    .take(24)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            egui::Frame::new()
+                .fill(theme.row_alt)
+                .stroke(egui::Stroke::new(1.0, theme.border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // Fixed panel, sized to content: product row +
+                    // colour header + up to 4 colour rows. The grid
+                    // below shrinks internally (available_height).
+                    let cust_n = if q.len() >= 2 {
+                        self.customers
+                            .iter()
+                            .filter(|c| c.search_text.contains(&q))
+                            .take(3)
+                            .count()
+                    } else {
+                        0
+                    };
+                    let panel_h = if q.len() < 2 {
+                        28.0
+                    } else {
+                        38.0
+                            + 30.0
+                            + (self.colour_hits.len().max(1) as f32) * 36.0
+                            + cust_n as f32 * 32.0
+                            + if self.pending_colour.is_some() {
+                                118.0
+                            } else {
+                                0.0
+                            }
+                    };
+                    ui.set_height(panel_h);
+                    if q.len() < 2 {
+                        ui.label(
+                            egui::RichText::new(
+                                "Type at least 2 characters — matches appear here. \
+                             Click a row to add it to the order grid.",
+                            )
+                            .color(theme.muted),
+                        );
+                    } else if hits.is_empty() && self.colour_hits.is_empty() {
+                        ui.label(egui::RichText::new("No matches.").color(theme.muted));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(38.0)
+                            .show(ui, |ui| {
+                                for i in hits {
+                                    let (sku, name, vendor, list) = {
+                                        let pr = &self.products[i];
+                                        (
+                                            pr.sku.clone(),
+                                            pr.name.clone(),
+                                            pr.vendor.clone(),
+                                            pr.list_cents,
+                                        )
+                                    };
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 28.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(rect, 4.0, theme.hover_bg);
+                                    }
+                                    let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
+                                    let body =
+                                        egui::FontId::new(15.5, egui::FontFamily::Proportional);
+                                    let rw = rect.width();
+                                    col_text(ui, rect, 0.0, 140.0, &sku, mono, theme.ink, false);
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        148.0,
+                                        rw - 460.0,
+                                        &name,
+                                        body.clone(),
+                                        theme.ink,
+                                        false,
+                                    );
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        rw - 300.0,
+                                        190.0,
+                                        &vendor,
+                                        body.clone(),
+                                        theme.muted,
+                                        false,
+                                    );
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        rw - 90.0,
+                                        90.0,
+                                        &money(list),
+                                        body,
+                                        theme.ink,
+                                        true,
+                                    );
+                                    if resp.clicked() {
+                                        if let Some(pos) =
+                                            self.cart.iter().position(|l| l.product == i)
+                                        {
+                                            self.cart[pos].qty += 1;
+                                            self.selected_line = Some(pos);
+                                        } else {
+                                            self.cart.push(CartLine {
+                                                product: i,
+                                                qty: 1,
+                                                note: None,
+                                            });
+                                            self.selected_line = Some(self.cart.len() - 1);
+                                        }
+                                        self.till_search.clear();
+                                        if let Some(pc) = self.pending_colour.take() {
+                                            self.attach_pending_colour(pc);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                    // Customers in the same field (slice 15):
+                    // click attaches + applies their price level.
+                    if q.len() >= 2 {
+                        let cust_hits: Vec<usize> = self
+                            .customers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.search_text.contains(&q))
+                            .take(3)
+                            .map(|(i, _)| i)
+                            .collect();
+                        for i in cust_hits {
+                            let label = {
+                                let c = &self.customers[i];
+                                format!(
+                                    "Customer: {} · {} · {} · {}",
+                                    c.name, c.account, c.phone, c.price_level
+                                )
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                self.till_customer = Some(i);
+                                self.price_level =
+                                    level_index_for_customer(&self.customers[i]);
+                                self.status_msg = Some((
+                                    false,
+                                    format!("Customer {} attached.", self.customers[i].name),
+                                ));
+                                self.till_search.clear();
+                            }
+                        }
+                    }
+                    // Colour-first pending banner + base suggestions.
+                    if let Some(c) = self.pending_colour.clone() {
+                        ui.horizontal(|ui| {
+                            if let Some(rgb) = parse_rgb_hex(&c.rgb_hex) {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(22.0, 22.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 4.0, rgb);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Pending colour: {} {} · {} — pick a base:",
+                                    c.code, c.name, c.system
+                                ))
+                                .strong()
+                                .size(15.0)
+                                .color(theme.accent_dark),
+                            );
+                            if ui.button("Clear").clicked() {
+                                self.pending_colour = None;
+                            }
+                            if ui.button("Colour history").clicked() {
+                                self.load_colour_history();
+                            }
+                        });
+                        let bases = self.base_suggestions(&c);
+                        if bases.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No matching base in catalog — search a base above and add it.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        for i in bases {
+                            let label = {
+                                let pr = &self.products[i];
+                                format!(
+                                    "Add base: {} {} · {} · on hand {} · {}",
+                                    pr.sku,
+                                    pr.name,
+                                    pr.paint_base,
+                                    pr.on_hand,
+                                    money(pr.list_cents)
+                                )
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(egui::RichText::new(label).size(15.0)),
+                                )
+                                .clicked()
+                            {
+                                self.cart.push(CartLine {
+                                    product: i,
+                                    qty: 1,
+                                    note: None,
+                                });
+                                self.selected_line = Some(self.cart.len() - 1);
+                                self.till_search.clear();
+                                if let Some(pc) = self.pending_colour.take() {
+                                    self.attach_pending_colour(pc);
+                                }
+                            }
+                        }
+                    }
+                    // Unified colour results (slice 5 stub): same
+                    // field, (system, code) rows. Click attaches
+                    // the colour to the selected cart line as a
+                    // tint note; formula fetch via ColorX/Sansin
+                    // MCP is the next step, labelled not faked.
+                    if q.len() >= 2 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Colours — local index {} · search {:.2} ms (target sub-5) · click fetches formula via ColorX/Sansin MCP",
+                                self.colours.len(),
+                                self.colour_ms
+                            ))
+                            .size(15.0)
+                            .color(theme.muted),
+                        );
+                        if self.colour_hits.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No colours in local index for that search.",
+                                )
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        let mut attach: Option<usize> = None;
+                        for ci in self.colour_hits.clone() {
+                            let c = &self.colours[ci];
+                            let shots = if c.shots_per_fl_oz > 0 {
+                                format!(" · {} shots/fl oz", c.shots_per_fl_oz)
+                            } else {
+                                " · shots unknown".to_string()
+                            };
+                            let label = if c.collection.is_empty() {
+                                format!("{} · {} · {}{}", c.code, c.name, c.system, shots)
+                            } else {
+                                format!(
+                                    "{} · {} · {} · {}{}",
+                                    c.code, c.name, c.collection, c.system, shots
+                                )
+                            };
+                            ui.horizontal(|ui| {
+                                match parse_rgb_hex(&c.rgb_hex) {
+                                    Some(rgb) => {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(rect, 4.0, rgb);
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            4.0,
+                                            egui::Stroke::new(1.0, theme.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    None => {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            4.0,
+                                            egui::Stroke::new(1.0, theme.border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(label).size(15.0),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    attach = Some(ci);
+                                }
+                            });
+                        }
+                        if let Some(ci) = attach {
+                            self.attach_colour(ci);
+                        }
+                    }
+                });
+        });
+        ui.add_space(8.0);
+
+        // Holds / quotes / returns bar (compact, grid shrinks internally)
+        let mut bar_action: Option<&str> = None;
+        let mut load_hit: Option<(String, String)> = None;
+        card(theme, ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized([118.0, 36.0], egui::Button::new("Hold  (F5)"))
+                    .clicked()
+                {
+                    bar_action = Some("hold");
+                }
+                if ui
+                    .add_sized([92.0, 36.0], egui::Button::new("Quote"))
+                    .clicked()
+                {
+                    bar_action = Some("quote");
+                }
+                let hold_label = if self.hold_ids.is_empty() {
+                    "Holds: none".to_string()
+                } else {
+                    format!("Hold {} of {}", self.hold_pick + 1, self.hold_ids.len())
+                };
+                egui::ComboBox::from_id_salt("holds")
+                    .width(150.0)
+                    .height(36.0)
+                    .selected_text(egui::RichText::new(hold_label).size(15.0))
+                    .show_ui(ui, |ui| {
+                        for (i, id) in self.hold_ids.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.hold_pick,
+                                i,
+                                format!("{}…", &id[..id.len().min(8)]),
+                            );
+                        }
+                    });
+                if ui
+                    .add_sized([92.0, 36.0], egui::Button::new("Resume"))
+                    .clicked()
+                {
+                    bar_action = Some("resume");
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Return doc")
+                        .strong()
+                        .color(theme.accent),
+                );
+                ui.add_sized(
+                    [150.0, 36.0],
+                    egui::TextEdit::singleline(&mut self.return_doc).hint_text("TX-000001"),
+                );
+                if ui
+                    .add_sized([76.0, 36.0], egui::Button::new("Find"))
+                    .clicked()
+                {
+                    bar_action = Some("find");
+                }
+                for (id, doc, total) in self.return_hits.clone() {
+                    if ui
+                        .add_sized([170.0, 36.0], egui::Button::new(format!("{doc}  ${total}")))
+                        .clicked()
+                    {
+                        load_hit = Some((id, doc));
+                    }
+                }
+                if let Some((_, doc)) = &self.return_tx {
+                    ui.label(
+                        egui::RichText::new(format!("RETURNING {doc}"))
+                            .strong()
+                            .color(theme.error)
+                            .size(15.0),
+                    );
+                    let reason = self
+                        .reason_codes
+                        .get(self.reason_pick)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| "Reason…".into());
+                    egui::ComboBox::from_id_salt("reason")
+                        .width(160.0)
+                        .height(36.0)
+                        .selected_text(egui::RichText::new(reason).size(15.0))
+                        .show_ui(ui, |ui| {
+                            for (i, (_, name)) in self.reason_codes.iter().enumerate() {
+                                ui.selectable_value(&mut self.reason_pick, i, name.clone());
+                            }
+                        });
+                    if ui
+                        .add_sized([110.0, 36.0], egui::Button::new("Cancel return"))
+                        .clicked()
+                    {
+                        bar_action = Some("cancel_return");
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        match bar_action {
+            Some("hold") => self.park_hold(),
+            Some("quote") => self.record_quote(),
+            Some("resume") => self.resume_hold(),
+            Some("find") => self.find_return(),
+            Some("cancel_return") => {
+                self.return_tx = None;
+                self.cart.clear();
+                self.selected_line = None;
+                self.status_msg = Some((false, "Return cancelled.".into()));
+            }
+            _ => {}
+        }
+        if let Some((id, doc)) = load_hit {
+            self.load_return(&id, &doc);
+        }
+
+        // Grid + stock (left) | totals/tender (right) | F-key rail (far right)
+        let main_h = ui.available_height();
+        let mut complete_clicked = false;
+        let mut void_clicked = false;
+        let mut rail_msg: Option<String> = None;
+        ui.horizontal_top(|ui| {
+            let left_w = ui.available_width() - 240.0 - 92.0 - 56.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, main_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    card(theme, ui, |ui| {
+                        ui.set_min_height(main_h - 76.0);
+                        let cw = ui.available_width();
+                        // Item | Description | Qty | UM | List | Disc | Unit | Total | x
+                        let desc_w = (cw - 566.0).max(160.0);
+                        let qty_x = 132.0 + desc_w + 6.0;
+                        let um_x = qty_x + 92.0;
+                        let list_x = um_x + 48.0;
+                        let disc_x = list_x + 70.0;
+                        let unit_x = disc_x + 64.0;
+                        let amt_x = unit_x + 74.0;
+                        let x_x = amt_x + 82.0;
+                        let (hrect, _) =
+                            ui.allocate_exact_size(egui::vec2(cw, 20.0), egui::Sense::hover());
+                        let hf =
+                            egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
+                        for (x, w, t, right) in [
+                            (0.0, 124.0, "Item", false),
+                            (132.0, desc_w, "Description", false),
+                            (qty_x, 86.0, "Quantity", false),
+                            (um_x, 42.0, "UM", false),
+                            (list_x, 68.0, "List Price", true),
+                            (disc_x, 60.0, "Discount", true),
+                            (unit_x, 68.0, "Unit Price", true),
+                            (amt_x, 76.0, "Total", true),
+                        ] {
+                            col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
+                        }
+                        ui.separator();
+                        let mut remove: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(main_h - 162.0)
+                            .show(ui, |ui| {
+                                for idx in 0..self.cart.len() {
+                                    let (sku, name, vendor, uom, list, unit, available) = {
+                                        let pr = &self.products[self.cart[idx].product];
+                                        (
+                                            pr.sku.clone(),
+                                            pr.name.clone(),
+                                            pr.vendor.clone(),
+                                            pr.uom.clone(),
+                                            pr.list_cents,
+                                            self.unit_cents(pr),
+                                            pr.available.clone(),
+                                        )
+                                    };
+                                    let qty = self.cart[idx].qty;
+                                    let note = self.cart[idx].note.clone();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 42.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        self.selected_line = Some(idx);
+                                    }
+                                    if self.selected_line == Some(idx) {
+                                        ui.painter().rect_filled(rect, 4.0, theme.row_selected);
+                                    } else if idx % 2 == 1 {
+                                        ui.painter().rect_filled(rect, 4.0, theme.row_alt);
+                                    }
+                                    let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
+                                    let body =
+                                        egui::FontId::new(15.5, egui::FontFamily::Proportional);
+                                    col_text(ui, rect, 0.0, 124.0, &sku, mono, theme.ink, false);
+                                    let dclip = egui::Rect::from_min_size(
+                                        egui::pos2(rect.min.x + 132.0, rect.min.y),
+                                        egui::vec2(desc_w, 42.0),
+                                    );
+                                    let painter = ui.painter().with_clip_rect(dclip);
+                                    painter.text(
+                                        egui::pos2(dclip.min.x, rect.min.y + 12.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        &name,
+                                        body.clone(),
+                                        theme.ink,
+                                    );
+                                    // Backorder warning (slice 11): qty
+                                    // past available stock, from the
+                                    // real stock states already loaded.
+                                    let avail_qty: i64 = available
+                                        .parse::<rust_decimal::Decimal>()
+                                        .ok()
+                                        .map(|q| {
+                                            use rust_decimal::prelude::ToPrimitive;
+                                            q.to_i64().unwrap_or(0)
+                                        })
+                                        .unwrap_or(0);
+                                    let (sub_line, sub_color) = if qty > avail_qty {
+                                        (
+                                            format!(
+                                                "{} · BACKORDER — only {available} available",
+                                                note.as_deref().unwrap_or(&vendor)
+                                            ),
+                                            theme.error,
+                                        )
+                                    } else {
+                                        (
+                                            note.clone().unwrap_or_else(|| vendor.clone()),
+                                            theme.muted,
+                                        )
+                                    };
+                                    painter.text(
+                                        egui::pos2(dclip.min.x, rect.min.y + 31.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        sub_line,
+                                        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+                                        sub_color,
+                                    );
+                                    let qy = rect.center().y - 13.0;
+                                    if ui
+                                        .put(
+                                            egui::Rect::from_min_size(
+                                                egui::pos2(rect.min.x + qty_x, qy),
+                                                egui::vec2(26.0, 26.0),
+                                            ),
+                                            egui::Button::new("-"),
+                                        )
+                                        .clicked()
+                                        && self.cart[idx].qty > 1
+                                    {
+                                        self.cart[idx].qty -= 1;
+                                    }
+                                    col_text_center(
+                                        ui,
+                                        rect,
+                                        qty_x + 26.0,
+                                        30.0,
+                                        &format!("{qty}.00"),
+                                        body.clone(),
+                                        theme.ink,
+                                    );
+                                    if ui
+                                        .put(
+                                            egui::Rect::from_min_size(
+                                                egui::pos2(rect.min.x + qty_x + 56.0, qy),
+                                                egui::vec2(26.0, 26.0),
+                                            ),
+                                            egui::Button::new("+"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cart[idx].qty += 1;
+                                    }
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        um_x,
+                                        42.0,
+                                        if uom.is_empty() { "Each" } else { &uom },
+                                        body.clone(),
+                                        theme.muted,
+                                        false,
+                                    );
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        list_x,
+                                        68.0,
+                                        &money(list),
+                                        body.clone(),
+                                        theme.muted,
+                                        true,
+                                    );
+                                    let disc = list - unit;
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        disc_x,
+                                        60.0,
+                                        &if disc > 0 { money(disc) } else { "—".into() },
+                                        body.clone(),
+                                        theme.muted,
+                                        true,
+                                    );
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        unit_x,
+                                        68.0,
+                                        &money(unit),
+                                        body.clone(),
+                                        theme.ink,
+                                        true,
+                                    );
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        amt_x,
+                                        76.0,
+                                        &money(unit * qty),
+                                        body,
+                                        theme.ink,
+                                        true,
+                                    );
+                                    if ui
+                                        .put(
+                                            egui::Rect::from_min_size(
+                                                egui::pos2(rect.min.x + x_x, qy),
+                                                egui::vec2(26.0, 26.0),
+                                            ),
+                                            egui::Button::new("x"),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove = Some(idx);
+                                    }
+                                    ui.separator();
+                                }
+                                if self.cart.is_empty() {
+                                    ui.add_space(24.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No lines — scan or search to start the order.",
+                                            )
+                                            .color(theme.muted)
+                                            .size(15.0),
+                                        );
+                                    });
+                                }
+                            });
+                        if let Some(i) = remove {
+                            self.cart.remove(i);
+                            self.selected_line = None;
+                        }
+                        // Entry row (legacy grid foot)
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("*").strong().color(theme.accent_dark));
+                            ui.label(
+                                egui::RichText::new("Next item: scan barcode or search above (F2)")
+                                    .color(theme.muted)
+                                    .size(15.0),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                    // Stock panel for selected line
+                    card(theme, ui, |ui| {
+                        ui.set_min_height(36.0);
+                        let sel = self
+                            .selected_line
+                            .and_then(|i| self.cart.get(i))
+                            .map(|l| &self.products[l.product]);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(match sel {
+                                    Some(pr) => format!("Stock — {}", pr.sku),
+                                    None => "Stock".to_string(),
+                                })
+                                .strong()
+                                .color(theme.accent),
+                            );
+                            ui.add_space(24.0);
+                            for (label, val) in [
+                                (
+                                    "On Hand",
+                                    sel.map(|p| p.on_hand.clone()).unwrap_or_else(|| "—".into()),
+                                ),
+                                (
+                                    "Available",
+                                    sel.map(|p| p.available.clone())
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
+                                (
+                                    "Allocated",
+                                    sel.map(|p| p.allocated.clone())
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
+                                (
+                                    "On Order",
+                                    sel.map(|p| p.on_order.clone())
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
+                            ] {
+                                ui.label(egui::RichText::new(label).size(15.0).color(theme.muted));
+                                ui.label(egui::RichText::new(val).strong().size(16.0));
+                                ui.add_space(28.0);
+                            }
+                        });
+                    });
+                },
+            );
+
+            // Totals + tender (bottom-right placement)
+            ui.allocate_ui_with_layout(
+                egui::vec2(240.0, main_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    card(theme, ui, |ui| {
+                        // Tender below-fold fix (slice 6): totals/
+                        // sign-in/payment scroll internally; Complete
+                        // is pinned below, always visible at 768p.
+                        ui.set_min_height(main_h - 24.0);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height((main_h - 78.0).max(120.0))
+                            .show(ui, |ui| {
+                        let (est_sub, est_gst, est_pst, est_total) = self.totals();
+                        // Edge price-preview is authoritative when present;
+                        // tax split GST 5/12, PST remainder (BC).
+                        let (subtotal, gst, pst, fees, total) = match self.preview {
+                            Some((sub, tax, fees, grand)) => {
+                                let gst = tax * 5 / 12;
+                                (sub, gst, tax - gst, fees, grand)
+                            }
+                            None => (est_sub, est_gst, est_pst, 0, est_total),
+                        };
+                        let items: i64 = self.cart.iter().map(|l| l.qty).sum();
+                        let mut rows = vec![
+                            (format!("SubTotal ({items} items)"), subtotal),
+                            ("GST 5%".to_string(), gst),
+                            ("PST 7% (BC)".to_string(), pst),
+                        ];
+                        if fees != 0 {
+                            rows.push(("Eco / fees".to_string(), fees));
+                        }
+                        for (label, val) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(&label);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(money(val));
+                                    },
+                                );
+                            });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Total").strong().size(17.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(money(total))
+                                            .strong()
+                                            .size(24.0)
+                                            .color(theme.accent),
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(if self.return_tx.is_some() {
+                                "Refund priced from original sale by edge."
+                            } else if self.preview.is_some() {
+                                "Totals from edge price-preview."
+                            } else {
+                                "Estimate only."
+                            })
+                            .size(15.0)
+                            .color(theme.muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Payment").strong().color(theme.accent));
+                        if !self.split_on {
+                        ui.horizontal(|ui| {
+                            for (i, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                                let btn =
+                                    egui::Button::new(*label).fill(if self.tender_kind == i {
+                                        theme.accent
+                                    } else {
+                                        theme.panel
+                                    });
+                                if ui.add_sized([72.0, 32.0], btn).clicked() {
+                                    self.tender_kind = i;
+                                }
+                            }
+                        });
+                        if self.tender_kind == 0 && !self.split_on {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Tendered $");
+                                ui.add_sized(
+                                    [100.0, 34.0],
+                                    egui::TextEdit::singleline(&mut self.cash_text)
+                                        .hint_text("0.00"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                for (label, cents) in
+                                    [("$20", 2000), ("$50", 5000), ("$100", 10000)]
+                                {
+                                    if ui
+                                        .add_sized([52.0, 30.0], egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        self.cash_text = format!("{}.00", cents / 100);
+                                    }
+                                }
+                                if ui
+                                    .add_sized([58.0, 30.0], egui::Button::new("Exact"))
+                                    .clicked()
+                                {
+                                    self.cash_text = format!("{}.{:02}", total / 100, total % 100);
+                                }
+                            });
+                            let tendered = parse_cents(&self.cash_text);
+                            if tendered > total {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Change due {}",
+                                        money(tendered - total)
+                                    ))
+                                    .strong()
+                                    .color(theme.success)
+                                    .size(16.0),
+                                );
+                            }
+                        }
+                        if self.tender_kind == 1 && !self.split_on {
+                            ui.label(egui::RichText::new(
+                                "Card: standalone terminal — key amount there. Integrated Stripe/Moneris not configured; no card data in POS.")
+                                .size(15.0).color(theme.muted));
+                        }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let split_btn = egui::Button::new("Split tender").fill(
+                                if self.split_on { theme.accent } else { theme.panel },
+                            );
+                            if ui.add_sized([110.0, 30.0], split_btn).clicked() {
+                                self.split_on = !self.split_on;
+                                if self.split_on && self.split_rows.is_empty() {
+                                    self.split_rows = vec![
+                                        SplitTender { kind: 0, amount_text: String::new() },
+                                        SplitTender { kind: 1, amount_text: String::new() },
+                                    ];
+                                }
+                            }
+                            if ui.add_sized([110.0, 30.0], egui::Button::new("Override PIN")).clicked() {
+                                self.open_override();
+                            }
+                        });
+                        if let Some(by) = &self.override_approved {
+                            ui.label(egui::RichText::new(format!("Override approved by {by} (this ticket)"))
+                                .size(15.0).color(theme.success).strong());
+                        }
+                        if self.split_on {
+                            let mut remove: Option<usize> = None;
+                            let mut paid = 0i64;
+                            for i in 0..self.split_rows.len() {
+                                paid += parse_cents(&self.split_rows[i].amount_text);
+                                ui.horizontal(|ui| {
+                                    for (k, label) in ["Cash", "Card", "Charge"].iter().enumerate() {
+                                        let b = egui::Button::new(*label).fill(
+                                            if self.split_rows[i].kind == k { theme.accent } else { theme.panel },
+                                        );
+                                        if ui.add_sized([50.0, 28.0], b).clicked() {
+                                            self.split_rows[i].kind = k;
+                                        }
+                                    }
+                                    ui.add_sized([60.0, 28.0],
+                                        egui::TextEdit::singleline(&mut self.split_rows[i].amount_text).hint_text("$"));
+                                    if ui.small_button("✕").clicked() { remove = Some(i); }
+                                });
+                            }
+                            if let Some(i) = remove { self.split_rows.remove(i); }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("+ Add tender").clicked() {
+                                    self.split_rows.push(SplitTender { kind: 0, amount_text: String::new() });
+                                }
+                                if ui.small_button("Fill remaining").clicked() {
+                                    let others: i64 = self.split_rows.iter().skip(1)
+                                        .map(|r| parse_cents(&r.amount_text)).sum();
+                                    if let Some(first) = self.split_rows.first_mut() {
+                                        let rem = (total - others).max(0);
+                                        first.amount_text = format!("{}.{:02}", rem / 100, rem % 100);
+                                    }
+                                }
+                            });
+                            let rows: Vec<(usize, i64)> = self.split_rows.iter()
+                                .map(|r| (r.kind, parse_cents(&r.amount_text))).collect();
+                            match split_tender_check(&rows, total) {
+                                Ok((_, change)) if change > 0 => {
+                                    ui.label(egui::RichText::new(format!("Paid {} · Change due {}", money(paid), money(change)))
+                                        .size(15.0).color(theme.success).strong());
+                                }
+                                Ok(_) => {
+                                    ui.label(egui::RichText::new(format!("Paid {} · exact", money(paid)))
+                                        .size(15.0).color(theme.success).strong());
+                                }
+                                Err(e) => {
+                                    ui.label(egui::RichText::new(e).size(15.0).color(theme.error));
+                                }
+                            }
+                            if self.split_rows.iter().any(|r| r.kind == 1) {
+                                ui.label(egui::RichText::new("Card portion may carry the card surcharge — edge total is final.").size(15.0).color(theme.muted));
+                            }
+                        }
+                        // Sign-in / session / read-only state
+                        if self.edge_base.is_none() {
+                            egui::Frame::new()
+                                .fill(theme.amber_bg)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Read-only. Enable live mode (close Tauri first).",
+                                        )
+                                        .color(theme.amber_text),
+                                    );
+                                    if ui.button("Enable live mode").clicked() {
+                                        self.enable_live_mode();
+                                    }
+                                });
+                        } else if let Some(name) = self.session.as_ref().map(|(_, n)| n.clone()) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("Signed in: {name}"))
+                                        .size(15.0)
+                                        .color(theme.success)
+                                        .strong(),
+                                );
+                                if ui.small_button("Sign out").clicked() {
+                                    self.session = None;
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}",
+                                    self.checkout_db_label.as_deref().unwrap_or("")
+                                ))
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Sign in to complete sales")
+                                    .strong()
+                                    .color(theme.accent),
+                            );
+                            ui.add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::TextEdit::singleline(&mut self.login_email)
+                                    .hint_text("Email"),
+                            );
+                            ui.add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::TextEdit::singleline(&mut self.login_password)
+                                    .password(true)
+                                    .hint_text("Password"),
+                            );
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 32.0],
+                                    egui::Button::new("Sign In"),
+                                )
+                                .clicked()
+                            {
+                                self.do_login();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}",
+                                    self.checkout_db_label.as_deref().unwrap_or("")
+                                ))
+                                .size(15.0)
+                                .color(theme.muted),
+                            );
+                        }
+                        ui.add_space(10.0);
+                            });
+                        ui.add_space(8.0);
+                        let can_complete = self.edge_base.is_some()
+                            && self.session.is_some()
+                            && !self.cart.is_empty();
+                        let complete = egui::Button::new(
+                            egui::RichText::new(if self.return_tx.is_some() {
+                                "Process Return  (F4)"
+                            } else {
+                                "Complete  (F4)"
+                            })
+                            .size(17.0)
+                            .strong()
+                            .color(theme.on_accent),
+                        )
+                        .fill(if can_complete {
+                            theme.success
+                        } else {
+                            theme.muted
+                        })
+                        .min_size(egui::vec2(ui.available_width(), 42.0));
+                        if ui.add_enabled(can_complete, complete).clicked() {
+                            complete_clicked = true;
+                        }
+                        if let Some((is_err, msg)) = &self.status_msg {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(msg).size(15.0).color(if *is_err {
+                                theme.error
+                            } else {
+                                theme.success
+                            }));
+                        }
+                    });
+                },
+            );
+
+            // F-key rail (right, legacy counter)
+            ui.allocate_ui_with_layout(
+                egui::vec2(92.0, main_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    for (label, fkey_n) in [
+                        ("F1 Help", 1),
+                        ("F2 Search", 2),
+                        ("F3 Misc", 3),
+                        ("F4 Complete", 4),
+                        ("F5 Save", 5),
+                        ("F6 Void", 6),
+                        ("F7 Packing", 7),
+                        ("F8 Print", 8),
+                        ("F10 Map", 10),
+                        ("F11 Deposit", 11),
+                        ("F12 Email", 12),
+                    ] {
+                        let fill = if fkey_n == 4 {
+                            theme.success
+                        } else {
+                            theme.panel
+                        };
+                        let color = if fkey_n == 4 {
+                            theme.on_accent
+                        } else {
+                            theme.ink
+                        };
+                        let btn =
+                            egui::Button::new(egui::RichText::new(label).size(14.5).color(color))
+                                .fill(fill)
+                                .min_size(egui::vec2(92.0, 25.0));
+                        if ui.add_sized([92.0, 25.0], btn).clicked() {
+                            match fkey_n {
+                                4 => complete_clicked = true,
+                                5 => rail_msg = Some("hold".into()),
+                                6 => void_clicked = true,
+                                7 => rail_msg = Some("packing".into()),
+                                8 => rail_msg = Some("invoice".into()),
+                                11 => rail_msg = Some("deposit".into()),
+                                12 => rail_msg = Some("email".into()),
+                                1 => rail_msg = Some("help".into()),
+                                2 => rail_msg = Some("search".into()),
+                                n => {
+                                    rail_msg = Some(format!("F{n} is not wired in this slice yet."))
+                                }
+                            }
+                        }
+                        ui.add_space(3.0);
+                    }
+                },
+            );
+        });
+        if complete_clicked {
+            self.complete_sale();
+        }
+        if void_clicked {
+            self.open_void();
+        }
+        if let Some(msg) = rail_msg {
+            if msg == "hold" {
+                self.park_hold();
+            } else if msg == "packing" {
+                self.fetch_doc(true);
+            } else if msg == "invoice" {
+                self.fetch_doc(false);
+            } else if msg == "deposit" {
+                if self.cart.is_empty() {
+                    self.status_msg =
+                        Some((true, "Cart is empty — nothing to take a deposit on.".into()));
+                } else {
+                    self.deposit_open = true;
+                }
+            } else if msg == "help" {
+                self.help_open = true;
+            } else if msg == "email" {
+                self.email_last();
+            } else if msg == "search" {
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
+            } else {
+                self.status_msg = Some((false, msg));
+            }
+        }
+    }
+}
