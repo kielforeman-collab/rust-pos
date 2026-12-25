@@ -152,7 +152,8 @@ pub use till_closeout::{
 };
 pub use tinting::{ColorantView, CreateFormulaColorant, CreateTintFormulaRequest};
 pub use types::{
-    CompletedSale, EdgeConfig, PricePreview, PricePreviewLine, PromptAnswerInput, ReturnLineInput,
-    SaleInput, SaleLineInput, SaleSignatureInput, TenderInput, ZReport,
+    CompletedSale, ConvertedQuote, ConvertedQuoteLine, EdgeConfig, LayawayPaymentResult,
+    PricePreview, PricePreviewLine, PromptAnswerInput, ReturnLineInput, SaleInput, SaleLineInput,
+    SaleSignatureInput, TenderInput, ZReport,
 };
 pub use vendors::{CreateVendorRequest, UpdateVendorRequest, VendorDetail, VendorView};

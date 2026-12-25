@@ -86,7 +86,16 @@
 //! * `GET /pos/holds` — `{hold_ids: [Uuid]}` (parked holds, in-memory)
 //! * `POST /pos/holds/{id}/resume` — returns the parked [`SaleInput`](crate::types::SaleInput)
 //! * `POST /pos/quotes` — [`SaleInput`](crate::types::SaleInput) (returns `{transaction_id}`)
+//! * `POST /pos/quotes/{id}/convert` — close an open quote
+//!   (`converted`) and return `{transaction_id, doc_number,
+//!   customer_id, job_name, po_number, lines}` for the till cart
+//!   (slice 11; abandoning the ticket loses the quote)
 //! * `POST /pos/layaways` — `{sale, deposit}` (returns `{transaction_id}`)
+//! * `POST /pos/layaways/{id}/payment` — `{tender}` further
+//!   payment on an open layaway (slice 11; amount positive, not
+//!   over the balance owing, gift card refused; payoff completes
+//!   it and posts the stock movement; returns
+//!   `{transaction_id, doc_number, balance_owing, completed}`)
 //! * `GET /pos/order-deposits/orders?store_id=` — open special
 //!   orders with their deposit position (balance due, held, applied)
 //! * `GET /pos/orders/{id}/deposits` — one order's deposit ledger
@@ -524,11 +533,11 @@ use portal::{
     portal_reorder, portal_statements,
 };
 use pos::{
-    add_invoice_note, checkout, close_till, create_customer, create_tint_formula,
+    add_invoice_note, checkout, close_till, convert_quote, create_customer, create_tint_formula,
     customer_transactions, daily_usage, dismiss_sync_dead_letter, get_customer, get_invoice,
     get_transaction, list_colorants, list_colors, list_formulas, list_holds,
     list_hq_sync_conflicts, list_invoice_notes, list_price_levels, list_sync_dead_letters,
-    low_stock, open_till, park_hold, price_preview, record_layaway, record_quote,
+    low_stock, open_till, park_hold, pay_layaway, price_preview, record_layaway, record_quote,
     requeue_sync_dead_letter, resolve_hq_sync_conflict, resume_hold, return_transaction,
     search_customers, search_invoices, search_products, set_customer_price_level, set_thresholds,
     sync_run, sync_state, update_customer, void_transaction,
@@ -932,7 +941,9 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
         .route("/pos/holds", post(park_hold).get(list_holds))
         .route("/pos/holds/{id}/resume", post(resume_hold))
         .route("/pos/quotes", post(record_quote))
+        .route("/pos/quotes/{id}/convert", post(convert_quote))
         .route("/pos/layaways", post(record_layaway))
+        .route("/pos/layaways/{id}/payment", post(pay_layaway))
         .route(
             "/pos/order-deposits/orders",
             get(list_open_orders_with_deposits),

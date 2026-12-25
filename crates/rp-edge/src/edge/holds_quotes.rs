@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use rp_db::DbError;
-use rp_db::models::{PaymentRow, Transaction, TransactionLine};
+use rp_db::models::{InventoryLedgerEntry, PaymentRow, Transaction, TransactionLine};
 use rp_domain::Money;
 use rp_sync::{Outbox, OutboxEntry};
 use rust_decimal::Decimal;
@@ -17,7 +17,9 @@ use crate::payments::{
     surcharge_rule_for,
 };
 use crate::pricing::{PricingContext, price_lines};
-use crate::types::{SaleInput, TenderInput};
+use crate::types::{
+    ConvertedQuote, ConvertedQuoteLine, LayawayPaymentResult, SaleInput, TenderInput,
+};
 
 impl Edge {
     // --- holds & quotes -----------------------------------------------------
@@ -492,6 +494,413 @@ impl Edge {
         let provider = self.http_provider(deposit.kind.is_card())?;
         self.record_layaway_as(input, deposit, provider.as_ref(), cashier_id)
             .await
+    }
+
+    /// Balance owing on an open layaway: `grand_total -
+    /// deposit_paid - pos_fee_total`. `deposit_paid` accumulates
+    /// tendered amounts only (card surcharge excluded) while
+    /// `grand_total` includes the accumulated surcharge, so the
+    /// surcharge is subtracted back out here.
+    fn layaway_balance(tx: &Transaction) -> Decimal {
+        tx.grand_total - tx.deposit_paid - tx.pos_fee_total
+    }
+
+    /// Fetch + validate an open layaway at this store, with
+    /// plain-language refusals the counter can act on.
+    async fn open_layaway(&self, id: Uuid) -> Result<Transaction, EdgeError> {
+        let tx = rp_db::get_transaction(&self.pool, id)
+            .await
+            .map_err(|e| match e {
+                DbError::NotFound(_) => EdgeError::NotFound(format!("layaway {id}")),
+                other => EdgeError::Db(other),
+            })?;
+        if tx.store_id != self.config.store_id {
+            return Err(EdgeError::InvalidInput(format!(
+                "{} belongs to another store",
+                tx.doc_number
+            )));
+        }
+        if tx.doc_type != "layaway" {
+            return Err(EdgeError::InvalidInput(format!(
+                "{} is a {}, not a layaway",
+                tx.doc_number, tx.doc_type
+            )));
+        }
+        if tx.status != "open" {
+            return Err(EdgeError::InvalidInput(format!(
+                "layaway {} is {} — no further payment can be taken",
+                tx.doc_number, tx.status
+            )));
+        }
+        Ok(tx)
+    }
+
+    /// Take a further payment on an open layaway (slice 11).
+    /// `tender.amount = None` pays the whole balance owing. The
+    /// amount must be positive and may not exceed the balance
+    /// (no change due on a layaway). Gift-card tender is refused
+    /// (no gift-card ledger). Card tenders authorize through
+    /// `provider` for amount + surcharge and auto-void if the
+    /// local DB commit fails, exactly like the deposit in
+    /// [`Edge::record_layaway_as`]. Charge-account tender mirrors
+    /// layaway creation: recorded as a payment with a
+    /// `CHARGE-{customer}` reference and NO AR entry (creation
+    /// posts none, so a payment inventing one would unbalance
+    /// the account). When the balance reaches zero the layaway
+    /// completes in the same transaction: status + completed_at,
+    /// and the inventory ledger deltas (-qty per line) that
+    /// creation deliberately did not post.
+    pub async fn pay_layaway_as(
+        &self,
+        id: Uuid,
+        tender: TenderInput,
+        provider: &dyn PaymentProvider,
+        cashier_id: Option<Uuid>,
+    ) -> Result<LayawayPaymentResult, EdgeError> {
+        reject_gift_card_tender(tender.kind)?;
+        let tx = self.open_layaway(id).await?;
+        let balance = Self::layaway_balance(&tx);
+        let tendered = tender
+            .amount
+            .unwrap_or_else(|| Money::new(balance, self.currency()));
+        if tendered.currency() != self.currency() {
+            return Err(EdgeError::InvalidInput(format!(
+                "layaway payment currency {} does not match the store currency {}",
+                tendered.currency().code(),
+                self.currency().code()
+            )));
+        }
+        if tendered.is_negative() || tendered.is_zero() {
+            return Err(EdgeError::InvalidInput(
+                "layaway payment must be positive".to_string(),
+            ));
+        }
+        if tendered.amount() > balance {
+            return Err(EdgeError::InvalidInput(format!(
+                "layaway payment {} exceeds the balance owing {} on {}",
+                tendered.amount(),
+                balance,
+                tx.doc_number
+            )));
+        }
+        let surcharge = compute_surcharge(
+            surcharge_rule_for(tender.kind, &self.surcharge_rules()),
+            tendered,
+        );
+        let charged = tendered.checked_add(surcharge)?;
+
+        let mut authorized_card_refs: Vec<String> = Vec::new();
+        let payment = if tender.kind.is_card() {
+            let result = provider
+                .authorize(&PaymentRequest {
+                    amount: charged,
+                    idempotency_key: Uuid::now_v7(),
+                    tender: tender.kind,
+                    surcharge,
+                })
+                .await?;
+            if result.status != PaymentStatus::Approved {
+                return Err(EdgeError::PaymentDeclined(format!(
+                    "card authorization declined (ref {})",
+                    result.reference
+                )));
+            }
+            authorized_card_refs.push(result.reference.clone());
+            result
+        } else {
+            PaymentResult {
+                status: PaymentStatus::Approved,
+                authorization: None,
+                reference: match tender.kind {
+                    TenderKind::Cash => "CASH".to_string(),
+                    TenderKind::ChargeAccount => format!(
+                        "CHARGE-{}",
+                        tx.customer_id.map(|id| id.to_string()).unwrap_or_default()
+                    ),
+                    // Rejected up front: no gift-card ledger exists.
+                    TenderKind::GiftCard => unreachable!("gift-card tender rejected"),
+                    TenderKind::ETransfer => tender
+                        .reference
+                        .clone()
+                        .filter(|reference| !reference.trim().is_empty())
+                        .unwrap_or_else(|| "ETRANSFER".to_string()),
+                    _ => unreachable!("card tenders authorize above"),
+                },
+                amount: charged,
+                surcharge,
+                tender: tender.kind,
+            }
+        };
+
+        let persist_result: Result<LayawayPaymentResult, EdgeError> = async {
+            let now = Utc::now();
+            let mut db_tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
+            // Re-read inside the transaction: a racing payment or
+            // void since the pre-authorization check must not let
+            // this payment overpay or resurrect a closed layaway.
+            // On refusal the card authorization auto-voids below.
+            let current = rp_db::get_transaction_exec(&mut *db_tx, id)
+                .await?
+                .ok_or_else(|| EdgeError::NotFound(format!("layaway {id}")))?;
+            if current.store_id != self.config.store_id
+                || current.doc_type != "layaway"
+                || current.status != "open"
+            {
+                return Err(EdgeError::InvalidInput(format!(
+                    "layaway {} is no longer open — payment not taken",
+                    current.doc_number
+                )));
+            }
+            let balance_now = Self::layaway_balance(&current);
+            if tendered.amount() > balance_now {
+                return Err(EdgeError::InvalidInput(format!(
+                    "layaway payment {} exceeds the balance owing {} on {}",
+                    tendered.amount(),
+                    balance_now,
+                    current.doc_number
+                )));
+            }
+            let deposit_paid = current.deposit_paid + tendered.amount();
+            let pos_fee_total = current.pos_fee_total + surcharge.amount();
+            let grand_total = current.grand_total + surcharge.amount();
+            let balance_after = balance_now - tendered.amount();
+            let completed = balance_after.is_zero();
+
+            let payment_id = Uuid::now_v7();
+            rp_db::insert_payment(
+                &mut *db_tx,
+                &PaymentRow {
+                    id: payment_id,
+                    transaction_id: id,
+                    tender: payment.tender.as_str().to_string(),
+                    amount: payment.amount.amount(),
+                    reference: payment.reference.clone(),
+                    authorization: payment.authorization.clone(),
+                    created_at: now,
+                },
+            )
+            .await?;
+            rp_db::update_layaway_totals_exec(
+                &mut *db_tx,
+                id,
+                deposit_paid,
+                pos_fee_total,
+                grand_total,
+            )
+            .await?;
+            if completed {
+                rp_db::complete_transaction(&mut *db_tx, id, now).await?;
+                // Layaway creation moved no stock; payoff is when
+                // the goods leave, so the -qty deltas post now.
+                // reason_type is "sale", not "layaway": COGS
+                // journal export and replenishment velocity count
+                // only sale/return ledger rows, so a layaway
+                // reason would silently drop these units from
+                // both. reference_id (the layaway transaction)
+                // keeps the movement traceable to its document.
+                for line in rp_db::list_transaction_lines_exec(&mut *db_tx, id).await? {
+                    let delta_id = Uuid::now_v7();
+                    let unit_cost = line.base_unit_cost + line.tint_unit_cost;
+                    rp_db::insert_inventory_delta(
+                        &mut *db_tx,
+                        &InventoryLedgerEntry {
+                            id: delta_id,
+                            org_id: self.config.org_id,
+                            store_id: self.config.store_id,
+                            product_id: line.product_id,
+                            lot_number: None,
+                            delta_on_hand: -line.qty,
+                            delta_committed: Decimal::ZERO,
+                            delta_on_order: Decimal::ZERO,
+                            delta_in_transit: Decimal::ZERO,
+                            unit_cost,
+                            reason_type: "sale".to_string(),
+                            reference_id: id,
+                            created_at: now,
+                        },
+                    )
+                    .await?;
+                    Outbox::enqueue_exec(
+                        &mut *db_tx,
+                        &OutboxEntry::new(
+                            self.config.store_id,
+                            "inventory_ledger",
+                            delta_id,
+                            serde_json::json!({
+                                "product_id": line.product_id.to_string(),
+                                "delta_on_hand": (-line.qty).to_string(),
+                                "delta_committed": "0",
+                                "delta_on_order": "0",
+                                "delta_in_transit": "0",
+                                "unit_cost": unit_cost.to_string(),
+                                "lot_number": null,
+                                "reason_type": "sale",
+                                "reference_id": id.to_string(),
+                                "created_at": now.to_rfc3339(),
+                            }),
+                        ),
+                    )
+                    .await?;
+                }
+            }
+            // Distinct aggregate type, like order deposits: a
+            // second "transaction" entry for the same layaway
+            // with changed totals/status would conflict at HQ
+            // sync ingest (stored version kept, entry pending),
+            // while "layaway_payment" records the movement
+            // without poisoning the queue. The stock movement
+            // above syncs as inventory_ledger entries.
+            Outbox::enqueue_exec(
+                &mut *db_tx,
+                &OutboxEntry::new(
+                    self.config.store_id,
+                    "layaway_payment",
+                    payment_id,
+                    serde_json::json!({
+                        "id": payment_id.to_string(),
+                        "transaction_id": id.to_string(),
+                        "doc_number": current.doc_number,
+                        "doc_type": "layaway",
+                        "status": if completed { "completed" } else { "open" },
+                        "customer_id": current.customer_id.map(|c| c.to_string()),
+                        "tender": payment.tender.as_str(),
+                        "amount": tendered.amount().to_string(),
+                        "surcharge": surcharge.amount().to_string(),
+                        "charged": payment.amount.amount().to_string(),
+                        "deposit_paid": deposit_paid.to_string(),
+                        "pos_fee_total": pos_fee_total.to_string(),
+                        "grand_total": grand_total.to_string(),
+                        "balance_owing": balance_after.to_string(),
+                        "completed": completed,
+                        "cashier_id": cashier_id.map(|c| c.to_string()),
+                    }),
+                ),
+            )
+            .await?;
+            db_tx.commit().await.map_err(DbError::Sqlx)?;
+            Ok(LayawayPaymentResult {
+                transaction_id: id,
+                doc_number: current.doc_number,
+                balance_owing: balance_after,
+                completed,
+            })
+        }
+        .await;
+
+        match persist_result {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.void_authorized_cards(provider, &authorized_card_refs, cashier_id, "layaway")
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    /// HTTP layaway payment: uses the configured default provider
+    /// (or the mock provider when the tender is not a card).
+    pub async fn pay_layaway_with_default_provider_as(
+        &self,
+        id: Uuid,
+        tender: TenderInput,
+        cashier_id: Option<Uuid>,
+    ) -> Result<LayawayPaymentResult, EdgeError> {
+        let provider = self.http_provider(tender.kind.is_card())?;
+        self.pay_layaway_as(id, tender, provider.as_ref(), cashier_id)
+            .await
+    }
+
+    /// Convert an open quote into a till ticket (slice 11): the
+    /// quote closes atomically (`status = 'converted'` — reports
+    /// and queues filter open quotes, so it leaves Daily Work)
+    /// and its customer / job / PO / lines are returned for the
+    /// GUI to load into the cart. Abandoning the ticket after
+    /// convert loses the quote, same semantics as resuming a
+    /// hold. A second convert is refused.
+    pub async fn convert_quote(&self, id: Uuid) -> Result<ConvertedQuote, EdgeError> {
+        let tx = rp_db::get_transaction(&self.pool, id)
+            .await
+            .map_err(|e| match e {
+                DbError::NotFound(_) => EdgeError::NotFound(format!("quote {id}")),
+                other => EdgeError::Db(other),
+            })?;
+        if tx.store_id != self.config.store_id {
+            return Err(EdgeError::InvalidInput(format!(
+                "{} belongs to another store",
+                tx.doc_number
+            )));
+        }
+        if tx.doc_type != "quote" {
+            return Err(EdgeError::InvalidInput(format!(
+                "{} is a {}, not a quote",
+                tx.doc_number, tx.doc_type
+            )));
+        }
+        if tx.status != "open" {
+            return Err(EdgeError::InvalidInput(format!(
+                "quote {} is {} — it cannot be converted again",
+                tx.doc_number, tx.status
+            )));
+        }
+        let mut db_tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
+        // Conditional flip: zero rows means a racing convert (or
+        // void) closed it first — refuse rather than hand the
+        // same quote to two tills.
+        let flipped = rp_db::set_transaction_status_if_exec(
+            &mut *db_tx,
+            id,
+            self.config.store_id,
+            "quote",
+            "open",
+            "converted",
+        )
+        .await?;
+        if flipped == 0 {
+            return Err(EdgeError::InvalidInput(format!(
+                "quote {} is no longer open — it cannot be converted again",
+                tx.doc_number
+            )));
+        }
+        let lines = rp_db::list_transaction_lines_exec(&mut *db_tx, id).await?;
+        // Quote creation enqueued no outbox entry; record the
+        // conversion under its own aggregate type (like order
+        // deposits) so the close-out is in the sync audit trail
+        // without a conflicting second "transaction" entry.
+        Outbox::enqueue_exec(
+            &mut *db_tx,
+            &OutboxEntry::new(
+                self.config.store_id,
+                "quote_converted",
+                id,
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "doc_number": tx.doc_number,
+                    "doc_type": "quote",
+                    "status": "converted",
+                    "customer_id": tx.customer_id.map(|c| c.to_string()),
+                    "job_name": tx.job_name,
+                    "po_number": tx.po_number,
+                    "grand_total": tx.grand_total.to_string(),
+                }),
+            ),
+        )
+        .await?;
+        db_tx.commit().await.map_err(DbError::Sqlx)?;
+        Ok(ConvertedQuote {
+            transaction_id: id,
+            doc_number: tx.doc_number,
+            customer_id: tx.customer_id,
+            job_name: tx.job_name,
+            po_number: tx.po_number,
+            lines: lines
+                .into_iter()
+                .map(|line| ConvertedQuoteLine {
+                    product_id: line.product_id,
+                    qty: line.qty,
+                    description: line.description,
+                })
+                .collect(),
+        })
     }
 
     /// Void a transaction, voiding any original card payment references
