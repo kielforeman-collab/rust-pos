@@ -15,6 +15,7 @@ use std::time::Instant;
 // apps/shared-themes) come later once screens settle.
 #[derive(Clone, Copy)]
 struct Theme {
+    #[allow(dead_code)] // theme variants (LCARS/Expanse) later
     name: &'static str,
     nav_bg: egui::Color32,
     nav_bg_dark: egui::Color32,
@@ -140,6 +141,7 @@ struct App {
     products: Vec<Product>,
     customers: Vec<Customer>,
     vendors: Vec<String>,
+    #[allow(dead_code)]
     db_path: String,
     db_load_ms: f64,
     store_name: String,
@@ -442,6 +444,7 @@ fn load_db(
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         db_path: String,
         screen: Screen,
@@ -742,10 +745,7 @@ fn http_post(
     let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
         let mut out = String::new();
         let mut rest = body_text;
-        loop {
-            let Some((size_line, after)) = rest.split_once("\r\n") else {
-                break;
-            };
+        while let Some((size_line, after)) = rest.split_once("\r\n") {
             let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
                 break;
             };
@@ -969,6 +969,7 @@ fn nav_item(theme: Theme, ui: &mut egui::Ui, label: &str, selected: bool, enable
     enabled && resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn col_text(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -1358,7 +1359,7 @@ impl App {
         };
         let body = serde_json::to_value(&input).unwrap_or_default();
         match http_post(&base, "/pos/transactions", &body, Some(&token)) {
-            Ok((status, v)) if status == 200 || status == 201 => {
+            Ok((status, _v)) if status == 200 || status == 201 => {
                 let doc = v["doc_number"].as_str().unwrap_or("?").to_string();
                 let grand = v["grand_total"]["amount"]
                     .as_str()
