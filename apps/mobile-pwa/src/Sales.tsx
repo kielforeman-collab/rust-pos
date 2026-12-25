@@ -209,18 +209,27 @@ interface QuoteLine {
   qty: string
   /** Manual discount percent (decimal string); '' = none. */
   discountPct: string
+  /** Why discounted (slice 22 parity): required when
+   * discountPct is set, recorded on the price exception
+   * when the quote converts to a sale. */
+  discountReason: string
 }
 
 function QuoteBuilder({ currency }: { currency: string }) {
   const [customer, setCustomer] = useState<CustomerSearchResult | null>(null)
   const [poNumber, setPoNumber] = useState('')
-  const [lines, setLines] = useState<QuoteLine[]>([{ product: null, qty: '1', discountPct: '' }])
+  const [lines, setLines] = useState<QuoteLine[]>([
+    { product: null, qty: '1', discountPct: '', discountReason: '' },
+  ])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<string | null>(null)
   const { show, node } = useNotice()
 
   function addLine() {
-    setLines((ls) => [...ls, { product: null, qty: '1', discountPct: '' }])
+    setLines((ls) => [
+      ...ls,
+      { product: null, qty: '1', discountPct: '', discountReason: '' },
+    ])
   }
 
   function updateLine(i: number, patch: Partial<QuoteLine>) {
@@ -241,6 +250,11 @@ function QuoteBuilder({ currency }: { currency: string }) {
         show('error', `Discount for ${l.product.sku} must be above 0% and below 100%.`)
         return
       }
+      const reason = l.discountReason.trim()
+      if (pct && !reason) {
+        show('error', `Discount for ${l.product.sku} needs a reason.`)
+        return
+      }
       const discounted = pct ? discountedUnitPrice(l.product.list_price, pct) : l.product.list_price
       saleLines.push({
         product_id: l.product.product_id,
@@ -248,13 +262,15 @@ function QuoteBuilder({ currency }: { currency: string }) {
         description: l.product.name,
         qty,
         uom: l.product.base_uom,
-        unit_price: money(discounted, currency),
+        // Slice 22 parity with both tills: list in unit_price,
+        // discounted price as manual_unit_price (final, no
+        // level/contract/promo stacking), % + reason recorded.
+        unit_price: money(l.product.list_price, currency),
         unit_cost: money(l.product.standard_cost, currency),
-        // Audit fields: null when no manual discount, so a
-        // discounted mobile quote records the same price
-        // exception a till sale would.
         list_unit_price: pct ? money(l.product.list_price, currency) : null,
         manual_discount_pct: pct || null,
+        manual_discount_reason: pct ? reason : null,
+        manual_unit_price: pct ? money(discounted, currency) : null,
         prompt_answers: [],
       })
     }
@@ -335,6 +351,21 @@ function QuoteBuilder({ currency }: { currency: string }) {
                 aria-label={`Quote line ${i + 1} manual discount percent`}
               />
             </label>
+            {l.discountPct.trim() && (
+              <label className="field" style={{ flex: 1 }}>
+                Discount reason (required)
+                <input
+                  type="text"
+                  maxLength={200}
+                  placeholder="Why discounted?"
+                  value={l.discountReason}
+                  onChange={(e) =>
+                    updateLine(i, { discountReason: e.target.value })
+                  }
+                  aria-label={`Quote line ${i + 1} discount reason`}
+                />
+              </label>
+            )}
             {lines.length > 1 && (
               <button className="btn secondary small" onClick={() => removeLine(i)} aria-label={`Remove line ${i + 1}`}>
                 ✕

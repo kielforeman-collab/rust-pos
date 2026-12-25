@@ -51,12 +51,14 @@ export interface SaleLineInput {
    * (decimal string, 10 = 10%), or `null` when none. A completed
    * sale with a pct > 0 records a price exception server-side. */
   manual_discount_pct: string | null
-  /** Slice 21: why the clerk discounted (recorded on the price
-   * exception). Optional — this till sends none yet. */
+  /** Slice 21/22: why the clerk discounted (recorded on the
+   * price exception). Required by this till when discPct > 0. */
   manual_discount_reason?: string | null
-  /** Slice 21 explicit manual unit price: when present it IS
-   * the final price (no level/contract stacking), unlike the
-   * audit-only pair above. This till does not send it yet. */
+  /** Slice 21/22 explicit manual unit price: when present it IS
+   * the final price (no level/contract/promo/card stacking),
+   * unlike the audit-only pair above. This till sends the
+   * discounted price here and list in unit_price, matching
+   * the egui till (slice 22 parity). */
   manual_unit_price?: Money | null
   /** Item-prompt answers for this line (Wave 8 #28),
    * collected by the till modal on add-to-cart. Required
@@ -1008,6 +1010,9 @@ export interface CartLine {
   unit_cost: string
   /** Line discount %, "0"–"90". Applied to unit_price when sending. */
   discPct: string
+  /** Why the line was discounted (slice 22 parity with egui):
+   * required when discPct > 0, recorded on the price exception. */
+  discReason?: string
   sizeLabel?: string
   containerVolumeMl?: number | null
   tint?: TintInfo | null
@@ -1051,12 +1056,12 @@ export function fmtQty(qty: string): string {
 }
 
 /**
- * Exact decimal math for the one client-side price transform the API
- * forces: SaleLineInput's manual_discount_pct is audit-only (Wave 5
- * price exceptions), so the discounted unit price is still what gets
- * sent as unit_price and the server stays authoritative for tax, eco
- * fees and totals. Integer (BigInt) arithmetic on 4-decimal-place
- * units — no floats.
+ * Exact decimal math for the one client-side price transform:
+ * since slice 22 the discounted price is sent as
+ * manual_unit_price (final, no stacking) with list in
+ * unit_price, matching the egui till; the server stays
+ * authoritative for tax, eco fees and totals. Integer
+ * (BigInt) arithmetic on 4-decimal-place units — no floats.
  */
 export function discountedPrice(listPrice: string, discPct: string): string {
   const pct = Number(discPct || '0')

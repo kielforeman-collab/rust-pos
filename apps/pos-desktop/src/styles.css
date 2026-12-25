@@ -344,6 +344,7 @@ table.ticket { width: 100%; border-collapse: collapse; margin-top: 8px; font-siz
 .qty-stepper { display: flex; align-items: center; gap: 2px; }
 .qty-stepper button { min-width: 28px; min-height: 28px; padding: 0 6px; background: var(--panel-2); border: 1px solid var(--line-strong); border-radius: 4px; }
 .disc-input { min-height: 28px; }
+.disc-reason-input { min-height: 28px; width: 100%; max-width: 320px; }
 /* LCARS: the generic 52px pill inputs would make every ticket row
    64px tall. Compact 28px inputs with a small radius so the short
    centred values clear the curve. */

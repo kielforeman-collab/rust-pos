@@ -871,43 +871,62 @@ impl App {
         let mut void_clicked = false;
         let mut rail_msg: Option<String> = None;
         ui.horizontal_top(|ui| {
-            let left_w = ui.available_width() - 252.0 - 92.0 - 68.0;
+            // Slice 22: exact width budget. The old
+            // `- 252 - 92 - 68` left_w was fiction: the grid/stock
+            // content's minimum width expanded the left allocation
+            // past it and pushed the F-key rail off the right edge
+            // at 1366 (only a sliver of each F button visible).
+            // Now: tender 252 + rail 104 + two 8px gaps are
+            // reserved first, and the grid columns + stock row
+            // below are sized to fit inside what remains.
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let left_w = ui.available_width() - 252.0 - 104.0 - 16.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
+                    // Hard cap: content minimum width must never
+                    // expand this allocation past the budget
+                    // (that is what pushed the rail off-screen).
+                    ui.set_max_width(left_w);
                     card(theme, ui, |ui| {
-                        ui.set_min_height(main_h - 76.0);
+                        ui.set_min_height(main_h - 116.0);
                         let cw = ui.available_width();
                         // Item | Description | Qty | UM | List | Disc | Unit | Total | x
-                        let desc_w = (cw - 566.0).max(160.0);
-                        let qty_x = 132.0 + desc_w + 6.0;
-                        let um_x = qty_x + 92.0;
-                        let list_x = um_x + 48.0;
+                        // Slice 22: fixed columns trimmed (Item
+                        // 132->112, Qty 92->86, UM 48->42, List
+                        // 70->66, Disc 64->60, Unit 74->70, Total
+                        // 82->78) so desc + fixed + x button fit
+                        // cw at 1366 instead of overflowing the
+                        // card. Fonts unchanged.
+                        let desc_w = (cw - 560.0).max(140.0);
+                        let qty_x = 112.0 + desc_w + 6.0;
+                        let um_x = qty_x + 86.0;
+                        let list_x = um_x + 42.0;
                         let disc_x = list_x + 70.0;
-                        let unit_x = disc_x + 64.0;
+                        let unit_x = disc_x + 66.0;
                         let amt_x = unit_x + 74.0;
-                        let x_x = amt_x + 82.0;
+                        let x_x = amt_x + 78.0;
                         let (hrect, _) =
                             ui.allocate_exact_size(egui::vec2(cw, 20.0), egui::Sense::hover());
                         let hf =
                             egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
                         for (x, w, t, right) in [
-                            (0.0, 124.0, "Item", false),
-                            (132.0, desc_w, "Description", false),
-                            (qty_x, 86.0, "Quantity", false),
-                            (um_x, 42.0, "UM", false),
-                            (list_x, 68.0, "List Price", true),
+                            (0.0, 106.0, "Item", false),
+                            (112.0, desc_w, "Description", false),
+                            (qty_x, 80.0, "Quantity", false),
+                            (um_x, 36.0, "UM", false),
+                            (list_x, 64.0, "List Price", true),
                             (disc_x, 60.0, "Discount", true),
                             (unit_x, 68.0, "Unit Price", true),
-                            (amt_x, 76.0, "Total", true),
+                            (amt_x, 72.0, "Total", true),
                         ] {
                             col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
                         }
                         let mut remove: Option<usize> = None;
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
-                            .max_height(main_h - 162.0)
+                            .max_height(main_h - 202.0)
                             .show(ui, |ui| {
                                 for idx in 0..self.cart.len() {
                                     let (sku, name, vendor, uom, list, unit, available) = {
@@ -972,9 +991,9 @@ impl App {
                                     let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                                     let body =
                                         egui::FontId::new(15.5, egui::FontFamily::Proportional);
-                                    col_text(ui, rect, 0.0, 124.0, &sku, mono, theme.ink, false);
+                                    col_text(ui, rect, 0.0, 106.0, &sku, mono, theme.ink, false);
                                     let dclip = egui::Rect::from_min_size(
-                                        egui::pos2(rect.min.x + 132.0, rect.min.y),
+                                        egui::pos2(rect.min.x + 112.0, rect.min.y),
                                         egui::vec2(desc_w, 42.0),
                                     );
                                     let painter = ui.painter().with_clip_rect(dclip);
@@ -1043,7 +1062,7 @@ impl App {
                                         .put(
                                             egui::Rect::from_min_size(
                                                 egui::pos2(rect.min.x + qty_x, qy),
-                                                egui::vec2(26.0, 26.0),
+                                                egui::vec2(22.0, 26.0),
                                             ),
                                             egui::Button::new("-"),
                                         )
@@ -1055,8 +1074,8 @@ impl App {
                                     col_text_center(
                                         ui,
                                         rect,
-                                        qty_x + 26.0,
-                                        30.0,
+                                        qty_x + 22.0,
+                                        38.0,
                                         &format!("{qty}.00"),
                                         body.clone(),
                                         theme.ink,
@@ -1064,8 +1083,8 @@ impl App {
                                     if ui
                                         .put(
                                             egui::Rect::from_min_size(
-                                                egui::pos2(rect.min.x + qty_x + 56.0, qy),
-                                                egui::vec2(26.0, 26.0),
+                                                egui::pos2(rect.min.x + qty_x + 60.0, qy),
+                                                egui::vec2(22.0, 26.0),
                                             ),
                                             egui::Button::new("+"),
                                         )
@@ -1077,7 +1096,7 @@ impl App {
                                         ui,
                                         rect,
                                         um_x,
-                                        42.0,
+                                        36.0,
                                         if uom.is_empty() { "Each" } else { &uom },
                                         body.clone(),
                                         theme.muted,
@@ -1087,7 +1106,7 @@ impl App {
                                         ui,
                                         rect,
                                         list_x,
-                                        68.0,
+                                        64.0,
                                         &money(list),
                                         body.clone(),
                                         theme.muted,
@@ -1118,7 +1137,7 @@ impl App {
                                         ui,
                                         rect,
                                         amt_x,
-                                        76.0,
+                                        72.0,
                                         &money(unit * qty),
                                         body,
                                         theme.ink,
@@ -1192,7 +1211,7 @@ impl App {
                                 .strong()
                                 .color(theme.accent),
                             );
-                            ui.add_space(24.0);
+                            ui.add_space(8.0);
                             for (label, val) in [
                                 (
                                     "On Hand",
@@ -1216,7 +1235,7 @@ impl App {
                             ] {
                                 ui.label(egui::RichText::new(label).size(15.0).color(theme.muted));
                                 ui.label(egui::RichText::new(val).strong().size(16.0));
-                                ui.add_space(28.0);
+                                ui.add_space(8.0);
                             }
                             // Slice 21: per-line discount/override
                             // for the selected line.
@@ -1226,7 +1245,7 @@ impl App {
                                 .and_then(|l| l.disc.as_ref())
                                 .map(|d| {
                                     format!(
-                                        "Discount −{}.{:02}% — edit",
+                                        "Disc. −{}.{:02}% — edit",
                                         d.pct_x100 / 100,
                                         (d.pct_x100 % 100).abs()
                                     )
@@ -1235,7 +1254,7 @@ impl App {
                             if ui
                                 .add_enabled(
                                     self.selected_line.is_some(),
-                                    egui::Button::new(disc_label).min_size(egui::vec2(170.0, 32.0)),
+                                    egui::Button::new(disc_label).min_size(egui::vec2(150.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -1251,6 +1270,8 @@ impl App {
                 egui::vec2(252.0, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
+                    ui.set_max_width(252.0);
+                    ui.set_min_width(252.0);
                     card(theme, ui, |ui| {
                         // Slice 21 tender layout: totals, payment
                         // and cash denominations are PINNED (never
@@ -1607,11 +1628,20 @@ impl App {
                 },
             );
 
-            // F-key rail (right, legacy counter)
+            // F-key rail (right, legacy counter). Slice 22:
+            // 104 wide with 6px button padding — at 92 with the
+            // theme's 12px padding, "F11 Deposit" / "F4 Complete"
+            // clipped even when the rail was on-screen.
             ui.allocate_ui_with_layout(
-                egui::vec2(92.0, main_h),
+                egui::vec2(104.0, main_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
+                    ui.set_max_width(104.0);
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    // 11 buttons: pitch must stay <=33 or
+                    // F11/F12 fall below the fold at 768.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().interact_size.y = 22.0;
                     for (label, fkey_n) in [
                         ("F1 Help", 1),
                         ("F2 Search", 2),
@@ -1638,8 +1668,8 @@ impl App {
                         let btn =
                             egui::Button::new(egui::RichText::new(label).size(14.5).color(color))
                                 .fill(fill)
-                                .min_size(egui::vec2(92.0, 25.0));
-                        if ui.add_sized([92.0, 25.0], btn).clicked() {
+                                .min_size(egui::vec2(104.0, 22.0));
+                        if ui.add_sized([104.0, 22.0], btn).clicked() {
                             match fkey_n {
                                 4 => complete_clicked = true,
                                 5 => rail_msg = Some("hold".into()),
@@ -1657,7 +1687,7 @@ impl App {
                                 }
                             }
                         }
-                        ui.add_space(3.0);
+                        ui.add_space(2.0);
                     }
                 },
             );

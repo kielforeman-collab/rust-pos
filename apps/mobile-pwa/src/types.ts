@@ -153,8 +153,8 @@ export interface SaleLineInput {
   /** Manual discount percent as a decimal string (10 = 10%),
    * or null when none. */
   manual_discount_pct: string | null
-  /** Slice 21 manual discount reason / explicit final unit
-   * price. Optional; this client sends neither yet. */
+  /** Slice 21/22 manual discount reason (required here when
+   * discounted) / explicit final unit price (no stacking). */
   manual_discount_reason?: string | null
   manual_unit_price?: Money | null
   /** Item-prompt answers; empty when none (server Vec). */

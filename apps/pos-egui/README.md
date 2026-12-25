@@ -175,3 +175,31 @@ checks run against the preview total), cash denominations +
 Complete pinned visible at 1366x768 (only split/sign-in
 scroll), and store-local date defaults in rp-jobs, the
 rp-server CLI, BI handlers and HQ low-stock/AR-aging.
+Slice 22 (v0.24.0) closes slice-21 gaps: the F-key rail is
+fully on-screen at 1366x768 (exact width budget — tender 252 +
+rail 104 + gaps reserved, grid columns and stock row sized to
+fit their allocation instead of expanding it and pushing the
+rail off the right edge; rail buttons widened so F11 Deposit /
+F4 Complete no longer clip, fonts unchanged). Tauri desktop
+and mobile PWA now match the egui till on manual discounts:
+reason required, list in `unit_price`, discounted price as
+`manual_unit_price` (final — level/contract/promo/card do not
+stack), below-cost discount asks for a manager PIN and names
+the approver on the sale (edge validates + stamps the price
+exception); holds restore reason (and derive % for set-price
+holds). Migration 0046 is verified upgrading a pre-0046
+database with existing price-exception data
+(`crates/rp-db/tests/sqlite_migration_0046_upgrade.rs`), not
+just a fresh DB. Price-level percentages are now editable
+(Settings > Pricing, `POST /pricing/levels/{id}`,
+PricingManage, 0-90%): the save syncs the level's unscoped
+matrix rule in the same transaction, so preview/checkout
+pricing actually moves (scoped rules still override) —
+built with OpenCode (DeepSeek) and reviewed/fixed in
+integration, as were the new `format.rs` unit tests
+(OpenCode Hy), which caught integer trailing-zero quantity
+formatting ("10" -> "1") and exact-cap report truncation
+labelling. Still blocked/labelled, not faked: day-end
+cash + GL (Kiel screenshots), integrated payments / CCP
+submit / EDI transport / autopay / gift-card ledger
+(credentials/decisions), BC EHF rates unverified.

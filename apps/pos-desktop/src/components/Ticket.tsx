@@ -5,6 +5,7 @@ interface TicketProps {
   preview: PricePreview | null
   onQty: (key: string, qty: string) => void
   onDisc: (key: string, pct: string) => void
+  onDiscReason: (key: string, reason: string) => void
   onRemove: (key: string) => void
   onTint: (line: CartLine) => void
   onClearTint: (key: string) => void
@@ -18,7 +19,7 @@ function lineAmount(l: CartLine, index: number, preview: PricePreview | null): s
   return fmtMoney(cad(mulDecimals(discountedPrice(l.unit_price, l.discPct), l.qty || '0')))
 }
 
-export default function Ticket({ lines, preview, onQty, onDisc, onRemove, onTint, onClearTint }: TicketProps) {
+export default function Ticket({ lines, preview, onQty, onDisc, onDiscReason, onRemove, onTint, onClearTint }: TicketProps) {
   return (
     <div className="ticket-wrap">
       <table className="ticket mono">
@@ -59,6 +60,18 @@ export default function Ticket({ lines, preview, onQty, onDisc, onRemove, onTint
                       : 'Formula on file'}
                     <button type="button" className="link-btn" onClick={() => onTint(l)}>Edit tint</button>
                     <button type="button" className="link-btn" onClick={() => onClearTint(l.key)}>Remove tint</button>
+                  </span>
+                )}
+                {Number(l.discPct) > 0 && (
+                  <span className="tint-line">
+                    <input
+                      className="disc-reason-input"
+                      value={l.discReason ?? ''}
+                      maxLength={200}
+                      placeholder="Discount reason (required)"
+                      aria-label={`Discount reason for ${l.description}`}
+                      onChange={(e) => onDiscReason(l.key, e.target.value)}
+                    />
                   </span>
                 )}
                 {(l.promptAnswers ?? []).map((a) => (
