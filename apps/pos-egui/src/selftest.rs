@@ -557,6 +557,7 @@ pub(crate) fn selftest_checkout() -> i32 {
                 disc_unit_cents: None,
                 disc_pct_x100: None,
                 disc_reason: None,
+                uom: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -565,6 +566,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             po_number: "PO-9".into(),
             tender_kind: 2,
             cash_text: String::new(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
             salesperson_id: None,
             order_type: 0,
             job_id: None,
@@ -2269,7 +2272,7 @@ pub(crate) fn selftest_checkout() -> i32 {
 
     // Slice 20: F3 Misc line sale, salesperson_id in body,
     // order-type routing, AR balance/overdue on seed data,
-    // F10 address loaders, cash denominations.
+    // cash denominations.
     {
         // Pure helpers first.
         if till_primary_action(0, false) != "sale"
@@ -2284,11 +2287,6 @@ pub(crate) fn selftest_checkout() -> i32 {
             || misc_entry("x", "1.5", "5.00").is_ok()
             || date_days("1970-01-01") != Some(0)
             || date_days("2026-12-25").map(|d| d - date_days("2026-11-24").unwrap()) != Some(31)
-            || format_site_address(
-                r#"{"address_line1":"12 Site Rd","city":"Vancouver","province":"BC","postal_code":"V6B 1A1"}"#,
-            ) != "12 Site Rd, Vancouver, BC, V6B 1A1"
-            || !format_site_address("{}").is_empty()
-            || join_address(&[" 1 Main St ", "", "Vancouver"]) != "1 Main St, Vancouver"
         {
             eprintln!("SELFTEST FAIL slice20 pure helpers");
             return 1;
@@ -2384,11 +2382,6 @@ pub(crate) fn selftest_checkout() -> i32 {
                 eprintln!("SELFTEST FAIL slice20 AR balance/overdue: {other:?}");
                 return 1;
             }
-        }
-        let jobs = load_customer_job_addresses(&db_str, &cust_id);
-        if jobs.len() != 1 || !jobs[0].1.contains("12 Site Rd") {
-            eprintln!("SELFTEST FAIL slice20 job addresses: {jobs:?}");
-            return 1;
         }
         let (products20, customers20, ..) = load_db(&db_str);
         if misc_product_index(&products20).map(|i| products20[i].sku.as_str()) != Some("MISC")
@@ -2529,6 +2522,7 @@ pub(crate) fn selftest_checkout() -> i32 {
                 disc_unit_cents: None,
                 disc_pct_x100: None,
                 disc_reason: None,
+                uom: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -2537,6 +2531,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             po_number: String::new(),
             tender_kind: 0,
             cash_text: "60.00".into(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
             salesperson_id: Some(rep_id.clone()),
             order_type: 1,
             job_id: None,
@@ -2849,6 +2845,7 @@ pub(crate) fn selftest_checkout() -> i32 {
                 disc_unit_cents: Some(9000),
                 disc_pct_x100: Some(1000),
                 disc_reason: Some("damaged can".into()),
+                uom: None,
             }],
             customer_id: Some(cust_id.clone()),
             customer_label: "Selftest Painters".into(),
@@ -2857,6 +2854,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             po_number: String::new(),
             tender_kind: 0,
             cash_text: "100.00".into(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
             salesperson_id: None,
             order_type: 0,
             job_id: Some(job21_id.clone()),
@@ -2966,6 +2965,7 @@ pub(crate) fn selftest_checkout() -> i32 {
                 disc_unit_cents: None,
                 disc_pct_x100: None,
                 disc_reason: None,
+                uom: None,
             }],
             customer_id: None,
             customer_label: "Walk-in".into(),
@@ -2974,6 +2974,8 @@ pub(crate) fn selftest_checkout() -> i32 {
             po_number: String::new(),
             tender_kind: 2,
             cash_text: String::new(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
             salesperson_id: None,
             order_type: 0,
             job_id: None,
@@ -3055,6 +3057,75 @@ pub(crate) fn selftest_checkout() -> i32 {
             return 1;
         }
         eprintln!("SELFTEST slice26 tax-eco+smtp validation ok");
+    }
+
+    // Slice 27: two parallel tender columns, alternate-UOM
+    // GUI math, draft UOM/tender2 round-trip, Job/PO guardrail.
+    {
+        // Single exact (both blank = column 1 exact).
+        if resolve_two_tenders(1, "", 2, "", 11200) != Ok((vec![(1, 11200)], 0)) {
+            eprintln!("SELFTEST FAIL slice27 single exact tender");
+            return 1;
+        }
+        // Cash overpay change exact cents.
+        if resolve_two_tenders(0, "120.00", 1, "", 11200) != Ok((vec![(0, 12000)], 800)) {
+            eprintln!("SELFTEST FAIL slice27 cash overpay");
+            return 1;
+        }
+        // Mastercard $50 + Visa remainder (blank column 2).
+        if resolve_two_tenders(2, "50.00", 1, "", 11200) != Ok((vec![(2, 5000), (1, 6200)], 0)) {
+            eprintln!("SELFTEST FAIL slice27 mastercard+visa remainder");
+            return 1;
+        }
+        // Blank column 1 = remainder after column 2.
+        if resolve_two_tenders(0, "", 1, "62.00", 11200) != Ok((vec![(0, 5000), (1, 6200)], 0)) {
+            eprintln!("SELFTEST FAIL slice27 column1 remainder");
+            return 1;
+        }
+        // Still due + non-cash overpay refused.
+        if resolve_two_tenders(1, "50.00", 2, "50.00", 11200).is_ok()
+            || resolve_two_tenders(1, "120.00", 2, "", 11200).is_ok()
+            || resolve_two_tenders(0, "-5", 1, "", 11200).is_ok()
+        {
+            eprintln!("SELFTEST FAIL slice27 tender refusals");
+            return 1;
+        }
+        // Alternate UOM: ea $10.00 case=12 derived $120.00,
+        // override $110.00, exact Decimal strings.
+        let twelve = rust_decimal::Decimal::from(12);
+        if alt_list_decimal(1000, twelve, None).to_string() != "120.0000"
+            || alt_list_decimal(1000, twelve, Some(rust_decimal::Decimal::from(110))).to_string()
+                != "110.0000"
+            || validate_alt_uom("case", "12", "", "ea").is_err()
+            || validate_alt_uom("ea", "12", "", "ea").is_ok()
+            || validate_alt_uom("case", "0", "", "ea").is_ok()
+        {
+            eprintln!("SELFTEST FAIL slice27 alt uom math/validation");
+            return 1;
+        }
+        // Draft round-trip keeps line UOM + second tender.
+        let mut draft = load_draft_from(&dir.join("ticket-draft-selftest24-v2.json"))
+            .expect("reload draft for slice27");
+        if let Some(line) = draft.lines.first_mut() {
+            line.uom = Some("case".into());
+        }
+        draft.tender2_kind = 2;
+        draft.tender2_text = "50.00".into();
+        draft.job_name = "Kitchen repaint".into();
+        draft.po_number = "PO-1042".into();
+        let draft_file = dir.join("ticket-draft-selftest27.json");
+        save_draft_to(&draft_file, &draft).expect("save draft27");
+        let back = load_draft_from(&draft_file).expect("load draft27");
+        if back.tender2_kind != 2
+            || back.tender2_text != "50.00"
+            || back.job_name != "Kitchen repaint"
+            || back.po_number != "PO-1042"
+            || back.lines.first().and_then(|l| l.uom.as_deref()) != Some("case")
+        {
+            eprintln!("SELFTEST FAIL slice27 draft round-trip");
+            return 1;
+        }
+        eprintln!("SELFTEST slice27 two-tender+alt-uom+draft ok");
     }
 
     println!(

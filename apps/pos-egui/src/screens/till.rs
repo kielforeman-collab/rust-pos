@@ -2,109 +2,31 @@
 //! screens split: moved verbatim from main.rs,
 //! pub(crate) visibility only, no behaviour change.
 
-use crate::fkey_icons::{self, FKeyIcon};
 use crate::*;
 
-/// Slice 24 F-key rail width budget (narrower than the old
-/// 104px rail). Reserved first on the right so content never
-/// pushes it off-screen.
-const TILL_RAIL_W: f32 = 80.0;
-/// Totals/tender column allocation kept working for the tender
-/// modal slice (pane contents are edited by the tender worker).
+/// Totals column allocation (slice 24 tender modal pane).
 const TILL_TENDER_W: f32 = 252.0;
-/// Rail keys: F1-F12 except F9, same set as before.
-const TILL_FKEYS: [(u32, &str, FKeyIcon); 11] = [
-    (1, "Help", FKeyIcon::Help),
-    (2, "Search", FKeyIcon::Search),
-    (3, "Misc", FKeyIcon::Misc),
-    (4, "Complete", FKeyIcon::Complete),
-    (5, "Save", FKeyIcon::Save),
-    (6, "Void", FKeyIcon::Void),
-    (7, "Packing", FKeyIcon::Packing),
-    (8, "Print", FKeyIcon::Print),
-    (10, "Map", FKeyIcon::Map),
-    (11, "Deposit", FKeyIcon::Deposit),
-    (12, "Email", FKeyIcon::Email),
+/// Slice 27 (Kiel): the visible F-key rail is gone — actions
+/// live in the hamburger menu at the top of the Till, each
+/// item labelled with its F-key shortcut. F1-F8/F11/F12
+/// keyboard shortcuts keep working; F9/F10 do nothing (F10
+/// Map removed entirely). Reclaimed rail width goes to the
+/// Till content. (fkey, label, action)
+pub(crate) const TILL_MENU_ACTIONS: [(u32, &str, &str); 10] = [
+    (1, "Help", "help"),
+    (2, "Search", "search"),
+    (3, "Misc", "misc"),
+    (4, "Complete Sale", "complete"),
+    (5, "Save (Hold)", "hold"),
+    (6, "Void", "void"),
+    (7, "Packing Slip", "packing"),
+    (8, "Print Invoice", "invoice"),
+    (11, "Deposit", "deposit"),
+    (12, "Email Invoice", "email"),
 ];
 
-/// Draw the right-hand F-key rail: buttons fill the full Till
-/// height evenly, each with our own painter icon, F-number and
-/// short label. F4 is highlighted. Click mapping is unchanged.
-fn till_fkey_rail(
-    theme: Theme,
-    ui: &mut egui::Ui,
-    height: f32,
-    complete_clicked: &mut bool,
-    void_clicked: &mut bool,
-    rail_msg: &mut Option<String>,
-) {
-    let n = TILL_FKEYS.len() as f32;
-    let gap = 4.0;
-    let btn_h = ((height - gap * (n - 1.0)) / n).max(36.0);
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-    for (fkey_n, label, icon) in TILL_FKEYS {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(TILL_RAIL_W, btn_h), egui::Sense::click());
-        let hot = fkey_n == 4;
-        let hovered = resp.hovered();
-        let fill = if hot {
-            theme.success
-        } else if hovered {
-            theme.hover_bg
-        } else {
-            theme.panel
-        };
-        let color = if hot { theme.on_accent } else { theme.ink };
-        let painter = ui.painter();
-        painter.rect_filled(rect, 6.0, fill);
-        painter.rect_stroke(
-            rect,
-            6.0,
-            egui::Stroke::new(1.0, if hot { theme.success } else { theme.border }),
-            egui::StrokeKind::Inside,
-        );
-        let icon_sz = (btn_h * 0.30).clamp(13.0, 19.0);
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.min.y + btn_h * 0.23),
-            egui::vec2(icon_sz, icon_sz),
-        );
-        fkey_icons::draw(painter, icon_rect, icon, color);
-        painter.text(
-            egui::pos2(rect.center().x, rect.min.y + btn_h * 0.55),
-            egui::Align2::CENTER_CENTER,
-            format!("F{fkey_n}"),
-            egui::FontId::new(13.5, egui::FontFamily::Proportional),
-            color,
-        );
-        painter.text(
-            egui::pos2(rect.center().x, rect.min.y + btn_h * 0.80),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::new(14.5, egui::FontFamily::Proportional),
-            color,
-        );
-        if resp.clicked() {
-            match fkey_n {
-                4 => *complete_clicked = true,
-                5 => *rail_msg = Some("hold".into()),
-                6 => *void_clicked = true,
-                7 => *rail_msg = Some("packing".into()),
-                8 => *rail_msg = Some("invoice".into()),
-                11 => *rail_msg = Some("deposit".into()),
-                12 => *rail_msg = Some("email".into()),
-                1 => *rail_msg = Some("help".into()),
-                2 => *rail_msg = Some("search".into()),
-                3 => *rail_msg = Some("misc".into()),
-                10 => *rail_msg = Some("map".into()),
-                other => *rail_msg = Some(format!("F{other} is not wired in this slice yet.")),
-            }
-        }
-        ui.add_space(gap);
-    }
-}
-
 /// Fixed widths for the six Till customer-strip columns at full size.
-const TILL_STRIP_WIDTHS: [f32; 6] = [110.0, 205.0, 155.0, 100.0, 128.0, 160.0];
+const TILL_STRIP_WIDTHS: [f32; 6] = [102.0, 186.0, 146.0, 94.0, 120.0, 150.0];
 /// Horizontal gap between strip columns (6px item_spacing + 6px explicit space).
 const TILL_STRIP_GAP: f32 = 12.0;
 /// Extra width reserved for the Clear button when a customer is attached.
@@ -144,7 +66,52 @@ fn till_strip_rows(avail_w: f32, has_customer: bool) -> Vec<Vec<usize>> {
 }
 
 /// Draw one responsive customer-strip column (0 Order Type, 1 Customer,
-/// 2 Job / Ship To, 3 Purchase Order, 4 Price Level, 5 Salesperson).
+/// 2 Job Name, 3 Customer PO, 4 Price Level, 5 Salesperson).
+/// Slice 27 grid column plan (1100x700 clipping fix): pure
+/// function of card inner width. Description absorbs extra
+/// width at 1366/1920; at narrow widths the fixed columns
+/// compress to floors (Item/Qty/List/Disc/Unit/Total) before
+/// Description drops below 140 — fonts never shrink, and the
+/// Discount header + x button always end inside the card.
+/// Returns (desc_w, qty_x, um_x, list_x, disc_x, unit_x,
+/// amt_x, x_x) offsets from the card inner left edge; the
+/// last column (x button, 26 wide) ends at x_x + 26 <= cw
+/// for every cw >= 640.
+fn till_grid_layout(cw: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    // Full-size fixed widths: item 112, qty 86, um 76,
+    // list 70, disc 66, unit 74, total 78, x 26 (+6 gap
+    // after description) = 594 fixed.
+    let desc_full = cw - 594.0;
+    let (item, qty, list, disc, unit, total, desc) = if desc_full >= 140.0 {
+        (112.0, 86.0, 70.0, 66.0, 74.0, 78.0, desc_full)
+    } else {
+        // Compress fixed columns toward floors, keep desc 140
+        // as long as possible, then desc takes the remainder.
+        let fixed_full = 594.0;
+        let fixed_floor = 88.0 + 78.0 + 72.0 + 58.0 + 54.0 + 62.0 + 70.0 + 26.0 + 6.0;
+        let fixed = (cw - 110.0).clamp(fixed_floor, fixed_full);
+        let t = (fixed_full - fixed) / (fixed_full - fixed_floor);
+        let lerp = |full: f32, floor: f32| full - (full - floor) * t;
+        (
+            lerp(112.0, 88.0),
+            lerp(86.0, 78.0),
+            lerp(70.0, 58.0),
+            lerp(66.0, 54.0),
+            lerp(74.0, 62.0),
+            lerp(78.0, 70.0),
+            (cw - fixed).max(80.0),
+        )
+    };
+    let qty_x = item + desc + 6.0;
+    let um_x = qty_x + qty;
+    let list_x = um_x + if desc_full >= 140.0 { 76.0 } else { 72.0 };
+    let disc_x = list_x + list;
+    let unit_x = disc_x + disc;
+    let amt_x = unit_x + unit;
+    let x_x = amt_x + total;
+    (desc, qty_x, um_x, list_x, disc_x, unit_x, amt_x, x_x)
+}
+
 fn till_strip_column(app: &mut App, theme: Theme, ui: &mut egui::Ui, col: usize) {
     match col {
         0 => {
@@ -195,7 +162,7 @@ fn till_strip_column(app: &mut App, theme: Theme, ui: &mut egui::Ui, col: usize)
         2 => {
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("Job / Ship To")
+                    egui::RichText::new("Job Name")
                         .size(15.0)
                         .color(theme.muted),
                 );
@@ -268,13 +235,13 @@ fn till_strip_column(app: &mut App, theme: Theme, ui: &mut egui::Ui, col: usize)
         3 => {
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("Purchase Order")
+                    egui::RichText::new("Customer PO")
                         .size(15.0)
                         .color(theme.muted),
                 );
                 ui.add_sized(
-                    [TILL_STRIP_WIDTHS[3], 30.0],
-                    egui::TextEdit::singleline(&mut app.po_number),
+                    [TILL_STRIP_WIDTHS[3], 34.0],
+                    egui::TextEdit::singleline(&mut app.po_number).hint_text("Customer PO #"),
                 );
             });
         }
@@ -427,14 +394,12 @@ impl App {
                     egui::Key::F6,
                     egui::Key::F7,
                     egui::Key::F8,
-                    egui::Key::F9,
-                    egui::Key::F10,
                     egui::Key::F11,
                     egui::Key::F12,
                 ]
                 .iter()
                 .position(|k| i.key_pressed(*k))
-                .map(|n| n + 1)
+                .map(|n| [1, 2, 3, 4, 5, 6, 7, 8, 11, 12][n])
             })
         };
         match fkey {
@@ -448,7 +413,6 @@ impl App {
                 }
             }
             Some(3) => self.misc_open = true,
-            Some(10) => self.open_map(),
             Some(4) => self.primary_action(),
             Some(5) => self.park_hold(),
             Some(6) => self.open_void(),
@@ -467,105 +431,84 @@ impl App {
 
         self.refresh_preview();
         let full_h = ui.available_height().max(0.0);
-        let mut complete_clicked = false;
-        let mut void_clicked = false;
-        let mut rail_msg: Option<String> = None;
-        // Slice 24: exact width budget. Reserve the 80px F-key rail
-        // FIRST on the right (right-to-left) at full Till height,
-        // then cap the content column to what remains. Narrowing
-        // the window shrinks the content; the rail stays pinned.
-        // Explicit rects (not RTL allocation, which let content
-        // overlap the rail at narrow widths — 1100px screenshot):
-        // rail pinned right full height, content capped to the rest.
+        // Slice 27: no F-key rail — content takes the full
+        // Till width (rail width reclaimed). Actions are in
+        // the hamburger menu in the header row.
         let till_rect = egui::Rect::from_min_size(
             ui.available_rect_before_wrap().min,
             egui::vec2(ui.available_width(), full_h),
         );
-        let rail_rect = egui::Rect::from_min_size(
-            egui::pos2(till_rect.max.x - TILL_RAIL_W, till_rect.min.y),
-            egui::vec2(TILL_RAIL_W, full_h),
-        );
-        let content_rect = egui::Rect::from_min_max(
-            till_rect.min,
-            egui::pos2(
-                (rail_rect.min.x - 8.0).max(till_rect.min.x),
-                till_rect.max.y,
-            ),
-        );
         ui.allocate_rect(till_rect, egui::Sense::hover());
+        let mut menu_action: Option<&'static str> = None;
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(content_rect)
+                .max_rect(till_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
             |ui| {
-                ui.set_width(content_rect.width());
-                ui.set_max_width(content_rect.width());
-                ui.shrink_clip_rect(content_rect);
-                self.till_content(ui, &mut complete_clicked);
+                ui.set_width(till_rect.width());
+                ui.set_max_width(till_rect.width());
+                ui.shrink_clip_rect(till_rect);
+                menu_action = self.till_content(ui);
             },
         );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(rail_rect)
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-            |ui| {
-                ui.set_width(TILL_RAIL_W);
-                ui.set_max_width(TILL_RAIL_W);
-                till_fkey_rail(
-                    theme,
-                    ui,
-                    full_h,
-                    &mut complete_clicked,
-                    &mut void_clicked,
-                    &mut rail_msg,
-                );
-            },
-        );
-        if complete_clicked {
-            self.primary_action();
-        }
-        if void_clicked {
-            self.open_void();
-        }
-        if let Some(msg) = rail_msg {
-            if msg == "hold" {
-                self.park_hold();
-            } else if msg == "packing" {
-                self.fetch_doc(true);
-            } else if msg == "invoice" {
-                self.fetch_doc(false);
-            } else if msg == "deposit" {
+        match menu_action {
+            Some("complete") => self.primary_action(),
+            Some("void") => self.open_void(),
+            Some("hold") => self.park_hold(),
+            Some("packing") => self.fetch_doc(true),
+            Some("invoice") => self.fetch_doc(false),
+            Some("deposit") => {
                 if self.cart.is_empty() {
                     self.status_msg =
                         Some((true, "Cart is empty — nothing to take a deposit on.".into()));
                 } else {
                     self.deposit_open = true;
                 }
-            } else if msg == "help" {
-                self.help_open = true;
-            } else if msg == "email" {
-                self.email_last();
-            } else if msg == "misc" {
-                self.misc_open = true;
-            } else if msg == "map" {
-                self.open_map();
-            } else if msg == "search" {
+            }
+            Some("help") => self.help_open = true,
+            Some("email") => self.email_last(),
+            Some("misc") => self.misc_open = true,
+            Some("search") => {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(egui::Id::new("till_search")));
-            } else {
-                self.status_msg = Some((false, msg));
             }
+            _ => {}
         }
     }
 
-    fn till_content(&mut self, ui: &mut egui::Ui, complete_clicked: &mut bool) {
+    fn till_content(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
         let theme = self.theme;
         // Pin width to the clip rect: the customer strip's fixed
         // fields would otherwise expand the Ui past the content
         // column at narrow widths and poison every width below.
         let content_w = ui.clip_rect().width().max(0.0);
         ui.set_width(content_w);
-        self.till_header(ui, "Point of Sale");
+        let menu_action = self.till_header_menu(ui, "Point of Sale");
+        if self.demo_menu_open {
+            // Screenshot harness: hamburger menu rendered open
+            // (same items/labels/disabled rules as the popup).
+            egui::Area::new(egui::Id::new("demo_menu_open"))
+                .fixed_pos(ui.clip_rect().min + egui::vec2(8.0, 44.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(260.0);
+                        for (fkey, label, action) in TILL_MENU_ACTIONS {
+                            let enabled = match action {
+                                "complete" | "hold" | "void" | "deposit" => !self.cart.is_empty(),
+                                "packing" | "invoice" | "email" => self.last_txn.is_some(),
+                                _ => true,
+                            };
+                            let item = egui::Button::new(
+                                egui::RichText::new(format!("{label}    F{fkey}")).size(15.0),
+                            )
+                            .min_size(egui::vec2(260.0, 32.0));
+                            let _ = ui.add_enabled(enabled, item);
+                        }
+                    });
+                });
+        }
+        let mut complete_action = false;
         // Customer / job strip (legacy counter top). Wide content
         // stays on one row; narrow widths wrap columns so the
         // right-hand Salesperson field is never clipped.
@@ -732,6 +675,7 @@ impl App {
                                 note: None,
                                 misc: None,
                                 disc: None,
+                                uom: None,
                             });
                             self.selected_line = Some(self.cart.len() - 1);
                         }
@@ -856,6 +800,7 @@ impl App {
                                         note: None,
                                         misc: None,
                                         disc: None,
+                                        uom: None,
                                     });
                                     self.selected_line = Some(self.cart.len() - 1);
                                 }
@@ -974,6 +919,7 @@ impl App {
                                     note: None,
                                     misc: None,
                                     disc: None,
+                                    uom: None,
                                 });
                                 self.selected_line = Some(self.cart.len() - 1);
                                 self.till_search.clear();
@@ -1077,7 +1023,10 @@ impl App {
         let mut bar_action: Option<&str> = None;
         let mut load_hit: Option<(String, String)> = None;
         card(theme, ui, |ui| {
-            ui.horizontal(|ui| {
+            // Slice 27: wrap, never clip — the Return doc /
+            // Find controls drop to a second row at 1100px
+            // instead of running off the card edge.
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_sized([118.0, 36.0], egui::Button::new("Hold  (F5)"))
                     .clicked()
@@ -1226,25 +1175,23 @@ impl App {
                         // 82->78) so desc + fixed + x button fit
                         // cw at 1366 instead of overflowing the
                         // card. Fonts unchanged.
-                        let desc_w = (cw - 560.0).max(140.0);
-                        let qty_x = 112.0 + desc_w + 6.0;
-                        let um_x = qty_x + 86.0;
-                        let list_x = um_x + 42.0;
-                        let disc_x = list_x + 70.0;
-                        let unit_x = disc_x + 66.0;
-                        let amt_x = unit_x + 74.0;
-                        let x_x = amt_x + 78.0;
+                        // Slice 27: UM column widened 42 -> 76 for
+                        // the alternate-UOM dropdown, taken from
+                        // Description (fixed total 560 -> 594).
+                        let (desc_w, qty_x, um_x, list_x, disc_x, unit_x, amt_x, x_x) =
+                            till_grid_layout(cw);
+                        let item_w = qty_x - desc_w - 6.0;
                         let (hrect, _) =
                             ui.allocate_exact_size(egui::vec2(cw, 20.0), egui::Sense::hover());
                         let hf = egui::FontId::new(theme.font_small, egui::FontFamily::Proportional);
                         for (x, w, t, right) in [
-                            (0.0, 106.0, "Item", false),
-                            (112.0, desc_w, "Description", false),
+                            (0.0, item_w - 6.0, "Item", false),
+                            (item_w, desc_w, "Description", false),
                             (qty_x, 80.0, "Quantity", false),
-                            (um_x, 36.0, "UM", false),
-                            (list_x, 64.0, "List Price", true),
-                            (disc_x, 60.0, "Discount", true),
-                            (unit_x, 68.0, "Unit Price", true),
+                            (um_x, 70.0, "UM", false),
+                            (list_x, 64.0, "List", true),
+                            (disc_x, 60.0, "Disc", true),
+                            (unit_x, 68.0, "Unit", true),
                             (amt_x, 72.0, "Total", true),
                         ] {
                             col_text(ui, hrect, x, w, t, hf.clone(), theme.muted, right);
@@ -1321,9 +1268,18 @@ impl App {
                                     }
                                     let mono = egui::FontId::new(15.0, egui::FontFamily::Monospace);
                                     let body = egui::FontId::new(15.5, egui::FontFamily::Proportional);
-                                    col_text(ui, rect, 0.0, 106.0, &sku, mono, theme.ink, false);
+                                    col_text(
+                                        ui,
+                                        rect,
+                                        0.0,
+                                        item_w - 6.0,
+                                        &sku,
+                                        mono,
+                                        theme.ink,
+                                        false,
+                                    );
                                     let dclip = egui::Rect::from_min_size(
-                                        egui::pos2(rect.min.x + 112.0, rect.min.y),
+                                        egui::pos2(rect.min.x + item_w, rect.min.y),
                                         egui::vec2(desc_w, 42.0),
                                     );
                                     let painter = ui.painter().with_clip_rect(dclip);
@@ -1337,19 +1293,27 @@ impl App {
                                     // Backorder warning (slice 11): qty
                                     // past available stock, from the
                                     // real stock states already loaded.
-                                    let avail_qty: i64 = available
-                                        .parse::<rust_decimal::Decimal>()
-                                        .ok()
-                                        .map(|q| {
-                                            use rust_decimal::prelude::ToPrimitive;
-                                            q.to_i64().unwrap_or(0)
-                                        })
-                                        .unwrap_or(0);
+                                    // Slice 27: backorder compares
+                                    // BASE units (qty x factor)
+                                    // against available base stock,
+                                    // exact Decimal.
+                                    let avail_qty =
+                                        parse_decimal(&available).unwrap_or_default();
+                                    let base_qty = self.line_base_qty(&self.cart[idx]);
+                                    let over_stock = base_qty > avail_qty;
+                                    let uom_note = self.line_alt(&self.cart[idx]).map(|alt| {
+                                        format!(
+                                            "1 {} = {} {}",
+                                            alt.code,
+                                            qty_str(alt.factor),
+                                            if uom.is_empty() { "Each" } else { &uom }
+                                        )
+                                    });
                                     let is_misc = self.cart[idx].misc.is_some();
                                     let (sub_line, sub_color) = if let Some(label) =
                                         disc_label.clone().or(price_label.clone())
                                     {
-                                        if !is_misc && qty > avail_qty {
+                                        if !is_misc && over_stock {
                                             (
                                                 format!(
                                                     "{label} · BACKORDER — only {available} available"
@@ -1363,7 +1327,7 @@ impl App {
                                         // F3 line: stock warning does
                                         // not apply to a misc charge.
                                         ("Miscellaneous (F3)".to_string(), theme.muted)
-                                    } else if qty > avail_qty {
+                                    } else if over_stock {
                                         (
                                             format!(
                                                 "{} · BACKORDER — only {available} available",
@@ -1372,7 +1336,17 @@ impl App {
                                             theme.error,
                                         )
                                     } else {
-                                        (note.clone().unwrap_or_else(|| vendor.clone()), theme.muted)
+                                        (
+                                            match (&note, &uom_note) {
+                                                (Some(n), Some(u)) => format!("{n} · {u}"),
+                                                (Some(n), None) => n.clone(),
+                                                (None, Some(u)) => {
+                                                    format!("{vendor} · {u}")
+                                                }
+                                                (None, None) => vendor.clone(),
+                                            },
+                                            theme.muted,
+                                        )
                                     };
                                     painter.text(
                                         egui::pos2(dclip.min.x, rect.min.y + 31.0),
@@ -1416,21 +1390,95 @@ impl App {
                                     {
                                         self.cart[idx].qty += 1;
                                     }
-                                    col_text(
-                                        ui,
-                                        rect,
-                                        um_x,
-                                        36.0,
-                                        if uom.is_empty() { "Each" } else { &uom },
-                                        body.clone(),
-                                        theme.muted,
-                                        false,
-                                    );
+                                    // Slice 27 UM picker: dropdown
+                                    // when the product has sellable
+                                    // alternate UOMs (Tab-focusable,
+                                    // arrows + Enter), plain label
+                                    // for base-only products. Picking
+                                    // a UOM clears any manual discount
+                                    // (its unit price was per old UOM)
+                                    // and the stale edge preview.
+                                    let sellable_alts: Vec<String> = self.products
+                                        [self.cart[idx].product]
+                                        .alt_uoms
+                                        .iter()
+                                        .filter(|a| a.sellable)
+                                        .map(|a| a.code.clone())
+                                        .collect();
+                                    if sellable_alts.is_empty() || is_misc {
+                                        col_text(
+                                            ui,
+                                            rect,
+                                            um_x,
+                                            70.0,
+                                            if uom.is_empty() { "Each" } else { &uom },
+                                            body.clone(),
+                                            theme.muted,
+                                            false,
+                                        );
+                                    } else {
+                                        let before = self.cart[idx].uom.clone();
+                                        let mut picked = before.clone();
+                                        ui.scope_builder(
+                                            egui::UiBuilder::new().max_rect(
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(rect.min.x + um_x, qy),
+                                                    egui::vec2(72.0, 26.0),
+                                                ),
+                                            ),
+                                            |ui| {
+                                                egui::ComboBox::from_id_salt((
+                                                    "line_uom_pick",
+                                                    idx,
+                                                ))
+                                                .width(72.0)
+                                                .selected_text(
+                                                    egui::RichText::new(
+                                                        picked.clone().unwrap_or_else(
+                                                            || {
+                                                                if uom.is_empty() {
+                                                                    "Each".to_string()
+                                                                } else {
+                                                                    uom.clone()
+                                                                }
+                                                            },
+                                                        ),
+                                                    )
+                                                    .size(14.0),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut picked,
+                                                        None,
+                                                        if uom.is_empty() {
+                                                            "Each"
+                                                        } else {
+                                                            &uom
+                                                        },
+                                                    );
+                                                    for code in &sellable_alts {
+                                                        ui.selectable_value(
+                                                            &mut picked,
+                                                            Some(code.clone()),
+                                                            code.clone(),
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        );
+                                        if picked != before {
+                                            self.cart[idx].uom = picked;
+                                            self.cart[idx].disc = None;
+                                            self.preview = None;
+                                            self.preview_lines.clear();
+                                            self.selected_line = Some(idx);
+                                        }
+                                    }
                                     col_text(
                                         ui,
                                         rect,
                                         list_x,
-                                        64.0,
+                                        disc_x - list_x - 4.0,
                                         &money(list),
                                         body.clone(),
                                         theme.muted,
@@ -1441,7 +1489,7 @@ impl App {
                                         ui,
                                         rect,
                                         disc_x,
-                                        60.0,
+                                        unit_x - disc_x - 4.0,
                                         &if disc > 0 { money(disc) } else { "—".into() },
                                         body.clone(),
                                         theme.muted,
@@ -1451,7 +1499,7 @@ impl App {
                                         ui,
                                         rect,
                                         unit_x,
-                                        68.0,
+                                        amt_x - unit_x - 4.0,
                                         &money(unit),
                                         body.clone(),
                                         theme.ink,
@@ -1461,7 +1509,7 @@ impl App {
                                         ui,
                                         rect,
                                         amt_x,
-                                        72.0,
+                                        x_x - amt_x - 4.0,
                                         &money(unit * qty),
                                         body,
                                         theme.ink,
@@ -1523,7 +1571,7 @@ impl App {
                                 pr.on_order.clone(),
                             )
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(match &sel {
                                     Some((sku, ..)) => format!("Stock — {sku}"),
@@ -1803,12 +1851,17 @@ impl App {
                         })
                         .min_size(egui::vec2(ui.available_width(), 42.0));
                         if ui.add_enabled(can_complete, complete).clicked() {
-                            *complete_clicked = true;
+                            complete_action = true;
                         }
                     });
                 },
             );
         });
+        if complete_action {
+            Some("complete")
+        } else {
+            menu_action
+        }
     }
 }
 
@@ -1819,6 +1872,35 @@ mod tests {
     fn row_width(row: &[usize], widths: &[f32; 6]) -> f32 {
         row.iter().map(|&i| widths[i]).sum::<f32>()
             + TILL_STRIP_GAP * row.len().saturating_sub(1) as f32
+    }
+
+    #[test]
+    fn till_menu_actions_no_f9_f10_shortcuts_labelled() {
+        // Slice 27: hamburger menu carries the old rail
+        // actions with F labels; F10 Map is gone entirely.
+        let keys: Vec<u32> = TILL_MENU_ACTIONS.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(keys, vec![1, 2, 3, 4, 5, 6, 7, 8, 11, 12]);
+        assert!(TILL_MENU_ACTIONS
+            .iter()
+            .all(|(_, label, _)| *label != "Map"));
+    }
+
+    #[test]
+    fn till_grid_layout_fits_1100_1366_1920() {
+        // Card inner widths after nav/totals at the three
+        // proof sizes (approx): 1100 -> ~784, 1366 -> ~1050,
+        // 1920 -> ~1600. Discount header and x button must
+        // end inside the card; desc never below 140 there.
+        for cw in [616.0, 700.0, 784.0, 1050.0, 1600.0] {
+            let (desc, _qty, _um, _list, disc_x, _unit, _amt, x_x) = till_grid_layout(cw);
+            assert!(desc >= 100.0, "cw {cw} desc {desc}");
+            assert!(disc_x + 60.0 <= cw, "cw {cw} disc ends {}", disc_x + 60.0);
+            assert!(x_x + 26.0 <= cw + 0.5, "cw {cw} x ends {}", x_x + 26.0);
+        }
+        // Extra width goes to Description only.
+        let (d1366, ..) = till_grid_layout(1050.0);
+        let (d1920, ..) = till_grid_layout(1600.0);
+        assert_eq!(d1920 - d1366, 550.0);
     }
 
     #[test]
@@ -1851,7 +1933,11 @@ mod tests {
 
     #[test]
     fn customer_strip_1100px_moves_salesperson_to_second_row() {
-        // 1100 window - 184 nav - 24 margins - 88 rail - 24 card = 780
+        // Slice 27: rail gone, 1100 window - 184 nav - 24
+        // margins - 24 card = 868 — strip fits one row again.
+        let rows = till_strip_rows(868.0, false);
+        assert_eq!(rows, vec![vec![0, 1, 2, 3, 4, 5]]);
+        // Narrower still wraps in order, nothing clipped.
         let rows = till_strip_rows(780.0, false);
         assert_eq!(rows, vec![vec![0, 1, 2, 3, 4], vec![5]]);
     }

@@ -22,6 +22,10 @@ pub enum Uom {
     Box,
     Roll,
     LinearFt,
+    /// Slice 27 alternate pack units (product-specific factor
+    /// in `product_uoms.to_base_factor`, e.g. case = 12 each).
+    Case,
+    Pack,
 }
 
 impl Uom {
@@ -35,6 +39,8 @@ impl Uom {
             Uom::Box => "box",
             Uom::Roll => "roll",
             Uom::LinearFt => "linft",
+            Uom::Case => "case",
+            Uom::Pack => "pack",
         }
     }
 }
@@ -58,6 +64,8 @@ impl FromStr for Uom {
             "box" => Ok(Uom::Box),
             "roll" => Ok(Uom::Roll),
             "linft" | "linear ft" | "linear_ft" | "lf" => Ok(Uom::LinearFt),
+            "case" | "cs" => Ok(Uom::Case),
+            "pack" | "pk" => Ok(Uom::Pack),
             other => Err(DomainError::InvalidUomConversion(format!(
                 "unknown UOM: {other}"
             ))),
@@ -125,6 +133,60 @@ pub fn apply_waste(qty: Decimal, waste_pct: Decimal) -> Result<Decimal, DomainEr
         )));
     }
     Ok(qty * (Decimal::ONE + waste_pct / dec(100)))
+}
+
+/// Validate an alternate-UOM conversion factor (slice 27):
+/// strictly positive, at most 6 decimal places so base-qty
+/// products stay exact and bounded.
+pub fn validate_factor(factor: Decimal) -> Result<Decimal, DomainError> {
+    if factor <= Decimal::ZERO {
+        return Err(DomainError::InvalidUomConversion(format!(
+            "to_base_factor must be positive: {factor}"
+        )));
+    }
+    if factor.scale() > 6 {
+        return Err(DomainError::InvalidUomConversion(format!(
+            "to_base_factor scale must be at most 6: {factor}"
+        )));
+    }
+    Ok(factor)
+}
+
+/// Base units moved by selling `qty` alternate units:
+/// `qty * factor`, EXACT Decimal, never rounded. Stock
+/// ledger deltas use this (sale: negative, return: positive).
+pub fn base_qty(qty: Decimal, factor: Decimal) -> Result<Decimal, DomainError> {
+    convert_with_factor(qty, validate_factor(factor)?)
+}
+
+/// List price for ONE alternate unit (slice 27): the explicit
+/// override when set, else `base_list * factor`. Rescaled to
+/// scale 4 round-half-away-from-zero (the Money rule), so
+/// ea $10.0000 at case factor 12 is exactly $120.0000 and
+/// ea $3.3333 x 12 is exactly $39.9996.
+pub fn alt_list_price(
+    base_list: Decimal,
+    factor: Decimal,
+    override_price: Option<Decimal>,
+) -> Result<Decimal, DomainError> {
+    validate_factor(factor)?;
+    if base_list < Decimal::ZERO {
+        return Err(DomainError::InvalidPrice(format!(
+            "base list price must not be negative: {base_list}"
+        )));
+    }
+    let price = match override_price {
+        Some(price) => {
+            if price < Decimal::ZERO {
+                return Err(DomainError::InvalidPrice(format!(
+                    "alternate list price must not be negative: {price}"
+                )));
+            }
+            price
+        }
+        None => base_list * factor,
+    };
+    Ok(price.round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
 }
 
 /// Result of a flooring quantity calculation (spec §4 `vertical_flooring`).
@@ -199,6 +261,40 @@ mod tests {
         assert_eq!(calc.waste_adjusted_sqft, d("110"));
         assert_eq!(calc.boxes, 5);
         assert_eq!(calc.total_sqft_purchased, d("112.5"));
+    }
+
+    #[test]
+    fn case_of_twelve_exact_price_and_stock() {
+        // Slice 27 canonical example: ea $10, case = 12 each.
+        assert_eq!(
+            alt_list_price(d("10.0000"), d("12"), None).unwrap(),
+            d("120.0000")
+        );
+        assert_eq!(base_qty(d("2"), d("12")).unwrap(), d("24"));
+        // Explicit override wins over derivation.
+        assert_eq!(
+            alt_list_price(d("10.0000"), d("12"), Some(d("110"))).unwrap(),
+            d("110.0000")
+        );
+        // Scale-4 exactness, no float anywhere.
+        assert_eq!(
+            alt_list_price(d("3.3333"), d("12"), None).unwrap(),
+            d("39.9996")
+        );
+        assert_eq!(base_qty(d("2.5"), d("2.5")).unwrap(), d("6.25"));
+        assert_eq!(Uom::from_str("case").unwrap(), Uom::Case);
+        assert_eq!(Uom::from_str("CS").unwrap().code(), "case");
+        assert_eq!(Uom::from_str("pack").unwrap(), Uom::Pack);
+    }
+
+    #[test]
+    fn alternate_factor_validation() {
+        assert!(validate_factor(d("0")).is_err());
+        assert!(validate_factor(d("-12")).is_err());
+        assert!(validate_factor(d("1.1234567")).is_err());
+        assert!(validate_factor(d("0.000001")).is_ok());
+        assert!(alt_list_price(d("10"), d("12"), Some(d("-1"))).is_err());
+        assert!(base_qty(d("-1"), d("12")).is_err());
     }
 
     #[test]

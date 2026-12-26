@@ -327,6 +327,168 @@ pub(super) async fn update_product(
     Ok(Json(product))
 }
 
+// --- alternate UOMs (slice 27) -------------------------------------------
+//
+// Exact decimal STRINGS on the wire both ways: a JSON number
+// would route through binary float in some clients, so factor
+// and prices are strings here even though the domain types are
+// Decimal. NULL list_price = derived (base list * factor).
+
+#[derive(Debug, serde::Serialize)]
+pub struct ProductUomView {
+    pub id: Uuid,
+    pub product_id: Uuid,
+    pub uom_code: String,
+    pub to_base_factor: String,
+    pub list_price: Option<String>,
+    pub is_sellable: bool,
+    pub is_purchasable: bool,
+    pub default_waste_pct: Option<String>,
+}
+
+impl From<&rp_db::ProductUom> for ProductUomView {
+    fn from(u: &rp_db::ProductUom) -> Self {
+        Self {
+            id: u.id,
+            product_id: u.product_id,
+            uom_code: u.uom_code.clone(),
+            to_base_factor: u.to_base_factor.normalize().to_string(),
+            list_price: u.list_price.map(|p| p.to_string()),
+            is_sellable: u.is_sellable,
+            is_purchasable: u.is_purchasable,
+            default_waste_pct: u.default_waste_pct.map(|w| w.normalize().to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertProductUomRequest {
+    pub uom_code: String,
+    pub to_base_factor: String,
+    #[serde(default)]
+    pub list_price: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_sellable: bool,
+    #[serde(default)]
+    pub is_purchasable: bool,
+    #[serde(default)]
+    pub default_waste_pct: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_decimal_field(
+    name: &str,
+    text: &str,
+) -> Result<rust_decimal::Decimal, (StatusCode, Json<ErrorResponse>)> {
+    rust_decimal::Decimal::from_str(text.trim()).map_err(|_| {
+        err_response(EdgeError::InvalidInput(format!(
+            "{name} must be an exact decimal string, got {text:?}"
+        )))
+    })
+}
+
+pub(super) async fn list_product_uoms(
+    State(edge): State<Arc<Edge>>,
+    Path(id): Path<Uuid>,
+) -> HandlerResult<serde_json::Value> {
+    let rows = rp_db::list_product_uoms(edge.pool(), edge.config().org_id, id)
+        .await
+        .map_err(EdgeError::from)
+        .map_err(err_response)?;
+    let views: Vec<ProductUomView> = rows.iter().map(ProductUomView::from).collect();
+    Ok(Json(serde_json::json!({ "uoms": views })))
+}
+
+pub(super) async fn upsert_product_uom(
+    State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpsertProductUomRequest>,
+) -> HandlerResult<serde_json::Value> {
+    let input = rp_db::UpsertProductUom {
+        uom_code: body.uom_code.clone(),
+        to_base_factor: parse_decimal_field("to_base_factor", &body.to_base_factor)?,
+        list_price: body
+            .list_price
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| parse_decimal_field("list_price", t))
+            .transpose()?,
+        is_sellable: body.is_sellable,
+        is_purchasable: body.is_purchasable,
+        default_waste_pct: body
+            .default_waste_pct
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| parse_decimal_field("default_waste_pct", t))
+            .transpose()?,
+    };
+    let before =
+        rp_db::get_product_uom(edge.pool(), edge.config().org_id, id, &body.uom_code, false)
+            .await
+            .ok()
+            .flatten();
+    let saved = rp_db::upsert_product_uom(edge.pool(), edge.config().org_id, id, &input)
+        .await
+        .map_err(EdgeError::from)
+        .map_err(err_response)?;
+    let mut entry = audit::entry(
+        &edge,
+        &auth,
+        action::PRODUCT_UPDATE,
+        "product_uom",
+        saved.id.to_string(),
+    )
+    .after(serde_json::to_value(ProductUomView::from(&saved)).unwrap_or_default());
+    if let Some(before) = &before {
+        entry =
+            entry.before(serde_json::to_value(ProductUomView::from(before)).unwrap_or_default());
+    }
+    audit::record(&edge, entry).await.map_err(err_response)?;
+    let rows = rp_db::list_product_uoms(edge.pool(), edge.config().org_id, id)
+        .await
+        .map_err(EdgeError::from)
+        .map_err(err_response)?;
+    let views: Vec<ProductUomView> = rows.iter().map(ProductUomView::from).collect();
+    Ok(Json(serde_json::json!({
+        "uom": ProductUomView::from(&saved),
+        "uoms": views,
+    })))
+}
+
+pub(super) async fn delete_product_uom(
+    State(edge): State<Arc<Edge>>,
+    Extension(auth): Extension<AuthSession>,
+    Path((id, uom_id)): Path<(Uuid, Uuid)>,
+) -> HandlerResult<serde_json::Value> {
+    let deleted = rp_db::delete_product_uom(edge.pool(), edge.config().org_id, id, uom_id)
+        .await
+        .map_err(EdgeError::from)
+        .map_err(err_response)?;
+    audit::record(
+        &edge,
+        audit::entry(
+            &edge,
+            &auth,
+            action::PRODUCT_UPDATE,
+            "product_uom",
+            deleted.id.to_string(),
+        )
+        .before(serde_json::to_value(ProductUomView::from(&deleted)).unwrap_or_default()),
+    )
+    .await
+    .map_err(err_response)?;
+    let rows = rp_db::list_product_uoms(edge.pool(), edge.config().org_id, id)
+        .await
+        .map_err(EdgeError::from)
+        .map_err(err_response)?;
+    let views: Vec<ProductUomView> = rows.iter().map(ProductUomView::from).collect();
+    Ok(Json(serde_json::json!({ "uoms": views })))
+}
+
 pub(super) async fn suggest_replenishment(
     State(edge): State<Arc<Edge>>,
     Json(body): Json<ReplenishmentSuggestRequest>,

@@ -42,6 +42,7 @@ impl App {
                                 note: None,
                                 misc: None,
                                 disc: None,
+                                uom: None,
                             }),
                             None => missing += 1,
                         }
@@ -151,6 +152,7 @@ impl App {
                                 note: None,
                                 misc: None,
                                 disc: None,
+                                uom: None,
                             }),
                             None => missing += 1,
                         }

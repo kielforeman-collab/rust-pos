@@ -129,12 +129,12 @@ pub(crate) fn load_db(
             )
         });
     let mut stmt = match conn.prepare(
-            "SELECT id, sku, name, COALESCE(json_extract(source_metadata_json,'$.Vendor'),''), \
+        "SELECT id, sku, name, COALESCE(json_extract(source_metadata_json,'$.Vendor'),''), \
              COALESCE(category,''), COALESCE(upc,''), COALESCE(list_price,'0'), \
              COALESCE(standard_cost,'0'), COALESCE(avg_cost,'0'), COALESCE(msrp,'0'), \
              COALESCE(base_uom,'Each'), COALESCE(product_type,''), COALESCE(sheen,''), \
              COALESCE(paint_base_code,''), COALESCE(color_name,''), COALESCE(size_code,''), \
-             COALESCE((SELECT SUM(CAST(delta_on_hand AS REAL)) FROM inventory_ledger WHERE product_id=products.id),0) \
+             '0' \
              FROM products WHERE is_active=1 ORDER BY sku",
     ) {
         Ok(stmt) => stmt,
@@ -171,7 +171,7 @@ pub(crate) fn load_db(
                 r.get::<_, String>(13)?,
                 r.get::<_, String>(14)?,
                 r.get::<_, String>(15)?,
-                r.get::<_, f64>(16)?,
+                r.get::<_, String>(16)?,
             ))
         })
         .expect("query products");
@@ -219,57 +219,148 @@ pub(crate) fn load_db(
             paint_base,
             color_name,
             size_code,
-            on_hand: qty_str(on_hand),
+            on_hand: qty_str(parse_decimal(&on_hand).unwrap_or_default()),
             allocated: "0".into(),
             on_order: "0".into(),
-            available: qty_str(on_hand),
+            available: qty_str(parse_decimal(&on_hand).unwrap_or_default()),
             search_text,
+            alt_uoms: Vec::new(),
         });
     }
     vendors.sort();
-    // Real allocated / on-order (slice 5). Each aggregate is
-    // best-effort: a DB predating a table yields zeros, not a crash.
+    // Real stock states, exact Decimal (slice 27: ledger
+    // deltas are decimal strings in BASE units; summing them
+    // through binary float could drift on-hand, so rows are
+    // summed in Rust as Decimal). Each aggregate is
+    // best-effort: a DB predating a table yields zeros.
     {
         use std::collections::HashMap;
-        let agg = |sql: &str| -> HashMap<String, f64> {
-            let mut map = HashMap::new();
+        let agg = |sql: &str| -> HashMap<String, rust_decimal::Decimal> {
+            let mut map: HashMap<String, rust_decimal::Decimal> = HashMap::new();
             if let Ok(mut stmt) = conn.prepare(sql) {
                 if let Ok(rows) =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 {
                     for row in rows.flatten() {
-                        *map.entry(row.0).or_insert(0.0) += row.1;
+                        if let Some(v) = parse_decimal(&row.1) {
+                            *map.entry(row.0).or_default() += v;
+                        }
                     }
                 }
             }
             map
         };
+        let on_hand_map = agg("SELECT product_id, delta_on_hand FROM inventory_ledger");
         // Allocated: ledger committed (portal/BOPIS reservations)
-        // + open layaway lines (layaway posts no ledger entry).
-        let committed = agg(
-            "SELECT product_id, SUM(CAST(delta_committed AS REAL))              FROM inventory_ledger GROUP BY product_id",
-        );
-        let layaway = agg(
-            "SELECT tl.product_id, SUM(CAST(tl.qty AS REAL))              FROM transaction_lines tl              JOIN transactions t ON t.id = tl.transaction_id              WHERE t.doc_type = 'layaway' AND t.status = 'open'              GROUP BY tl.product_id",
-        );
+        // + open layaway lines in BASE units (layaway posts no
+        // ledger entry; line qty counts its sold UOM, so an
+        // alternate-UOM line allocates qty x factor).
+        let committed = agg("SELECT product_id, delta_committed FROM inventory_ledger");
+        let layaway_base = {
+            let mut map: HashMap<String, rust_decimal::Decimal> = HashMap::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tl.product_id, tl.qty, COALESCE(pu.to_base_factor, '1') \
+                 FROM transaction_lines tl \
+                 JOIN transactions t ON t.id = tl.transaction_id \
+                 LEFT JOIN product_uoms pu ON pu.product_id = tl.product_id \
+                   AND lower(pu.uom_code) = lower(tl.uom_code) \
+                 WHERE t.doc_type = 'layaway' AND t.status = 'open'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if let (Some(q), Some(f)) = (parse_decimal(&row.1), parse_decimal(&row.2)) {
+                            *map.entry(row.0).or_default() += q * f;
+                        }
+                    }
+                }
+            }
+            map
+        };
         // On order: ledger on-order + open PO remaining. Received
         // qty is ledger-derived (po_receive), matching rp-db
         // po_received_by_product, so the two can never disagree.
-        let ledger_on_order = agg(
-            "SELECT product_id, SUM(CAST(delta_on_order AS REAL))              FROM inventory_ledger GROUP BY product_id",
+        let ledger_on_order = agg("SELECT product_id, delta_on_order FROM inventory_ledger");
+        let po_ordered = agg(
+            "SELECT pol.product_id, pol.qty FROM purchase_order_lines pol \
+             JOIN purchase_orders po ON po.id = pol.po_id \
+             WHERE po.status NOT IN ('received', 'cancelled')",
         );
-        let po_remaining = agg(
-            "SELECT pol.product_id, SUM(CAST(pol.qty AS REAL) - COALESCE((                SELECT SUM(CAST(l.delta_on_hand AS REAL)) FROM inventory_ledger l                WHERE l.reference_id = po.id AND l.reason_type = 'po_receive'                  AND l.product_id = pol.product_id), 0))              FROM purchase_order_lines pol              JOIN purchase_orders po ON po.id = pol.po_id              WHERE po.status NOT IN ('received', 'cancelled')              GROUP BY pol.product_id",
+        let po_received = agg(
+            "SELECT l.product_id, l.delta_on_hand FROM inventory_ledger l \
+             JOIN purchase_orders po ON po.id = l.reference_id \
+             WHERE l.reason_type = 'po_receive' \
+               AND po.status NOT IN ('received', 'cancelled')",
         );
         for pr in products.iter_mut() {
-            let allocated = committed.get(&pr.id).copied().unwrap_or(0.0)
-                + layaway.get(&pr.id).copied().unwrap_or(0.0);
-            let on_order = ledger_on_order.get(&pr.id).copied().unwrap_or(0.0)
-                + po_remaining.get(&pr.id).copied().unwrap_or(0.0);
-            let on_hand: f64 = pr.on_hand.parse().unwrap_or(0.0);
+            let on_hand = on_hand_map.get(&pr.id).copied().unwrap_or_default();
+            let allocated = committed.get(&pr.id).copied().unwrap_or_default()
+                + layaway_base.get(&pr.id).copied().unwrap_or_default();
+            let on_order = ledger_on_order.get(&pr.id).copied().unwrap_or_default()
+                + po_ordered.get(&pr.id).copied().unwrap_or_default()
+                - po_received.get(&pr.id).copied().unwrap_or_default();
+            pr.on_hand = qty_str(on_hand);
             pr.allocated = qty_str(allocated);
             pr.on_order = qty_str(on_order);
             pr.available = qty_str(on_hand - allocated);
+        }
+    }
+    // Slice 27 alternate UOMs per product (best-effort: a
+    // pre-0049 DB has no list_price column, so fall back to
+    // factor-only rows; no table at all = base UOM only).
+    {
+        use std::collections::HashMap;
+        let mut by_product: HashMap<String, Vec<AltUom>> = HashMap::new();
+        let queries = [
+            "SELECT id, product_id, uom_code, to_base_factor, list_price, \
+             is_sellable, is_purchasable FROM product_uoms ORDER BY uom_code",
+            "SELECT id, product_id, uom_code, to_base_factor, NULL, \
+             is_sellable, is_purchasable FROM product_uoms ORDER BY uom_code",
+        ];
+        for q in queries {
+            let Ok(mut stmt) = conn.prepare(q) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let Some(factor) = parse_decimal(&row.3) else {
+                    continue;
+                };
+                if factor <= rust_decimal::Decimal::ZERO {
+                    continue;
+                }
+                by_product.entry(row.1).or_default().push(AltUom {
+                    id: row.0,
+                    code: row.2,
+                    factor,
+                    list_price: row.4.as_deref().and_then(parse_decimal),
+                    sellable: row.5 != 0,
+                    purchasable: row.6 != 0,
+                });
+            }
+            break;
+        }
+        for pr in products.iter_mut() {
+            if let Some(uoms) = by_product.remove(&pr.id) {
+                pr.alt_uoms = uoms;
+            }
         }
     }
     // Customers (read-only). Real DB may legitimately have none.
@@ -378,7 +469,7 @@ pub(crate) fn load_db(
             }
         }
     }
-    // Slice 20 F10 Map: address_line2 + saved ship-to
+    // Saved ship-to (migration 0035): address_line2 + ship-to
     // (migration 0035), best-effort merge by customer id — a DB
     // predating those columns leaves them empty, never fails
     // the customer load.
@@ -861,37 +952,6 @@ pub(crate) fn load_customer_ar(path: &str, customer_id: &str) -> Option<(i64, i6
     Some(ar_summary_from_rows(&entries, &allocations, today_days()))
 }
 
-/// Slice 20 F10 Map: a customer's job site addresses
-/// (customer_jobs.site_address_json), read-only. Returns
-/// (job label, address text) rows; empty when none / no table.
-/// Address JSON shape is free-form, so known keys are joined
-/// and anything else is shown verbatim — never invented.
-pub(crate) fn load_customer_job_addresses(path: &str, customer_id: &str) -> Vec<(String, String)> {
-    let Some(conn) = open_ro(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT job_code, job_name, COALESCE(site_address_json,'') \
-         FROM customer_jobs WHERE customer_id = ?1 AND is_active = 1 \
-         ORDER BY job_code",
-    ) {
-        if let Ok(rows) = stmt.query_map([customer_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (code, name, json) in rows.flatten() {
-                let addr = format_site_address(&json);
-                out.push((format!("{code} — {name}"), addr));
-            }
-        }
-    }
-    out
-}
-
 /// Slice 21: a customer's active jobs (id, "CODE — Name") for
 /// the Till job picker — picking one sends job_id so job
 /// contract pricing rules apply. Read-only; empty when none.
@@ -917,57 +977,4 @@ pub(crate) fn load_customer_jobs(path: &str, customer_id: &str) -> Vec<(String, 
         }
     }
     out
-}
-
-/// Join a site_address_json blob into one address line. Pure
-/// for selftest: known address keys in order, else the raw
-/// text (trimmed), else empty.
-pub(crate) fn format_site_address(json: &str) -> String {
-    let t = json.trim();
-    if t.is_empty() || t == "null" || t == "{}" {
-        return String::new();
-    }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-        if let Some(s) = v.as_str() {
-            return s.trim().to_string();
-        }
-        let parts: Vec<String> = [
-            "address_line1",
-            "address_line2",
-            "line1",
-            "line2",
-            "address",
-            "street",
-            "city",
-            "province",
-            "state",
-            "postal_code",
-            "postal",
-            "zip",
-            "country",
-        ]
-        .iter()
-        .filter_map(|k| {
-            v[*k]
-                .as_str()
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string)
-        })
-        .collect();
-        if !parts.is_empty() {
-            return parts.join(", ");
-        }
-    }
-    t.to_string()
-}
-
-/// One address line from parts, skipping blanks. Pure.
-pub(crate) fn join_address(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
 }

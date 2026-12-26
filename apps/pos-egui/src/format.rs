@@ -120,12 +120,81 @@ pub(crate) fn money(cents: i64) -> String {
     format!("{}${}.{:02}", sign, a / 100, a % 100)
 }
 
-pub(crate) fn qty_str(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
+/// Exact quantity display: Decimal normalized (trailing
+/// fractional zeros stripped), never binary float.
+pub(crate) fn qty_str(v: rust_decimal::Decimal) -> String {
+    v.normalize().to_string()
+}
+
+/// Parse an exact decimal string; `None` on malformed input.
+pub(crate) fn parse_decimal(s: &str) -> Option<rust_decimal::Decimal> {
+    use std::str::FromStr;
+    rust_decimal::Decimal::from_str(s.trim()).ok()
+}
+
+/// Cents for an exact Decimal amount, round-half-away-from-
+/// zero at the cent (display/estimate only — the edge
+/// prices from the full scale-4 Decimal).
+pub(crate) fn decimal_cents(v: rust_decimal::Decimal) -> i64 {
+    use rust_decimal::prelude::ToPrimitive;
+    (v * rust_decimal::Decimal::from(100))
+        .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        .to_i64()
+        .unwrap_or(0)
+}
+
+/// Slice 27 alternate-UOM list price (exact Decimal, scale
+/// 4 half-away-from-zero): explicit override wins, else
+/// base list x factor. Mirrors the edge rule so the GUI
+/// estimate and the charged price agree.
+pub(crate) fn alt_list_decimal(
+    base_list_cents: i64,
+    factor: rust_decimal::Decimal,
+    override_price: Option<rust_decimal::Decimal>,
+) -> rust_decimal::Decimal {
+    let raw =
+        override_price.unwrap_or_else(|| rust_decimal::Decimal::new(base_list_cents, 2) * factor);
+    let mut v = raw.round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    v.rescale(4);
+    v
+}
+
+/// Validate alternate-UOM editor fields. Returns
+/// (code, factor, list_price) with exact decimal strings
+/// preserved for the wire, or a plain-language refusal.
+/// Rules mirror the edge: code required and not the base
+/// UOM, factor > 0 with at most 6 decimal places, override
+/// price blank (= derived) or >= 0.
+pub(crate) fn validate_alt_uom(
+    code: &str,
+    factor: &str,
+    list_price: &str,
+    base_uom: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let code = code.trim().to_ascii_lowercase();
+    if code.is_empty() || code.chars().count() > 16 {
+        return Err("UOM code is required (max 16 characters).".into());
     }
+    if code.eq_ignore_ascii_case(base_uom.trim()) {
+        return Err(format!("'{code}' is already the base UOM."));
+    }
+    let factor_dec = parse_decimal(factor)
+        .ok_or_else(|| "Conversion factor must be an exact decimal, e.g. 12 or 2.5.".to_string())?;
+    if factor_dec <= rust_decimal::Decimal::ZERO || factor_dec.scale() > 6 {
+        return Err("Conversion factor must be > 0 with at most 6 decimal places.".into());
+    }
+    let list = list_price.trim();
+    let list_price = if list.is_empty() {
+        None
+    } else {
+        let v = parse_decimal(list)
+            .ok_or_else(|| "List price must be an exact decimal or blank.".to_string())?;
+        if v < rust_decimal::Decimal::ZERO || v.scale() > 4 {
+            return Err("List price must be >= 0 with at most 4 decimal places.".into());
+        }
+        Some(v.normalize().to_string())
+    };
+    Ok((code, factor_dec.normalize().to_string(), list_price))
 }
 
 pub(crate) fn money_cents(v: &serde_json::Value) -> i64 {
@@ -134,8 +203,12 @@ pub(crate) fn money_cents(v: &serde_json::Value) -> i64 {
         if let Some(t) = a.as_str() {
             return parse_cents(t);
         }
-        if let Some(n) = a.as_f64() {
-            return (n * 100.0).round() as i64;
+        if let Some(n) = a.as_number() {
+            // Exact decimal string of the JSON number — money
+            // never passes through binary float.
+            if let Some(d) = parse_decimal(&n.to_string()) {
+                return decimal_cents(d);
+            }
         }
     }
     if let Some(t) = v.as_str() {
@@ -421,13 +494,55 @@ mod tests {
 
     #[test]
     fn qty_str_integer_and_fractional() {
-        assert_eq!(qty_str(5.0), "5");
-        assert_eq!(qty_str(0.0), "0");
-        assert_eq!(qty_str(-3.0), "-3");
-        assert_eq!(qty_str(1_000_000.0), "1000000");
-        assert_eq!(qty_str(2.5), "2.5");
-        assert_eq!(qty_str(0.25), "0.25");
-        assert_eq!(qty_str(-1.75), "-1.75");
+        use std::str::FromStr;
+        let d = |s: &str| rust_decimal::Decimal::from_str(s).unwrap();
+        assert_eq!(qty_str(d("5.0000")), "5");
+        assert_eq!(qty_str(d("0")), "0");
+        assert_eq!(qty_str(d("-3")), "-3");
+        assert_eq!(qty_str(d("1000000")), "1000000");
+        assert_eq!(qty_str(d("2.5000")), "2.5");
+        assert_eq!(qty_str(d("0.25")), "0.25");
+        assert_eq!(qty_str(d("-1.75")), "-1.75");
+    }
+
+    #[test]
+    fn alt_uom_list_price_exact_case_of_twelve() {
+        use std::str::FromStr;
+        let d = |s: &str| rust_decimal::Decimal::from_str(s).unwrap();
+        // ea $10.00, case = 12 each -> $120.0000 exact.
+        assert_eq!(alt_list_decimal(1000, d("12"), None), d("120.0000"));
+        // Explicit override wins over derivation.
+        assert_eq!(
+            alt_list_decimal(1000, d("12"), Some(d("110"))),
+            d("110.0000")
+        );
+        // Fractional factor stays exact at scale 4.
+        assert_eq!(alt_list_decimal(333, d("2.5"), None), d("8.3250"));
+        assert_eq!(decimal_cents(d("120.0000")), 12000);
+        assert_eq!(decimal_cents(d("8.3250")), 833);
+    }
+
+    #[test]
+    fn alt_uom_validation_rules() {
+        assert_eq!(
+            validate_alt_uom(" Case ", "12", "", "ea").unwrap(),
+            ("case".to_string(), "12".to_string(), None)
+        );
+        assert_eq!(
+            validate_alt_uom("pack", "2.50", "19.9900", "ea").unwrap(),
+            (
+                "pack".to_string(),
+                "2.5".to_string(),
+                Some("19.99".to_string())
+            )
+        );
+        assert!(validate_alt_uom("ea", "1", "", "ea").is_err());
+        assert!(validate_alt_uom("case", "0", "", "ea").is_err());
+        assert!(validate_alt_uom("case", "-12", "", "ea").is_err());
+        assert!(validate_alt_uom("case", "1.1234567", "", "ea").is_err());
+        assert!(validate_alt_uom("case", "12", "-1", "ea").is_err());
+        assert!(validate_alt_uom("", "12", "", "ea").is_err());
+        assert!(validate_alt_uom("case", "abc", "", "ea").is_err());
     }
 
     #[test]

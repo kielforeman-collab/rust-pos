@@ -9,14 +9,21 @@ impl App {
         // Slice 21: tender against the edge preview total when
         // present (contract/manual prices included), pre-surcharge.
         let total = self.tender_base_cents();
-        // Slice 24: cash uses the tendered amount (empty = exact
-        // total); every non-cash kind tenders the exact total and
-        // maps to its branded edge kind.
-        let tender_cents = match self.tender_kind {
-            0 => cash_tendered_cents(&self.cash_text, total),
-            _ => total,
-        };
-        let kind = payment_tender_kind(self.tender_kind);
+        // Slice 27 two-column tender: resolved (kind, cents)
+        // pairs in column order; column 2 blank = single
+        // payment. Validation runs in the modal/complete_sale
+        // before this body is posted; on a resolution error
+        // fall back to the single exact tender so a preview
+        // body never carries a nonsense split.
+        let resolved_tenders = resolve_two_tenders(
+            self.tender_kind,
+            &self.cash_text,
+            self.tender2_kind,
+            &self.tender2_text,
+            total,
+        )
+        .map(|(rows, _)| rows)
+        .unwrap_or_else(|_| vec![(self.tender_kind, total)]);
         let money = |cents: i64| {
             rp_domain::Money::new(
                 rust_decimal::Decimal::new(cents, 2),
@@ -42,13 +49,27 @@ impl App {
                     // edge matrix/tax treat it like any line.
                     description: self.line_name(l),
                     qty: rust_decimal::Decimal::from(l.qty),
-                    uom: if pr.uom.is_empty() {
-                        "Each".into()
-                    } else {
-                        pr.uom.clone()
+                    // Slice 27: selected alternate UOM code, else
+                    // the base UOM. Price/cost are per selected
+                    // unit, exact scale-4 Decimal; the edge
+                    // re-derives the alternate list price and
+                    // decrements stock by qty x factor.
+                    uom: match &l.uom {
+                        Some(code) if self.line_alt(l).is_some() => code.clone(),
+                        _ if pr.uom.is_empty() => "Each".into(),
+                        _ => pr.uom.clone(),
                     },
-                    unit_price: money(self.line_list_cents(l)),
-                    unit_cost: money(pr.cost_cents),
+                    unit_price: rp_domain::Money::new(
+                        match &l.misc {
+                            Some((_, cents)) => rust_decimal::Decimal::new(*cents, 2),
+                            None => self.line_list_decimal(l),
+                        },
+                        rp_domain::Currency::Cad,
+                    ),
+                    unit_cost: rp_domain::Money::new(
+                        self.line_cost_decimal(l),
+                        rp_domain::Currency::Cad,
+                    ),
                     // Slice 21: manual discount/override. List
                     // stays the entered price; the explicit
                     // manual unit price is the final price (no
@@ -86,21 +107,15 @@ impl App {
                 .and_then(|i| self.salespeople.get(i))
                 .and_then(|(id, _)| id.parse().ok()),
             lines,
-            tenders: if with_tender && self.split_on {
-                self.split_rows
+            tenders: if with_tender {
+                resolved_tenders
                     .iter()
-                    .map(|r| rp_edge::TenderInput {
-                        kind: payment_tender_kind(r.kind),
-                        amount: Some(money(parse_cents(&r.amount_text))),
+                    .map(|(kind, cents)| rp_edge::TenderInput {
+                        kind: payment_tender_kind(*kind),
+                        amount: Some(money(*cents)),
                         reference: None,
                     })
                     .collect()
-            } else if with_tender {
-                vec![rp_edge::TenderInput {
-                    kind,
-                    amount: Some(money(tender_cents)),
-                    reference: None,
-                }]
             } else {
                 Vec::new()
             },
@@ -136,7 +151,8 @@ impl App {
                     l.qty,
                     l.note.clone(),
                     l.misc.clone(),
-                    l.disc.clone()
+                    l.disc.clone(),
+                    l.uom.clone()
                 ))
                 .collect::<Vec<_>>(),
             self.till_customer,
@@ -174,6 +190,7 @@ impl App {
                         disc_unit_cents: l.disc.as_ref().map(|d| d.unit_cents),
                         disc_pct_x100: l.disc.as_ref().map(|d| d.pct_x100),
                         disc_reason: l.disc.as_ref().map(|d| d.reason.clone()),
+                        uom: l.uom.clone(),
                     }
                 })
                 .collect(),
@@ -186,6 +203,8 @@ impl App {
             po_number: self.po_number.clone(),
             tender_kind: self.tender_kind,
             cash_text: self.cash_text.clone(),
+            tender2_kind: self.tender2_kind,
+            tender2_text: self.tender2_text.clone(),
             salesperson_id: self
                 .salesperson_pick
                 .and_then(|i| self.salespeople.get(i))
@@ -235,6 +254,16 @@ impl App {
                         }),
                         _ => None,
                     },
+                    // Slice 27: restore the alternate UOM only
+                    // when the product still has that sellable
+                    // row; a deleted UOM falls back to base
+                    // rather than failing checkout later.
+                    uom: l.uom.clone().filter(|code| {
+                        self.products[i]
+                            .alt_uoms
+                            .iter()
+                            .any(|a| a.sellable && a.code.eq_ignore_ascii_case(code))
+                    }),
                 }),
                 None => missing += 1,
             }
@@ -251,6 +280,8 @@ impl App {
         // Slice 24: v1 [Cash, Card, Charge] migrates to v2; v2 clamps.
         self.tender_kind = map_draft_tender_kind(draft.version, draft.tender_kind);
         self.cash_text = draft.cash_text;
+        self.tender2_kind = draft.tender2_kind.min(PAYMENT_KINDS.len() - 1);
+        self.tender2_text = draft.tender2_text;
         self.salesperson_pick = draft
             .salesperson_id
             .as_ref()
@@ -290,7 +321,7 @@ impl App {
                 let unit = self.line_unit_cents(l);
                 serde_json::json!({
                     "sku": pr.sku, "description": self.line_name(l), "qty": l.qty.to_string(),
-                    "uom": if pr.uom.is_empty() { "Each".into() } else { pr.uom.clone() },
+                    "uom": l.uom.clone().unwrap_or_else(|| if pr.uom.is_empty() { "Each".into() } else { pr.uom.clone() }),
                     "unit_price": dec(unit), "line_total": dec(unit * l.qty),
                     "tint": l.note.as_ref().map(|n| serde_json::json!({
                         "color_code": "", "color_name": n, "formula": [] })),

@@ -67,6 +67,23 @@
 //! extras no longer scroll (only the cart list does); search field
 //! capped, Enter adds exact SKU/UPC or top match; invoice number
 //! (last completed, else "assigned on Complete") in Till header.
+//! Slice 27 v0.29.0 (Kiel live corrections + alternate UOMs):
+//! Select Tender is a DROPDOWN like Decor Express; split tender
+//! is TWO parallel payment columns side by side, each Amount
+//! Tendered above its Select Tender dropdown, Amount Owing on
+//! top, no tendered summary below; letter keys C/V/M/A/D/E/O
+//! act on the focused column. F10 Map removed entirely (F9/F10
+//! do nothing); the visible F-key rail is replaced by a
+//! hamburger Menu at the top of the Till (items labelled with
+//! F shortcuts, F1-F8/F11/F12 still work, width reclaimed).
+//! Till strip labels Job Name + Customer PO (customer PO, wired
+//! draft/checkout/invoice/guardrail as before). Alternate UOMs
+//! are real: product_uoms factor + optional explicit list price
+//! (migration 0049), exact Decimal, server-authoritative
+//! pricing, stock/eco/spiff in base units, item-record editor,
+//! Till UM dropdown per line. 1100x700 Find/Discount clipping
+//! fixed (holds bar wraps, grid columns compress to floors,
+//! fonts unchanged).
 //! Slice 26 v0.28.0: Settings > Tax & eco becomes an editable
 //! rate editor (GET /admin/tax-rates + per-row POST, exact Decimal
 //! strings validated client-side, BC EHF UNVERIFIED label stays
@@ -208,7 +225,6 @@ mod config;
 mod db_load;
 mod draft;
 mod edge_client;
-mod fkey_icons;
 mod format;
 mod mcp;
 mod model;
@@ -328,13 +344,21 @@ struct App {
     po_number: String,
     selected_line: Option<usize>,
     tender_kind: usize, // slice 24: index into PAYMENT_KINDS (0 Cash..6 On Account)
+    /// Tender column 1 amount text (blank = exact / remainder).
     cash_text: String,
+    /// Slice 27 Decor Express two-column tender: column 2 is
+    /// the optional parallel payment (blank amount = single
+    /// payment). `tender_focus_col` is which column the
+    /// single-letter keys act on (last focused/clicked).
+    tender2_kind: usize,
+    tender2_text: String,
+    tender_focus_col: usize,
     /// Slice 24: Complete Sale tender modal is open.
     tender_open: bool,
     /// Slice 24: one-shot focus setup when the tender modal opens
     /// (cash amount field, else no text field so letters work).
     tender_focus_pending: bool,
-    // slice 20: order type, salesperson, F3/F10 dialogs, AR callout
+    // slice 20: order type, salesperson, F3 dialog, AR callout
     order_type: usize,                  // 0 Sale, 1 Quote, 2 Hold
     salespeople: Vec<(String, String)>, // (salespeople.id, label)
     salesperson_pick: Option<usize>,    // None = cashier fallback
@@ -342,8 +366,6 @@ struct App {
     misc_desc: String,
     misc_qty: String,
     misc_price: String,
-    map_open: bool,
-    map_job_rows: Vec<(String, String)>, // (job label, site address)
     ar_cache: Option<(String, Option<(i64, i64, i64)>)>, // customer_id -> (balance, overdue, open) cents
     // slice 21: line discount dialog, customer job pick
     // (contract pricing), preview line prices
@@ -533,6 +555,14 @@ struct App {
     inv_edit_upc: String,
     inv_edit_category: String,
     inv_edit_uom: String,
+    /// Slice 27 alternate-UOM editor buffers (item record).
+    alt_uom_code: String,
+    alt_uom_factor: String,
+    alt_uom_price: String,
+    alt_uom_sellable: bool,
+    alt_uom_purchasable: bool,
+    /// Screenshot harness: render hamburger menu open.
+    demo_menu_open: bool,
     nav_top: bool,
     theme: Theme,
     // slice 5: Daily Work + unified colour index
@@ -556,9 +586,8 @@ struct App {
     void_reason: String,
     draft_prompt: Option<DraftTicket>,
     draft_sig: String,
-    // slice 10: split tender, F11 deposit, manager override PIN
-    split_on: bool,
-    split_rows: Vec<SplitTender>,
+    // F11 deposit, manager override PIN (split tender is the
+    // two-column tender modal state above, slice 27)
     deposit_open: bool,
     deposit_text: String,
     deposit_kind: usize, // 0 cash, 1 card
@@ -730,12 +759,81 @@ fn cash_tendered_cents(cash_text: &str, total: i64) -> i64 {
     }
 }
 
-/// One split-tender row (slice 10; slice 24 kinds 0..6). kind:
-/// index into PAYMENT_KINDS.
-#[derive(Clone)]
-struct SplitTender {
-    kind: usize,
-    amount_text: String,
+/// Slice 27 Decor Express two-column tender resolution,
+/// pure for selftest. Column 1 is the primary payment,
+/// column 2 the optional parallel payment (blank/zero =
+/// single payment, preserving single-payment simplicity).
+/// Amount rules, exact cents:
+/// * both amounts blank: column 1 pays the exact total;
+/// * column 1 blank, column 2 set: column 1 pays the
+///   remainder (total - column 2, must be over $0);
+/// * column 2 blank, column 1 set under the total: column
+///   2 pays the remainder (Decor Express split flow);
+///   column 1 at/over the total: single payment (cash may
+///   overpay for change; non-cash must equal the total);
+/// * both set: split rules (cash may overpay, non-cash
+///   total may not exceed the sale total).
+/// Returns the resolved (kind, cents) tenders in column
+/// order plus change due, or a plain-language refusal.
+fn resolve_two_tenders(
+    kind1: usize,
+    amount1_text: &str,
+    kind2: usize,
+    amount2_text: &str,
+    total: i64,
+) -> Result<(Vec<(usize, i64)>, i64), String> {
+    let parse = |text: &str| -> Result<Option<i64>, String> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let cents = parse_cents(text);
+        if cents < 0 {
+            return Err("Tender amounts cannot be negative.".into());
+        }
+        Ok(Some(cents))
+    };
+    let a1 = parse(amount1_text)?;
+    let a2 = parse(amount2_text)?.filter(|c| *c > 0);
+    match (a1, a2) {
+        (None, None) => Ok((vec![(kind1, total)], 0)),
+        (None, Some(c2)) => {
+            let rest = total - c2;
+            if rest <= 0 {
+                return Err(format!(
+                    "Second tender {} already covers the total {} — clear it or enter the first amount.",
+                    money(c2),
+                    money(total)
+                ));
+            }
+            let rows = vec![(kind1, rest), (kind2, c2)];
+            let (_, change) = split_tender_check(&rows, total)?;
+            Ok((rows, change))
+        }
+        (Some(c1), None) => {
+            if c1 <= 0 {
+                return Err("Enter the amount tendered, or leave it blank for exact.".into());
+            }
+            if c1 < total {
+                // Split flow: second column takes the remainder.
+                let rows = vec![(kind1, c1), (kind2, total - c1)];
+                let (_, change) = split_tender_check(&rows, total)?;
+                return Ok((rows, change));
+            }
+            let rows = vec![(kind1, c1)];
+            let (_, change) = split_tender_check(&rows, total)?;
+            Ok((rows, change))
+        }
+        (Some(c1), Some(c2)) => {
+            if c1 <= 0 {
+                return Err(
+                    "First tender amount must be over $0, or blank for the remainder.".into(),
+                );
+            }
+            let rows = vec![(kind1, c1), (kind2, c2)];
+            let (_, change) = split_tender_check(&rows, total)?;
+            Ok((rows, change))
+        }
+    }
 }
 
 /// Split-tender validation, pure for selftest. Returns
@@ -791,13 +889,13 @@ fn guardrail_blocker(
 ) -> Option<String> {
     if c.require_po && po_number.trim().is_empty() {
         return Some(format!(
-            "{} requires a PO number — enter it in Purchase Order before completing.",
+            "{} requires a PO number — enter it in Customer PO before completing.",
             c.name
         ));
     }
     if c.require_job && job_name.trim().is_empty() {
         return Some(format!(
-            "{} requires a job name — enter it in Job / Ship To before completing.",
+            "{} requires a job name — enter it in Job Name before completing.",
             c.name
         ));
     }
@@ -1085,6 +1183,7 @@ impl App {
                 note: Some("Gennex 32 shots/fl oz · OC-130".into()),
                 misc: None,
                 disc: None,
+                uom: None,
             });
         }
         if let Some(i) = find("8110-001") {
@@ -1094,6 +1193,7 @@ impl App {
                 note: Some("Sansin · 48 shots/fl oz".into()),
                 misc: None,
                 disc: None,
+                uom: None,
             });
         }
         if let Some(i) = find_name("Bennett", "roller") {
@@ -1103,6 +1203,7 @@ impl App {
                 note: None,
                 misc: None,
                 disc: None,
+                uom: None,
             });
         }
         if let Some(i) = find_name("Pintar", "brush") {
@@ -1112,6 +1213,7 @@ impl App {
                 note: None,
                 misc: None,
                 disc: None,
+                uom: None,
             });
         }
         let inv_detail = if inv_detail_arg && !products.is_empty() {
@@ -1144,6 +1246,9 @@ impl App {
             selected_line: Some(0),
             tender_kind: 0,
             cash_text: String::new(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
+            tender_focus_col: 0,
             tender_open: false,
             tender_focus_pending: false,
             order_type: 0,
@@ -1153,8 +1258,6 @@ impl App {
             misc_desc: String::new(),
             misc_qty: "1".into(),
             misc_price: String::new(),
-            map_open: false,
-            map_job_rows: Vec::new(),
             ar_cache: None,
             disc_open: false,
             disc_mode: 0,
@@ -1299,6 +1402,12 @@ impl App {
             inv_edit_upc: String::new(),
             inv_edit_category: String::new(),
             inv_edit_uom: String::new(),
+            alt_uom_code: String::new(),
+            alt_uom_factor: String::new(),
+            alt_uom_price: String::new(),
+            alt_uom_sellable: true,
+            alt_uom_purchasable: false,
+            demo_menu_open: false,
             daily,
             colours,
             colour_query_cached: String::new(),
@@ -1318,8 +1427,6 @@ impl App {
             void_reason: String::new(),
             draft_prompt: load_draft_from(&draft_path()),
             draft_sig: String::new(),
-            split_on: false,
-            split_rows: Vec::new(),
             deposit_open: false,
             deposit_text: String::new(),
             deposit_kind: 0,
@@ -1439,17 +1546,15 @@ impl App {
             app.void_open = true;
         }
         if args.iter().any(|a| a == "--demo-split") {
-            app.split_on = true;
-            app.split_rows = vec![
-                SplitTender {
-                    kind: 0,
-                    amount_text: "50.00".into(),
-                },
-                SplitTender {
-                    kind: 1,
-                    amount_text: String::new(),
-                },
-            ];
+            // Slice 27 two-column tender demo: Mastercard +
+            // Visa side by side (amounts filled at screenshot
+            // time from the seeded cart total by the harness
+            // operator; blank = remainder/exact rules apply).
+            app.tender_kind = 2; // Mastercard
+            app.cash_text = "50.00".into();
+            app.tender2_kind = 1; // Visa
+            app.tender2_text = String::new();
+            app.tender_focus_col = 1;
             app.tender_open = true;
             app.tender_focus_pending = true;
         }
@@ -1519,6 +1624,7 @@ impl App {
                         note: None,
                         misc: None,
                         disc: None,
+                        uom: None,
                     });
                 }
             }
@@ -1531,12 +1637,41 @@ impl App {
             app.cash_text = "100.00".into();
             app.draft_sig = app.ticket_sig();
         }
-        if args.iter().any(|a| a == "--demo-map") {
+        if args.iter().any(|a| a == "--demo-uom") {
+            // Screenshot harness (seed/selftest DB): first priced
+            // product gets an in-memory case=12 alternate UOM
+            // (labelled demo; nothing written), cart line sells
+            // 2 cases, Job Name + Customer PO filled.
             app.screen = Screen::Till;
-            if !app.customers.is_empty() {
-                app.till_customer = Some(0);
+            if let Some(idx) = app.products.iter().position(|pr| pr.list_cents > 0) {
+                if app.products[idx].alt_uoms.is_empty() {
+                    app.products[idx].alt_uoms.push(AltUom {
+                        id: "demo-case".into(),
+                        code: "case".into(),
+                        factor: rust_decimal::Decimal::from(12),
+                        list_price: None,
+                        sellable: true,
+                        purchasable: true,
+                    });
+                }
+                app.cart.clear();
+                app.cart.push(CartLine {
+                    product: idx,
+                    qty: 2,
+                    note: None,
+                    misc: None,
+                    disc: None,
+                    uom: Some("case".into()),
+                });
+                app.selected_line = Some(0);
             }
-            app.open_map();
+            app.job_name = "Kitchen repaint".into();
+            app.po_number = "PO-1042".into();
+            app.draft_sig = app.ticket_sig();
+        }
+        if args.iter().any(|a| a == "--demo-menu") {
+            app.screen = Screen::Till;
+            app.demo_menu_open = true;
         }
         if args.iter().any(|a| a == "--demo-layaway-pay") {
             // Screenshot harness: open the pay dialog on the first
@@ -1627,7 +1762,53 @@ impl App {
     fn line_list_cents(&self, l: &CartLine) -> i64 {
         match &l.misc {
             Some((_, cents)) => *cents,
-            None => self.products[l.product].list_cents,
+            // Slice 27: alternate-UOM list (override, else base
+            // list x factor) rounded to cents for display; the
+            // payload carries the exact scale-4 Decimal.
+            None => decimal_cents(self.line_list_decimal(l)),
+        }
+    }
+
+    /// Slice 27: the line's selected alternate UOM row, when
+    /// one is picked and still exists on the product.
+    fn line_alt<'a>(&'a self, l: &CartLine) -> Option<&'a AltUom> {
+        let code = l.uom.as_ref()?;
+        self.products[l.product]
+            .alt_uoms
+            .iter()
+            .find(|a| a.code.eq_ignore_ascii_case(code))
+    }
+
+    /// Exact list price per selected unit (scale 4).
+    fn line_list_decimal(&self, l: &CartLine) -> rust_decimal::Decimal {
+        let pr = &self.products[l.product];
+        match self.line_alt(l) {
+            Some(alt) => alt_list_decimal(pr.list_cents, alt.factor, alt.list_price),
+            None => rust_decimal::Decimal::new(pr.list_cents, 2),
+        }
+    }
+
+    /// Exact cost per selected unit: base standard cost x
+    /// factor (scale 4), so margin/below-cost math at the
+    /// edge compares like with like.
+    fn line_cost_decimal(&self, l: &CartLine) -> rust_decimal::Decimal {
+        let pr = &self.products[l.product];
+        let base = rust_decimal::Decimal::new(pr.cost_cents, 2);
+        let mut v = match self.line_alt(l) {
+            Some(alt) => base * alt.factor,
+            None => base,
+        };
+        v.rescale(4);
+        v
+    }
+
+    /// Base units this line moves out of stock: qty x factor,
+    /// exact Decimal (qty alone in the base UOM).
+    fn line_base_qty(&self, l: &CartLine) -> rust_decimal::Decimal {
+        let qty = rust_decimal::Decimal::from(l.qty);
+        match self.line_alt(l) {
+            Some(alt) => qty * alt.factor,
+            None => qty,
         }
     }
 
@@ -1674,11 +1855,11 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                let on_hand: f64 = p.on_hand.parse().unwrap_or(0.0);
+                let on_hand = parse_decimal(&p.on_hand).unwrap_or_default();
                 let stock_ok = match self.inv_stock_filter {
-                    1 => on_hand > 0.0,
-                    2 => on_hand == 0.0,
-                    3 => on_hand < 0.0,
+                    1 => on_hand > rust_decimal::Decimal::ZERO,
+                    2 => on_hand == rust_decimal::Decimal::ZERO,
+                    3 => on_hand < rust_decimal::Decimal::ZERO,
                     4 => p.upc.trim().is_empty(),
                     5 => p.cost_cents == 0,
                     _ => true,
@@ -2052,7 +2233,8 @@ fn main() -> eframe::Result {
             | "--demo-labels"
             | "--demo-misc"
             | "--demo-discount"
-            | "--demo-map"
+            | "--demo-uom"
+            | "--demo-menu"
             | "--demo-edi" => {}
             "--settings-tab" => {
                 i += 1; // value read by App::new

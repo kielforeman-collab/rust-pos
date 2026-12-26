@@ -135,6 +135,11 @@ pub struct PricedLine {
     pub description: String,
     pub qty: Decimal,
     pub uom: String,
+    /// Slice 27: base units this line moves (qty * factor,
+    /// exact; signed on returns). Stock/eco/spiff use this.
+    pub base_qty: Decimal,
+    /// Conversion factor of the sold UOM to base (1 = base).
+    pub to_base_factor: Decimal,
     pub unit_price: Money,
     pub unit_cost: Money,
     pub line_total: Money,
@@ -331,6 +336,75 @@ fn promotion_candidate(promo: &rp_db::Promotion, list_price: Money) -> Money {
     list_price
 }
 
+/// Slice 27: resolve a sale line's UOM to (factor, alternate
+/// list price). Base/blank code is factor 1 with no alternate
+/// list. Any other code needs a sellable `product_uoms` row for
+/// this org's product; unknown or non-sellable is refused with
+/// the SKU/UOM/base named. A product that cannot be loaded
+/// keeps the legacy base behaviour only for a blank/base code —
+/// an alternate code without a product row cannot be verified
+/// and is refused.
+pub async fn resolve_line_uom(
+    pool: &AnyPool,
+    ctx: &PricingContext,
+    line: &SaleLineInput,
+    product: Option<&Product>,
+) -> Result<(Decimal, Option<Decimal>), EdgeError> {
+    let code = line.uom.trim();
+    let base = product.map(|p| p.base_uom.trim()).unwrap_or("");
+    if code.is_empty() || (!base.is_empty() && code.eq_ignore_ascii_case(base)) {
+        return Ok((Decimal::ONE, None));
+    }
+    let Some(product) = product else {
+        return Err(EdgeError::InvalidInput(format!(
+            "unknown UOM '{code}' for {}: product not found, cannot verify conversion",
+            line.sku
+        )));
+    };
+    let row = rp_db::get_product_uom(pool, ctx.org_id, line.product_id, code, true)
+        .await
+        .map_err(EdgeError::from)?;
+    let Some(row) = row else {
+        return Err(EdgeError::InvalidInput(format!(
+            "unknown or non-sellable UOM '{code}' for {} (base UOM '{}');              add it in Inventory > Alternate Units Of Measure first",
+            line.sku, product.base_uom
+        )));
+    };
+    let list =
+        rp_domain::uom::alt_list_price(product.list_price, row.to_base_factor, row.list_price)
+            .map_err(|e| EdgeError::InvalidInput(e.to_string()))?;
+    Ok((row.to_base_factor, Some(list)))
+}
+
+/// Slice 27: factor for a STORED transaction line's UOM
+/// (returns restock, layaway payoff, BOPIS pickup). Base code
+/// is 1; an alternate code resolves through any product_uoms
+/// row (sellable or not — it was sellable when sold). A
+/// missing row for a non-base code is an honest error: the
+/// exact base quantity cannot be reconstructed, never guess.
+pub async fn stored_line_factor(
+    pool: &AnyPool,
+    org_id: Uuid,
+    product_id: Uuid,
+    uom_code: &str,
+) -> Result<Decimal, EdgeError> {
+    let code = uom_code.trim();
+    if code.is_empty() {
+        return Ok(Decimal::ONE);
+    }
+    if let Ok(product) = rp_db::get_product(pool, product_id).await
+        && code.eq_ignore_ascii_case(product.base_uom.trim())
+    {
+        return Ok(Decimal::ONE);
+    }
+    match rp_db::get_product_uom(pool, org_id, product_id, code, false).await? {
+        Some(row) => Ok(row.to_base_factor),
+        None => Err(EdgeError::InvalidInput(format!(
+            "cannot convert UOM '{code}' for product {product_id}:              alternate-UOM row missing (deleted?) — restock quantity unknown"
+        ))),
+    }
+}
+
 /// Price lines with matrix pricing, tax and eco fees. (Returns do
 /// not use this function: they reuse the original unit price and call
 /// [`tax_and_eco_for`] directly.) `price_level_id` is the effective
@@ -362,10 +436,33 @@ pub async fn price_lines(
 
     for line in lines {
         let qty = line.qty;
-        // Matrix pricing: list price is the line's entered price, so
-        // evaluate_price falls back to it when no rule matches.
+        // Slice 27 alternate UOM resolution, server-authoritative:
+        // blank/base code = factor 1; otherwise a sellable
+        // product_uoms row must exist or the line is refused
+        // (never guess a conversion). The alternate list price
+        // (override, else base list * factor, scale 4) replaces
+        // the entered price as the matrix/promo/card candidate
+        // base — except an explicit manual price (final) or a
+        // folded manual-discount price, which the clerk entered.
+        let product: Option<Product> = rp_db::get_product(pool, line.product_id).await.ok();
+        let (to_base_factor, alt_list) =
+            resolve_line_uom(pool, ctx, line, product.as_ref()).await?;
+        let base_qty = rp_domain::uom::base_qty(qty, to_base_factor)
+            .map_err(|e| EdgeError::InvalidInput(e.to_string()))?;
+        let entered_list = match alt_list {
+            Some(list)
+                if line.manual_unit_price.is_none()
+                    && !line.manual_discount_pct.is_some_and(|p| p > Decimal::ZERO) =>
+            {
+                Money::new(list, currency)
+            }
+            _ => line.unit_price,
+        };
+        // Matrix pricing: list price is the entered (or alternate
+        // derived) price, so evaluate_price falls back to it when
+        // no rule matches.
         let input = PricingInput {
-            list_price: line.unit_price,
+            list_price: entered_list,
             cost: line.unit_cost,
             qty: line.qty,
             customer_id,
@@ -381,10 +478,9 @@ pub async fn price_lines(
         let outcome = evaluate_price(&ctx.rules, &input);
         // Promotional pricing: lowest matching candidate wins, and
         // only when it beats the matrix/level price — a promo never
-        // raises a price. The product load is shared with the
-        // tax/eco computation below (category for promo matching,
-        // eco category + volume for the fee).
-        let product: Option<Product> = rp_db::get_product(pool, line.product_id).await.ok();
+        // raises a price. The product load above is shared with
+        // the tax/eco computation below (category for promo
+        // matching, eco category + volume for the fee).
         let category = product.as_ref().and_then(|p| p.category.as_deref());
         let mut unit_price = outcome.unit_price;
         let mut promotion_id = None;
@@ -393,7 +489,7 @@ pub async fn price_lines(
             if !promotion_matches(promo, line.product_id, category) {
                 continue;
             }
-            let candidate = promotion_candidate(promo, line.unit_price);
+            let candidate = promotion_candidate(promo, entered_list);
             if candidate.amount() < unit_price.amount() {
                 unit_price = candidate;
                 promotion_id = Some(promo.id);
@@ -407,9 +503,8 @@ pub async fn price_lines(
         // the line and the card unapplied.
         let mut discount_card_applied = false;
         if let Some(card) = discount_card {
-            let candidate = line
-                .unit_price
-                .mul_decimal(Decimal::ONE - card.discount_pct / Decimal::from(100));
+            let candidate =
+                entered_list.mul_decimal(Decimal::ONE - card.discount_pct / Decimal::from(100));
             if candidate.amount() < unit_price.amount() {
                 unit_price = candidate;
                 promotion_id = None;
@@ -434,8 +529,13 @@ pub async fn price_lines(
             discount_card_applied = false;
         }
         let line_total = unit_price.mul_decimal(qty);
-        let (tax_amount, eco_fee) =
-            tax_and_eco_with_product(ctx, product.as_ref(), line_total, qty, tax_exemption.exempt)?;
+        let (tax_amount, eco_fee) = tax_and_eco_with_product(
+            ctx,
+            product.as_ref(),
+            line_total,
+            base_qty,
+            tax_exemption.exempt,
+        )?;
 
         subtotal = subtotal.checked_add(line_total)?;
         tax_total = tax_total.checked_add(tax_amount)?;
@@ -446,6 +546,8 @@ pub async fn price_lines(
             description: line.description.clone(),
             qty,
             uom: line.uom.clone(),
+            base_qty,
+            to_base_factor,
             unit_price,
             unit_cost: line.unit_cost,
             line_total,

@@ -25,6 +25,10 @@ pub(crate) struct DraftLine {
     pub(crate) disc_pct_x100: Option<i64>,
     #[serde(default)]
     pub(crate) disc_reason: Option<String>,
+    /// Slice 27 selected alternate UOM code (`None` = base).
+    /// Serde-default so pre-slice27 drafts load unchanged.
+    #[serde(default)]
+    pub(crate) uom: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -39,6 +43,11 @@ pub(crate) struct DraftTicket {
     pub(crate) po_number: String,
     pub(crate) tender_kind: usize,
     pub(crate) cash_text: String,
+    /// Slice 27 second parallel tender column.
+    #[serde(default)]
+    pub(crate) tender2_kind: usize,
+    #[serde(default)]
+    pub(crate) tender2_text: String,
     /// Slice 20: salesperson pick + order type survive a crash.
     #[serde(default)]
     pub(crate) salesperson_id: Option<String>,
@@ -380,6 +389,7 @@ mod tests {
                     disc_unit_cents: Some(10_999),
                     disc_pct_x100: Some(1_250),
                     disc_reason: Some("contract pricing 12.50%".into()),
+                    uom: Some("case".into()),
                 },
                 DraftLine {
                     product_id: "misc-custom".into(),
@@ -391,6 +401,7 @@ mod tests {
                     disc_unit_cents: Some(4_000),
                     disc_pct_x100: Some(0),
                     disc_reason: Some("loyalty adjustment".into()),
+                    uom: None,
                 },
             ],
             customer_id: Some("cust-42".into()),
@@ -400,6 +411,8 @@ mod tests {
             po_number: "PO-9912".into(),
             tender_kind: 6,
             cash_text: "33.29".into(),
+            tender2_kind: 1,
+            tender2_text: String::new(),
             salesperson_id: Some("rep-17".into()),
             order_type: 4,
             job_id: Some("job-881".into()),
