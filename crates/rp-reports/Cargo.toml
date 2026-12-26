@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Daily usage, low-stock, KPI dashboards, eco-fee remittance and file-based scheduled-email outbox computed from rp-db data (Phases 2-6; spec §7)"
 
+[features]
+default = ["pdf"]
+pdf = []
+
 [dependencies]
 chrono = { workspace = true }
 chrono-tz = { workspace = true }

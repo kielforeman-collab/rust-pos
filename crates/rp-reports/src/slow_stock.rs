@@ -177,13 +177,7 @@ impl SlowStockReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
+use crate::csv::csv_field;
 
 /// The slow-stock section as CSV (the actionable list: SKU, name,
 /// on hand, value, last sale, days unsold, status, 12-month

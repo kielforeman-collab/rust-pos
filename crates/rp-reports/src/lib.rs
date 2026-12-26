@@ -68,6 +68,7 @@
 //! min/max table lands in Phase 3.
 
 pub mod credit_hold;
+pub mod csv;
 pub mod daily;
 pub mod dashboard;
 pub mod eco;
@@ -77,6 +78,8 @@ pub mod inventory_valuation;
 pub mod kpi;
 pub mod low_stock;
 pub mod outbox;
+#[cfg(feature = "pdf")]
+pub mod pdf;
 pub mod price_exceptions;
 pub mod sales_reports;
 pub mod same_store;
@@ -85,6 +88,7 @@ pub mod standard;
 pub mod statement;
 pub mod tax_exempt_expiry;
 pub mod tax_remittance;
+pub mod tz;
 pub mod voided_duplicates;
 
 pub use credit_hold::{
@@ -108,13 +112,18 @@ pub use inventory_valuation::{
 };
 pub use kpi::{
     AdHocInquiry, FormulaColorUsage, FormulaUsage, InquiryRow, KpiDashboard, KpiInventory,
-    KpiMargin, KpiSales, kpi_dashboard, render_kpi_dashboard_pdf, render_kpi_dashboard_typst,
-    run_inquiry,
+    KpiMargin, KpiSales, kpi_dashboard, run_inquiry,
 };
 pub use low_stock::{LowStockProduct, LowStockReport, ProductThreshold, low_stock_report};
 pub use outbox::{
     EmailDelivery, deliver_to_outbox, file_sha256, read_outbox_manifest, update_outbox_delivery,
 };
+#[cfg(feature = "pdf")]
+pub use pdf::{
+    frozen_statement_pdf, render_statement_pdf, render_statement_typst, resolve_typst_binary,
+};
+#[cfg(feature = "pdf")]
+pub use pdf::{render_kpi_dashboard_pdf, render_kpi_dashboard_typst};
 pub use price_exceptions::{
     PriceExceptionReport, PriceExceptionRow, PriceExceptionSummary, price_exception_report,
     render_price_exceptions_csv,
@@ -141,9 +150,9 @@ pub use standard::{
     store_timezone,
 };
 pub use statement::{
-    StatementHeader, build_statements, format_money, frozen_statement, frozen_statement_pdf,
-    header_for, parse_statement_period, period_label, persist_statement, render_statement_pdf,
-    render_statement_typst, resolve_typst_binary, statement_pdf_sha256, to_statement_row,
+    StatementHeader, build_statements, format_money, frozen_statement, header_for,
+    parse_statement_period, period_label, persist_statement, statement_pdf_sha256,
+    to_statement_row,
 };
 pub use tax_exempt_expiry::{
     DEFAULT_EXPIRY_WARNING_DAYS, TaxExemptExpiryReport, TaxExemptExpiryRow,

@@ -204,13 +204,7 @@ impl DuplicateInvoicesReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
+use crate::csv::csv_field;
 
 /// The voided list as CSV: doc, type, customer, totals, and the
 /// audit-trail void time / actor / approver.

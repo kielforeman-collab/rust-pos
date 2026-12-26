@@ -211,13 +211,7 @@ pub async fn eco_remittance_report(
 /// (no quoting needed: codes and categories contain no commas in
 /// the seeded data, and the writer quotes any field that does).
 pub fn render_eco_csv(report: &EcoRemittanceReport) -> String {
-    fn field(value: &str) -> String {
-        if value.contains(',') || value.contains('"') || value.contains('\n') {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value.to_string()
-        }
-    }
+    let field = crate::csv::csv_field;
     let mut out = String::from(
         "country_code,region_code,store_code,eco_fee_category,transaction_count,line_count,units,eco_fee_total\n",
     );
