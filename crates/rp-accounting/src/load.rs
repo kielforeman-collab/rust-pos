@@ -137,7 +137,20 @@ pub async fn load_daily_sales_aggregates(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<DailySalesAggregate>, AccountingError> {
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let transactions = rp_db::list_transactions_for_store_range(
+        pool,
+        store_id,
+        start
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc(),
+        end.succ_opt()
+            .unwrap_or(end)
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc(),
+    )
+    .await?;
     let in_range: Vec<_> = transactions
         .into_iter()
         .filter(|tx| {
@@ -169,7 +182,25 @@ pub async fn load_ar_payments(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<ArLedgerEntry>, AccountingError> {
-    let entries = load_ar_entries_for_store(pool, store_id).await?;
+    let entries = rp_db::list_ar_entries_for_store_range(
+        pool,
+        store_id,
+        Some(
+            start
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight exists")
+                .and_utc(),
+        ),
+        Some(
+            end.succ_opt()
+                .unwrap_or(end)
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight exists")
+                .and_utc(),
+        ),
+        Some("payment"),
+    )
+    .await?;
     Ok(entries
         .into_iter()
         .filter(|entry| {
@@ -189,7 +220,25 @@ pub async fn load_cogs_entries(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<InventoryLedgerEntry>, AccountingError> {
-    let entries = load_inventory_entries_for_store(pool, store_id).await?;
+    let entries = rp_db::list_inventory_entries_for_store_range(
+        pool,
+        store_id,
+        Some(
+            start
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight exists")
+                .and_utc(),
+        ),
+        Some(
+            end.succ_opt()
+                .unwrap_or(end)
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight exists")
+                .and_utc(),
+        ),
+        &["sale", "return"],
+    )
+    .await?;
     Ok(entries
         .into_iter()
         .filter(|entry| {

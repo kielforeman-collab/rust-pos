@@ -15,7 +15,9 @@
 
 use std::str::FromStr;
 
-use chrono::Utc;
+use std::collections::HashMap;
+
+use chrono::{NaiveDate, Utc};
 use rp_db_core::AnyPool;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -132,10 +134,17 @@ impl McpServer {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in &rows {
-            out.push(product_json(row, self.on_hand(&text(row, "id")).await?));
-        }
+        let ids: Vec<String> = rows.iter().map(|row| text(row, "id")).collect();
+        let on_hand = self.on_hand_map(&ids).await?;
+        let out: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                product_json(
+                    row,
+                    on_hand.get(&text(row, "id")).copied().unwrap_or_default(),
+                )
+            })
+            .collect();
         Ok(json!({ "products": out }))
     }
 
@@ -152,7 +161,11 @@ impl McpServer {
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("product not found: {key}"))?;
-        let mut value = product_json(&row, self.on_hand(&text(&row, "id")).await?);
+        let on_hand = self.on_hand_map(&[text(&row, "id")]).await?;
+        let mut value = product_json(
+            &row,
+            on_hand.get(&text(&row, "id")).copied().unwrap_or_default(),
+        );
         value["standard_cost"] = json!(text(&row, "standard_cost"));
         value["sheen"] = opt_text(&row, "sheen");
         value["paint_base_code"] = opt_text(&row, "paint_base_code");
@@ -239,14 +252,26 @@ impl McpServer {
     async fn sales_summary(&self, args: &Value) -> Result<Value, String> {
         let date =
             str_arg(args, "date").unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        let day = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+            .map_err(|_| format!("date must be YYYY-MM-DD: {date}"))?;
+        // Index-friendly [day, next day) range on the stored
+        // RFC 3339 text instead of substr(...) = $3, which
+        // forced a full scan (audit P4). The completed_at /
+        // created_at split keeps the COALESCE semantics:
+        // completed rows bucket by completion, the rest by
+        // creation.
+        let from = format!("{day}T00:00:00");
+        let to = format!("{}T00:00:00", day.succ_opt().ok_or("date out of range")?);
         let rows = sqlx::query(
             "SELECT doc_type, grand_total, tax_total FROM transactions \
              WHERE org_id = $1 AND store_id = $2 AND status = 'completed' \
-             AND substr(COALESCE(completed_at, created_at), 1, 10) = $3",
+             AND ((completed_at >= $3 AND completed_at < $4) \
+                  OR (completed_at IS NULL AND created_at >= $3 AND created_at < $4))",
         )
         .bind(self.org_id.to_string())
         .bind(self.store_id.to_string())
-        .bind(&date)
+        .bind(&from)
+        .bind(&to)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -289,9 +314,14 @@ impl McpServer {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
+        let ids: Vec<String> = rows.iter().map(|row| text(row, "product_id")).collect();
+        let on_hand_by_product = self.on_hand_map(&ids).await?;
         let mut out = Vec::new();
         for row in &rows {
-            let on_hand = self.on_hand(&text(row, "product_id")).await?;
+            let on_hand = on_hand_by_product
+                .get(&text(row, "product_id"))
+                .copied()
+                .unwrap_or_default();
             let min_qty = dec(&text(row, "min_qty"));
             if on_hand <= min_qty {
                 out.push(json!({
@@ -345,17 +375,37 @@ impl McpServer {
         }))
     }
 
-    async fn on_hand(&self, product_id: &str) -> Result<Decimal, String> {
-        let rows = sqlx::query(
-            "SELECT delta_on_hand FROM inventory_ledger \
-             WHERE store_id = $1 AND product_id = $2",
-        )
-        .bind(self.store_id.to_string())
-        .bind(product_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(rows.iter().map(|r| dec(&text(r, "delta_on_hand"))).sum())
+    /// On-hand for a batch of products in one ledger query
+    /// per 500 ids, summed exactly in Rust (decimals are
+    /// TEXT) — instead of one full per-product ledger scan
+    /// per product (audit P4 N+1). Products with no ledger
+    /// rows are absent; callers read them as zero.
+    async fn on_hand_map(
+        &self,
+        product_ids: &[String],
+    ) -> Result<HashMap<String, Decimal>, String> {
+        let mut on_hand: HashMap<String, Decimal> = HashMap::new();
+        for chunk in product_ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|i| format!("${}", i + 2)).collect();
+            let sql = format!(
+                "SELECT product_id, delta_on_hand FROM inventory_ledger \
+                 WHERE store_id = $1 AND product_id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut query = sqlx::query(&sql).bind(self.store_id.to_string());
+            for product_id in chunk {
+                query = query.bind(product_id);
+            }
+            for row in query.fetch_all(&self.pool).await.map_err(db_err)? {
+                *on_hand.entry(text(&row, "product_id")).or_default() +=
+                    dec(&text(&row, "delta_on_hand"));
+            }
+        }
+        Ok(on_hand)
     }
 }
 
@@ -732,6 +782,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn sales_summary_range_excludes_neighbour_days() {
+        let (server, ..) = seeded().await;
+        // Neighbour-day completed sales and a same-day sale
+        // with no completed_at (buckets by created_at).
+        for (doc, total, completed, created) in [
+            (
+                "TX-PREV",
+                "10.00",
+                Some("2026-12-23T23:59:59Z"),
+                "2026-12-23T23:59:59Z",
+            ),
+            (
+                "TX-NEXT",
+                "20.00",
+                Some("2026-12-25T00:00:00Z"),
+                "2026-12-25T00:00:00Z",
+            ),
+            ("TX-NULL", "5.00", None, "2026-12-24T12:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO transactions (id, org_id, store_id, doc_number, doc_type, status, \
+                 subtotal, tax_total, grand_total, completed_at, created_at) VALUES \
+                 ($1,$2,$3,$4,'sale','completed',$5,'0',$5,$6,$7)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(server.org_id.to_string())
+            .bind(server.store_id.to_string())
+            .bind(doc)
+            .bind(total)
+            .bind(completed)
+            .bind(created)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        let v = server
+            .call_tool("sales_summary", &json!({ "date": "2026-12-24" }))
+            .await
+            .unwrap();
+        // Seeded TX-1 (112.00) + TX-NULL (5.00); neighbours out.
+        assert_eq!(v["sale_count"], 2);
+        assert_eq!(v["net_sales"], "117.00");
+        assert!(
+            server
+                .call_tool("sales_summary", &json!({ "date": "24/12/2026" }))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

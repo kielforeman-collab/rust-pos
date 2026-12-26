@@ -863,7 +863,31 @@ impl Edge {
         let today = rp_reports::local_today(tz);
         let date = today.to_string();
         let currency = self.currency();
-        let transactions = rp_db::list_transactions_for_store(self.pool(), store_id).await?;
+        let (window_from, window_to) = rp_reports::local_date_range_utc(today, today, tz);
+        let mut transactions = rp_db::list_transactions_for_store_filtered(
+            self.pool(),
+            store_id,
+            &rp_db::TransactionFilter {
+                created_from: Some(window_from),
+                created_to: Some(window_to),
+                status: Some("completed"),
+                doc_types: &["sale"],
+                ..Default::default()
+            },
+        )
+        .await?;
+        transactions.extend(
+            rp_db::list_transactions_for_store_filtered(
+                self.pool(),
+                store_id,
+                &rp_db::TransactionFilter {
+                    status: Some("open"),
+                    doc_types: &["quote", "order"],
+                    ..Default::default()
+                },
+            )
+            .await?,
+        );
         let mut sales_today = Decimal::ZERO;
         let mut sales_today_count = 0i64;
         let mut open_quotes = 0i64;

@@ -120,10 +120,13 @@ pub use outbox::{
 };
 #[cfg(feature = "pdf")]
 pub use pdf::{
-    frozen_statement_pdf, render_statement_pdf, render_statement_typst, resolve_typst_binary,
+    frozen_statement_pdf, render_statement_pdf, render_statement_pdf_async, render_statement_typst,
+    resolve_typst_binary,
 };
 #[cfg(feature = "pdf")]
-pub use pdf::{render_kpi_dashboard_pdf, render_kpi_dashboard_typst};
+pub use pdf::{
+    render_kpi_dashboard_pdf, render_kpi_dashboard_pdf_async, render_kpi_dashboard_typst,
+};
 pub use price_exceptions::{
     PriceExceptionReport, PriceExceptionRow, PriceExceptionSummary, price_exception_report,
     render_price_exceptions_csv,
@@ -144,10 +147,10 @@ pub use standard::{
     AGE_BUCKETS, AgeBucketRow, GrossMarginReport, OpenDocumentRow, OpenDocumentsAgingReport,
     ReturnsByReasonReport, ReturnsByReasonRow, SalesBreakdownReport, SalesBreakdownRow,
     SalesDimension, ShrinkageReport, ShrinkageRow, csv_field, gross_margin_report, local_date,
-    local_hour, local_today, open_documents_aging_report, parse_timezone, render_gross_margin_csv,
-    render_open_documents_csv, render_returns_by_reason_csv, render_sales_breakdown_csv,
-    render_shrinkage_csv, returns_by_reason_report, sales_breakdown_report, shrinkage_report,
-    store_timezone,
+    local_date_range_utc, local_hour, local_today, open_documents_aging_report, parse_timezone,
+    render_gross_margin_csv, render_open_documents_csv, render_returns_by_reason_csv,
+    render_sales_breakdown_csv, render_shrinkage_csv, returns_by_reason_report,
+    sales_breakdown_report, shrinkage_report, store_timezone, utc_date_range,
 };
 pub use statement::{
     StatementHeader, build_statements, format_money, frozen_statement, header_for,

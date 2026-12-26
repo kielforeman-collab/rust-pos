@@ -264,6 +264,7 @@ impl eframe::App for App {
             );
         }
         self.frames += 1;
+        self.poll_bg_status(&ctx);
         if self.screenshot_out.is_some() {
             ctx.request_repaint();
             if self.frames == 12 {

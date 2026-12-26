@@ -59,7 +59,10 @@ mod shrinkage;
 mod tests;
 
 pub use crate::csv::csv_field;
-pub use crate::tz::{local_date, local_hour, local_today, parse_timezone, store_timezone};
+pub use crate::tz::{
+    local_date, local_date_range_utc, local_hour, local_today, parse_timezone, store_timezone,
+    utc_date_range,
+};
 pub use open_documents::*;
 pub use returns_by_reason::*;
 pub use sales_breakdown::*;

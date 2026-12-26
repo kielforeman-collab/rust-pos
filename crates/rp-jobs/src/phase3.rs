@@ -82,11 +82,12 @@ pub fn register_phase3_jobs(runner: &JobRunner) {
                         &store.name,
                         statement.period_end,
                     );
-                    let pdf = rp_reports::render_statement_pdf(
-                        statement,
-                        &header,
-                        ctx.typst_bin.as_deref(),
+                    let pdf = rp_reports::render_statement_pdf_async(
+                        statement.clone(),
+                        header.clone(),
+                        ctx.typst_bin.clone(),
                     )
+                    .await
                     .map_err(JobError::Report)?;
                     total_due += statement.closing_balance.amount();
                     rendered.push(json!({

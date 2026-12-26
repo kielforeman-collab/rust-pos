@@ -66,23 +66,14 @@ fn contains_needle(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(needle)
 }
 
-fn metadata_contains(meta: &serde_json::Value, needle: &str) -> bool {
-    match meta {
-        serde_json::Value::String(s) => contains_needle(s, needle),
-        serde_json::Value::Object(map) => map.values().any(|v| metadata_contains(v, needle)),
-        serde_json::Value::Array(arr) => arr.iter().any(|v| metadata_contains(v, needle)),
-        _ => false,
-    }
-}
-
 impl Edge {
     /// Search products for the counter: exact `sku`, exact
     /// `barcode` (matches `product_barcodes`, `products.upc`, or
     /// falls back to `products.sku`), or a case-insensitive
     /// substring over sku/name/upc/category/line/color/source
     /// metadata for `q`. At most `limit` rows (default 50, hard
-    /// cap 50), ordered by SKU. `on_hand` comes from the inventory
-    /// balances at this store.
+    /// cap 50), ordered by SKU. `on_hand` is fetched only for
+    /// the matched products (audit P1).
     pub async fn search_products(
         &self,
         q: Option<&str>,
@@ -99,53 +90,27 @@ impl Edge {
                     .await?,
             ]
         } else {
-            let all = rp_db::list_products_for_org(self.pool(), self.config().org_id).await?;
-            match q.filter(|s| !s.trim().is_empty()) {
-                Some(q) => {
-                    let needle = q.trim().to_lowercase();
-                    all.into_iter()
-                        .filter(|p| {
-                            contains_needle(&p.sku, &needle)
-                                || contains_needle(&p.name, &needle)
-                                || p.upc
-                                    .as_deref()
-                                    .is_some_and(|v| contains_needle(v, &needle))
-                                || p.category
-                                    .as_deref()
-                                    .is_some_and(|v| contains_needle(v, &needle))
-                                || p.line_code
-                                    .as_deref()
-                                    .is_some_and(|v| contains_needle(v, &needle))
-                                || p.color_name
-                                    .as_deref()
-                                    .is_some_and(|v| contains_needle(v, &needle))
-                                || p.source_metadata
-                                    .as_ref()
-                                    .is_some_and(|m| metadata_contains(m, &needle))
-                        })
-                        .collect()
-                }
-                None => all,
-            }
+            rp_db::search_products_for_org(self.pool(), self.config().org_id, q, limit as i64)
+                .await?
         };
         // Merged-away products never surface at the counter
         // (Wave 9 #12); their barcodes now resolve to the
-        // survivor, so a scan still finds the right row.
-        let merged = rp_merge::list_merged_product_ids(self.pool(), self.config().org_id).await?;
+        // survivor, so a scan still finds the right row. The
+        // `q` path already excludes them in SQL; this covers
+        // the exact sku/barcode paths.
         let products: Vec<Product> = products
             .into_iter()
-            .filter(|p| !merged.contains(&p.id))
+            .filter(|p| p.merged_into.is_none())
             .collect();
-        let balances =
-            rp_db::inventory_balances(self.pool(), self.config().org_id, self.config().store_id)
-                .await?;
-        let on_hand: HashMap<Uuid, Decimal> = balances
-            .into_iter()
-            .map(|b| (b.product_id, b.on_hand))
-            .collect();
+        let product_ids: Vec<Uuid> = products.iter().map(|p| p.id).collect();
+        let on_hand: HashMap<Uuid, Decimal> = rp_db::inventory_on_hand_for_products(
+            self.pool(),
+            self.config().store_id,
+            &product_ids,
+        )
+        .await?;
         Ok(products
             .into_iter()
-            .take(limit)
             .map(|p| ProductSearchResult {
                 on_hand: on_hand.get(&p.id).copied().unwrap_or(Decimal::ZERO),
                 product_id: p.id,
