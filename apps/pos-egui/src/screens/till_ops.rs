@@ -297,6 +297,7 @@ impl App {
                                 note: Some(format!("Return of {doc}")),
                                 misc: None,
                                 disc: None,
+                                uom: None,
                             });
                         }
                     }
@@ -459,8 +460,7 @@ impl App {
                 self.deposit_open = false;
                 self.deposit_text.clear();
                 self.cart.clear();
-                self.split_on = false;
-                self.split_rows.clear();
+                self.tender2_text.clear();
                 self.override_approved = None;
                 self.override_approver_id = None;
                 self.preview = None;
@@ -608,22 +608,27 @@ impl App {
         if self.below_cost_blocked() {
             return false;
         }
-        // Slice 10 split tender: validate before anything posts.
-        if self.split_on {
-            let rows: Vec<(usize, i64)> = self
-                .split_rows
-                .iter()
-                .map(|r| (r.kind, parse_cents(&r.amount_text)))
-                .collect();
-            if let Err(e) = split_tender_check(&rows, total) {
+        // Slice 27 two-column tender: validate before anything
+        // posts (exact cents; cash may overpay, non-cash may
+        // not exceed the total — edge enforces too).
+        let resolved = match resolve_two_tenders(
+            self.tender_kind,
+            &self.cash_text,
+            self.tender2_kind,
+            &self.tender2_text,
+            total,
+        ) {
+            Ok((rows, _)) => rows,
+            Err(e) => {
                 self.status_msg = Some((true, e));
                 return false;
             }
-        }
-        // Slice 9 guardrails: require PO/job, credit hold (On Account).
-        // An On Account row inside a split counts as On Account. Slice 10:
-        // a verified manager override bypasses the block once.
-        let effective_kind = if self.split_on && self.split_rows.iter().any(|r| r.kind == 6) {
+        };
+        // Slice 9 guardrails: require PO/job, credit hold (On
+        // Account). An On Account column in either parallel
+        // tender counts as On Account. A verified manager
+        // override bypasses the block once.
+        let effective_kind = if resolved.iter().any(|(kind, _)| *kind == 6) {
             6
         } else {
             self.tender_kind
@@ -677,8 +682,7 @@ impl App {
                 self.cash_text.clear();
                 self.tender_open = false;
                 self.tender_focus_pending = false;
-                self.split_on = false;
-                self.split_rows.clear();
+                self.tender2_text.clear();
                 self.override_approved = None;
                 self.override_approver_id = None;
                 self.guardrail_blocked = None;
@@ -767,6 +771,7 @@ impl App {
                     note: Some("Miscellaneous".into()),
                     misc: Some((desc.clone(), cents)),
                     disc: None,
+                    uom: None,
                 });
                 self.selected_line = Some(self.cart.len() - 1);
                 self.misc_open = false;
@@ -782,17 +787,6 @@ impl App {
                 self.status_msg = Some((true, e));
             }
         }
-    }
-
-    /// Slice 20 F10 Map: open with the attached customer's job
-    /// site addresses loaded read-only. No customer = the dialog
-    /// still opens and says so plainly.
-    pub(crate) fn open_map(&mut self) {
-        self.map_job_rows = match self.till_customer.and_then(|i| self.customers.get(i)) {
-            Some(c) => load_customer_job_addresses(&self.view_db_path(), &c.id),
-            None => Vec::new(),
-        };
-        self.map_open = true;
     }
 
     /// Slice 17 post-sale CRM/colour-room note prompt.

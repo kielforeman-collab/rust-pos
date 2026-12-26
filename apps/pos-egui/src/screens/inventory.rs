@@ -282,6 +282,107 @@ impl App {
         }
     }
 
+    /// Slice 27: save (create/update) one alternate UOM via
+    /// the edge API. Exact decimal strings on the wire;
+    /// validation mirrors the edge (validate_alt_uom).
+    pub(crate) fn save_alt_uom(&mut self, di: usize) {
+        let pr = self.products[di].clone();
+        let (code, factor, list_price) = match validate_alt_uom(
+            &self.alt_uom_code,
+            &self.alt_uom_factor,
+            &self.alt_uom_price,
+            &pr.uom,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_msg = Some((true, e));
+                return;
+            }
+        };
+        let Some((base, tok)) = self.edge_auth("Saving alternate UOM") else {
+            return;
+        };
+        let body = serde_json::json!({
+            "uom_code": code,
+            "to_base_factor": factor,
+            "list_price": list_price,
+            "is_sellable": self.alt_uom_sellable,
+            "is_purchasable": self.alt_uom_purchasable,
+        });
+        match http_post(
+            &base,
+            &format!("/pos/inventory/products/{}/uoms", pr.id),
+            &body,
+            Some(&tok),
+        ) {
+            Ok((200 | 201, v)) => {
+                // Refresh this product's rows from the response
+                // list when present, else reload the catalog.
+                if let Some(rows) = v["uoms"].as_array() {
+                    self.products[di].alt_uoms = rows
+                        .iter()
+                        .filter_map(|r| {
+                            Some(AltUom {
+                                id: r["id"].as_str()?.to_string(),
+                                code: r["uom_code"].as_str()?.to_string(),
+                                factor: parse_decimal(r["to_base_factor"].as_str()?)?,
+                                list_price: r["list_price"].as_str().and_then(parse_decimal),
+                                sellable: r["is_sellable"].as_bool().unwrap_or(true),
+                                purchasable: r["is_purchasable"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect();
+                } else {
+                    self.reload_catalog();
+                }
+                self.alt_uom_code.clear();
+                self.alt_uom_factor.clear();
+                self.alt_uom_price.clear();
+                self.status_msg = Some((
+                    false,
+                    format!("Alternate UOM saved for {} (audited).", pr.sku),
+                ));
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
+    pub(crate) fn delete_alt_uom(&mut self, di: usize, uom_id: &str, code: &str) {
+        let pr = self.products[di].clone();
+        let Some((base, tok)) = self.edge_auth("Deleting alternate UOM") else {
+            return;
+        };
+        match http_post(
+            &base,
+            &format!("/pos/inventory/products/{}/uoms/{uom_id}/delete", pr.id),
+            &serde_json::json!({}),
+            Some(&tok),
+        ) {
+            Ok((200 | 201, _)) => {
+                self.products[di].alt_uoms.retain(|a| a.id != uom_id);
+                // Cart lines in the deleted UOM fall back to base.
+                for line in self.cart.iter_mut() {
+                    if line.product == di
+                        && line
+                            .uom
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(code))
+                    {
+                        line.uom = None;
+                        line.disc = None;
+                    }
+                }
+                self.status_msg = Some((
+                    false,
+                    format!("Alternate UOM '{code}' deleted for {} (audited).", pr.sku),
+                ));
+            }
+            Ok((st, v)) => self.status_msg = Some((true, edge_error(st, &v))),
+            Err(e) => self.status_msg = Some((true, e)),
+        }
+    }
+
     pub(crate) fn demo_inventory_rows(&mut self) {
         // Labelled DEMO tab rows for layout preview (seed DB).
         self.screen = Screen::Inventory;
@@ -751,12 +852,137 @@ impl App {
                                     .strong()
                                     .color(theme.accent),
                             );
+                            // Slice 27: real product_uoms rows.
+                            // Stock is kept in base units; an
+                            // alternate price is the override
+                            // or base list x factor (exact).
+                            let base_label = if pr.uom.is_empty() {
+                                "Each".to_string()
+                            } else {
+                                pr.uom.clone()
+                            };
                             ui.label(
-                                egui::RichText::new(
-                                    "Base UOM only — no alternate-UOM rows in the backend yet.",
-                                )
+                                egui::RichText::new(format!(
+                                    "Base {base_label} · list {} · on hand {} {base_label}",
+                                    money(pr.list_cents),
+                                    pr.on_hand
+                                ))
+                                .size(14.0)
                                 .color(theme.muted),
                             );
+                            let mut delete_uom: Option<(String, String)> = None;
+                            let mut edit_uom: Option<AltUom> = None;
+                            if pr.alt_uoms.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No alternate UOMs yet — add one below (e.g. case = 12).",
+                                    )
+                                    .size(14.0)
+                                    .color(theme.muted),
+                                );
+                            }
+                            for alt in &pr.alt_uoms {
+                                let price = alt_list_decimal(
+                                    pr.list_cents,
+                                    alt.factor,
+                                    alt.list_price,
+                                );
+                                let equiv = parse_decimal(&pr.on_hand)
+                                    .map(|oh| qty_str((oh / alt.factor).round_dp(4)))
+                                    .unwrap_or_else(|| "—".into());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} = {} {} · {} · on hand {} {}{}",
+                                            alt.code,
+                                            qty_str(alt.factor),
+                                            base_label,
+                                            money(decimal_cents(price)),
+                                            equiv,
+                                            alt.code,
+                                            if alt.list_price.is_some() {
+                                                " (set price)"
+                                            } else {
+                                                ""
+                                            }
+                                        ))
+                                        .size(14.5),
+                                    );
+                                    if ui.small_button("Edit").clicked() {
+                                        edit_uom = Some(alt.clone());
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        delete_uom =
+                                            Some((alt.id.clone(), alt.code.clone()));
+                                    }
+                                });
+                            }
+                            if let Some(alt) = edit_uom {
+                                self.alt_uom_code = alt.code.clone();
+                                self.alt_uom_factor = qty_str(alt.factor);
+                                self.alt_uom_price = alt
+                                    .list_price
+                                    .map(qty_str)
+                                    .unwrap_or_default();
+                                self.alt_uom_sellable = alt.sellable;
+                                self.alt_uom_purchasable = alt.purchasable;
+                            }
+                            if let Some((id, code)) = delete_uom {
+                                self.delete_alt_uom(di, &id, &code);
+                            }
+                            let can_edit = self.edge_base.is_some() && self.session.is_some();
+                            ui.horizontal(|ui| {
+                                ui.label("Code");
+                                ui.add_enabled(
+                                    can_edit,
+                                    egui::TextEdit::singleline(&mut self.alt_uom_code)
+                                        .desired_width(64.0)
+                                        .hint_text("case"),
+                                );
+                                ui.label("= ");
+                                ui.add_enabled(
+                                    can_edit,
+                                    egui::TextEdit::singleline(&mut self.alt_uom_factor)
+                                        .desired_width(56.0)
+                                        .hint_text("12"),
+                                );
+                                ui.label(format!("{base_label} · Price $"));
+                                ui.add_enabled(
+                                    can_edit,
+                                    egui::TextEdit::singleline(&mut self.alt_uom_price)
+                                        .desired_width(72.0)
+                                        .hint_text("derived"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    can_edit,
+                                    egui::Checkbox::new(&mut self.alt_uom_sellable, "Sellable"),
+                                );
+                                ui.add_enabled(
+                                    can_edit,
+                                    egui::Checkbox::new(
+                                        &mut self.alt_uom_purchasable,
+                                        "Purchasable",
+                                    ),
+                                );
+                                let save = egui::Button::new(
+                                    egui::RichText::new("Save UOM").color(theme.on_accent),
+                                )
+                                .fill(theme.success);
+                                if ui.add_enabled(can_edit, save).clicked() {
+                                    self.save_alt_uom(di);
+                                }
+                            });
+                            if !can_edit {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Editing needs COPY MODE/live + sign-in; rows above are read-only.",
+                                    )
+                                    .size(13.0)
+                                    .color(theme.muted),
+                                );
+                            }
                         });
                     });
                     ui.add_space(8.0);

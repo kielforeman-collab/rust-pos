@@ -16,7 +16,7 @@ use crate::payments::{
     PaymentProvider, PaymentRequest, PaymentResult, PaymentStatus, TenderKind, compute_surcharge,
     surcharge_rule_for,
 };
-use crate::pricing::{PricingContext, price_lines};
+use crate::pricing::{PricingContext, price_lines, stored_line_factor};
 use crate::types::{
     ConvertedQuote, ConvertedQuoteLine, LayawayPaymentResult, SaleInput, TenderInput,
 };
@@ -598,6 +598,22 @@ impl Edge {
                 tx.doc_number
             )));
         }
+        // Slice 27: resolve alternate-UOM factors BEFORE any
+        // card authorization — payoff posts stock in base
+        // units, and a missing UOM row must fail before money
+        // moves, not inside the persist transaction.
+        let mut line_base_qty: std::collections::HashMap<Uuid, Decimal> =
+            std::collections::HashMap::new();
+        for line in rp_db::list_transaction_lines(&self.pool, id).await? {
+            let factor = stored_line_factor(
+                &self.pool,
+                self.config.org_id,
+                line.product_id,
+                &line.uom_code,
+            )
+            .await?;
+            line_base_qty.insert(line.id, line.qty * factor);
+        }
         let surcharge = compute_surcharge(
             surcharge_rule_for(tender.kind, &self.surcharge_rules()),
             tendered,
@@ -718,6 +734,7 @@ impl Edge {
                 // both. reference_id (the layaway transaction)
                 // keeps the movement traceable to its document.
                 for line in rp_db::list_transaction_lines_exec(&mut *db_tx, id).await? {
+                    let base_qty = line_base_qty.get(&line.id).copied().unwrap_or(line.qty);
                     let delta_id = Uuid::now_v7();
                     let unit_cost = line.base_unit_cost + line.tint_unit_cost;
                     rp_db::insert_inventory_delta(
@@ -728,7 +745,7 @@ impl Edge {
                             store_id: self.config.store_id,
                             product_id: line.product_id,
                             lot_number: None,
-                            delta_on_hand: -line.qty,
+                            delta_on_hand: -base_qty,
                             delta_committed: Decimal::ZERO,
                             delta_on_order: Decimal::ZERO,
                             delta_in_transit: Decimal::ZERO,
@@ -747,7 +764,7 @@ impl Edge {
                             delta_id,
                             serde_json::json!({
                                 "product_id": line.product_id.to_string(),
-                                "delta_on_hand": (-line.qty).to_string(),
+                                "delta_on_hand": (-base_qty).to_string(),
                                 "delta_committed": "0",
                                 "delta_on_order": "0",
                                 "delta_in_transit": "0",

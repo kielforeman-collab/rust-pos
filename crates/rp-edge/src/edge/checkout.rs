@@ -225,9 +225,12 @@ impl Edge {
             if !manual {
                 continue;
             }
+            // Slice 27: stored standard cost is per BASE unit;
+            // scale by the line factor so it compares against
+            // the per-alternate-unit price like with like.
             let stored_cost = rp_db::get_product(&self.pool, line.product_id)
                 .await
-                .map(|product| product.standard_cost)
+                .map(|product| product.standard_cost * line.to_base_factor)
                 .unwrap_or(Decimal::ZERO);
             let cost = line.unit_cost.amount().max(stored_cost);
             if line.unit_price.amount() < cost {
@@ -744,7 +747,8 @@ impl Edge {
                 accrual_lines.push(AccrualLine {
                     line_id,
                     product_id: line.product_id,
-                    qty: line.qty,
+                    // Spiffs accrue per base unit sold.
+                    qty: line.base_qty,
                     line_total: line.line_total.amount(),
                     unit_cost: line.unit_cost.amount(),
                 });
@@ -757,11 +761,17 @@ impl Edge {
                         store_id: self.config.store_id,
                         product_id: line.product_id,
                         lot_number: None,
-                        delta_on_hand: -line.qty,
+                        delta_on_hand: -line.base_qty,
                         delta_committed: Decimal::ZERO,
                         delta_on_order: Decimal::ZERO,
                         delta_in_transit: Decimal::ZERO,
-                        unit_cost: line.unit_cost.amount(),
+                        // Ledger cost is per BASE unit: line cost
+                        // (per sold unit) / factor, scale 4.
+                        unit_cost: (line.unit_cost.amount() / line.to_base_factor)
+                            .round_dp_with_strategy(
+                                4,
+                                rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                            ),
                         reason_type: "sale".to_string(),
                         reference_id: tx_id,
                         created_at: now,
@@ -774,11 +784,12 @@ impl Edge {
                     delta_id,
                     serde_json::json!({
                         "product_id": line.product_id.to_string(),
-                        "delta_on_hand": (-line.qty).to_string(),
+                        "delta_on_hand": (-line.base_qty).to_string(),
                         "delta_committed": "0",
                         "delta_on_order": "0",
                         "delta_in_transit": "0",
-                        "unit_cost": line.unit_cost.amount().to_string(),
+                        "unit_cost": (line.unit_cost.amount() / line.to_base_factor)
+                            .round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero).to_string(),
                         "lot_number": null,
                         "reason_type": "sale",
                         "reference_id": tx_id.to_string(),

@@ -17,7 +17,6 @@ impl App {
             || self.crm_note_open
             || self.help_open
             || self.misc_open
-            || self.map_open
             || self.disc_open
             || self.tender_open
             || self.close_confirm
@@ -43,12 +42,48 @@ impl App {
         ui.add_space(8.0);
     }
 
-    /// Slice 24: Till header with the invoice number in the header
-    /// row. If a sale was completed this session show its real
-    /// doc number; otherwise a plain placeholder — never invent one.
-    pub(crate) fn till_header(&self, ui: &mut egui::Ui, title: &str) {
+    /// Slice 27 Till header: hamburger menu at the top
+    /// (the old visible F-key rail is gone; width reclaimed
+    /// for the Till), title, invoice number, customer.
+    /// Menu items carry their F-key shortcut labels and
+    /// honest disabled states; returns the picked action.
+    /// The menu button is Tab-focusable, Enter/Space opens,
+    /// Esc closes (egui popup), F-keys work directly too.
+    pub(crate) fn till_header_menu(&self, ui: &mut egui::Ui, title: &str) -> Option<&'static str> {
         let theme = self.theme;
+        let mut picked: Option<&'static str> = None;
         ui.horizontal(|ui| {
+            // Hamburger: three painter lines + "Menu" label.
+            let menu = ui.menu_button(
+                egui::RichText::new("\u{2630}  Menu").size(15.0).strong(),
+                |ui| {
+                    ui.set_min_width(260.0);
+                    for (fkey, label, action) in crate::screens::till::TILL_MENU_ACTIONS {
+                        let (enabled, why) = match action {
+                            "complete" | "hold" | "void" | "deposit" => {
+                                (!self.cart.is_empty(), "cart is empty")
+                            }
+                            "packing" | "invoice" | "email" => {
+                                (self.last_txn.is_some(), "no completed sale yet")
+                            }
+                            _ => (true, ""),
+                        };
+                        let text = if enabled {
+                            format!("{label}    F{fkey}")
+                        } else {
+                            format!("{label}    F{fkey} — {why}")
+                        };
+                        let item = egui::Button::new(egui::RichText::new(text).size(15.0))
+                            .min_size(egui::vec2(260.0, 32.0));
+                        if ui.add_enabled(enabled, item).clicked() {
+                            picked = Some(action);
+                            ui.close();
+                        }
+                    }
+                },
+            );
+            let _ = menu;
+            ui.add_space(6.0);
             ui.label(egui::RichText::new(title).heading().strong());
             ui.add_space(10.0);
             ui.label(egui::RichText::new("Till 1 · Order Entry").color(theme.muted));
@@ -74,6 +109,7 @@ impl App {
             });
         });
         ui.add_space(8.0);
+        picked
     }
 
     /// Start the embedded edge on the REAL store DB after an explicit

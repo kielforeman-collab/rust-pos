@@ -5,6 +5,22 @@
 //! full Sansin tuple; Gennex 32 / Sansin 48 shots per fl oz
 //! travel with the system and are never converted.
 
+/// Slice 27 alternate unit of measure for a product
+/// (`product_uoms` row): selling 1 `code` moves exactly
+/// `factor` base units out of stock. `list_price` is the
+/// optional explicit price per alternate unit (exact
+/// Decimal string); `None` derives base list x factor.
+/// Money/quantity math is Decimal — never binary float.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AltUom {
+    pub(crate) id: String,
+    pub(crate) code: String,
+    pub(crate) factor: rust_decimal::Decimal,
+    pub(crate) list_price: Option<rust_decimal::Decimal>,
+    pub(crate) sellable: bool,
+    pub(crate) purchasable: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Product {
     pub(crate) id: String,
@@ -34,6 +50,8 @@ pub(crate) struct Product {
     pub(crate) on_order: String,
     pub(crate) available: String,
     pub(crate) search_text: String,
+    /// Slice 27 alternate UOMs (empty = base UOM only).
+    pub(crate) alt_uoms: Vec<AltUom>,
 }
 
 /// One row of the unified colour index. Identity is (system, code),
@@ -117,7 +135,7 @@ pub(crate) struct Customer {
     pub(crate) require_job: bool,
     pub(crate) notes: String,
     pub(crate) search_text: String,
-    // Slice 20 F10 Map: saved ship-to (migration 0035 columns,
+    // Saved ship-to (migration 0035 columns,
     // loaded best-effort — an older DB without them leaves these
     // empty and the Map dialog says so, never invents).
     pub(crate) address2: String,
@@ -158,4 +176,8 @@ pub(crate) struct CartLine {
     pub(crate) misc: Option<(String, i64)>,
     /// Slice 21 manual discount/override on this line.
     pub(crate) disc: Option<LineDiscount>,
+    /// Slice 27 selected alternate UOM code; `None` sells in
+    /// the product's base UOM. Qty counts selected units;
+    /// stock moves qty x factor base units (edge-enforced).
+    pub(crate) uom: Option<String>,
 }

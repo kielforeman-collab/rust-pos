@@ -331,6 +331,13 @@ pub struct PricePreviewLine {
     pub product_id: Uuid,
     pub description: String,
     pub qty: Decimal,
+    /// Slice 27 sold UOM + exact base units (qty * factor).
+    #[serde(default)]
+    pub uom: String,
+    #[serde(default)]
+    pub base_qty: Decimal,
+    #[serde(default)]
+    pub to_base_factor: Decimal,
     pub unit_price: Money,
     pub line_total: Money,
     pub tax_amount: Money,

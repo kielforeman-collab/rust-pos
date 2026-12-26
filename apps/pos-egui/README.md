@@ -258,3 +258,36 @@ SMTP settings does not mark anything sent — the sent-log status
 is the truth. Strict validation and queued-honest wording follow
 the desktop Hy audit (opencode-slice26), adapted to Decimal
 strings. F1 help mentions both editors.
+
+Slice 27 (v0.29.0, draft slice — not merged): Kiel live
+corrections + alternate UOMs. Select Tender is a dropdown like
+Decor Express; split tender is two parallel payment columns
+side by side in the modal (e.g. Mastercard + Visa, mixed
+cash/credit), each column Amount Tendered above its Select
+Tender dropdown, Amount Owing on top, Complete Sale last, no
+tendered summary below; letter keys C/V/M/A/D/E/O act on the
+focused column, Tab/Enter flow, change/still-due exact cents,
+second column optional (blank = remainder/exact rules). F10
+Map is removed entirely (F9/F10 do nothing, labelled nowhere);
+the visible F-key rail is replaced by a hamburger Menu at the
+top of the Till with the same actions labelled by F shortcut
+(F1-F8/F11/F12 still work, Esc closes, disabled states honest),
+reclaiming the rail width. Till strip fields are Job Name and
+Customer PO (the customer's purchase-order number), wired
+through draft autosave, checkout, invoice print/email payload
+and the require-PO guardrail. Alternate UOMs are real backend
++ GUI: `product_uoms` conversion factor to base plus optional
+explicit list price (migration 0049, SQLite + Postgres),
+exact Decimal everywhere (no float): derived alternate list =
+base list x factor at scale 4 (round-half-away), stock/eco/
+spiff move in exact base units (qty x factor, unrounded),
+server-authoritative pricing (unknown/non-sellable UOM
+refused), org-scoped audited CRUD over
+`/pos/inventory/products/{id}/uoms`, item-record editor with
+base + alternate-equivalent stock, Till UM dropdown per line
+(keyboard friendly). Example: ea $10.00, case = 12, sell 2
+cases = $240.00, stock -24. 1100x700 Till Find/Discount
+clipping fixed: holds/returns bar wraps, grid columns compress
+to floors before Description shrinks, fonts unchanged.
+Tauri/mobile alternate-UOM parity is not in this slice (gap
+labelled in the PR); the edge API is ready for it.

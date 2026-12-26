@@ -18,7 +18,7 @@ use super::{Edge, money_add};
 use crate::error::EdgeError;
 use crate::hw::{ReceiptData, ReceiptLine};
 use crate::payments::{PaymentProvider, PaymentResult, PaymentStatus, TenderKind};
-use crate::pricing::{PricedLine, PricingContext, tax_and_eco_for};
+use crate::pricing::{PricedLine, PricingContext, stored_line_factor, tax_and_eco_for};
 use crate::types::{CompletedSale, ReturnLineInput};
 
 impl Edge {
@@ -211,6 +211,16 @@ impl Edge {
                 )));
             };
             let qty = -ret.qty;
+            // Slice 27: restock/eco in BASE units (return qty
+            // counts the original sold UOM, e.g. 1 case = +12).
+            let factor = stored_line_factor(
+                &self.pool,
+                self.config.org_id,
+                ret.product_id,
+                &orig_line.uom_code,
+            )
+            .await?;
+            let base_qty = qty * factor;
             let unit_price = Money::new(orig_line.unit_price, currency);
             let unit_cost = Money::new(orig_line.base_unit_cost, currency);
             let line_total = unit_price.mul_decimal(qty);
@@ -219,7 +229,7 @@ impl Edge {
                 &ctx,
                 ret.product_id,
                 line_total,
-                qty,
+                base_qty,
                 tax_exemption.exempt,
             )
             .await?;
@@ -232,6 +242,8 @@ impl Edge {
                 description: orig_line.description.clone(),
                 qty,
                 uom: orig_line.uom_code.clone(),
+                base_qty,
+                to_base_factor: factor,
                 unit_price,
                 unit_cost,
                 line_total,
@@ -403,11 +415,15 @@ impl Edge {
                     store_id: self.config.store_id,
                     product_id: line.product_id,
                     lot_number: None,
-                    delta_on_hand: -line.qty,
+                    delta_on_hand: -line.base_qty,
                     delta_committed: Decimal::ZERO,
                     delta_on_order: Decimal::ZERO,
                     delta_in_transit: Decimal::ZERO,
-                    unit_cost: line.unit_cost.amount(),
+                    unit_cost: (line.unit_cost.amount() / line.to_base_factor)
+                        .round_dp_with_strategy(
+                            4,
+                            rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                        ),
                     reason_type: "return".to_string(),
                     reference_id: tx_id,
                     created_at: now,
@@ -420,11 +436,12 @@ impl Edge {
                 delta_id,
                 serde_json::json!({
                     "product_id": line.product_id.to_string(),
-                    "delta_on_hand": (-line.qty).to_string(),
+                    "delta_on_hand": (-line.base_qty).to_string(),
                     "delta_committed": "0",
                     "delta_on_order": "0",
                     "delta_in_transit": "0",
-                    "unit_cost": line.unit_cost.amount().to_string(),
+                    "unit_cost": (line.unit_cost.amount() / line.to_base_factor)
+                            .round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero).to_string(),
                     "lot_number": null,
                     "reason_type": "return",
                     "reference_id": tx_id.to_string(),

@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 use crate::edge::Edge;
 use crate::error::EdgeError;
-use crate::pricing::{PricingContext, price_lines};
+use crate::pricing::{PricingContext, price_lines, stored_line_factor};
 use crate::types::SaleLineInput;
 
 /// A portal customer view: the customer row plus the open AR
@@ -589,17 +589,28 @@ impl Edge {
             return Err(EdgeError::from(PortalError::OrderAlreadyCompleted));
         }
         let lines = rp_db::list_transaction_lines(self.pool(), order_id).await?;
+        // Slice 27: stock checks/deltas in BASE units.
+        let mut line_base_qty: Vec<Decimal> = Vec::with_capacity(lines.len());
         for line in &lines {
+            let factor = stored_line_factor(
+                self.pool(),
+                self.config().org_id,
+                line.product_id,
+                &line.uom_code,
+            )
+            .await?;
+            let base_qty = line.qty * factor;
             let on_hand =
                 rp_db::inventory_on_hand(self.pool(), self.config().store_id, line.product_id)
                     .await?;
-            if on_hand < line.qty {
+            if on_hand < base_qty {
                 return Err(EdgeError::from(PortalError::InsufficientStock(
                     line.description.clone(),
-                    line.qty.to_string(),
+                    base_qty.to_string(),
                     on_hand.to_string(),
                 )));
             }
+            line_base_qty.push(base_qty);
         }
         let now = Utc::now();
         let mut db_tx = self.pool().begin().await.map_err(DbError::Sqlx)?;
@@ -613,7 +624,7 @@ impl Edge {
         .execute(&mut *db_tx)
         .await
         .map_err(DbError::Sqlx)?;
-        for line in &lines {
+        for (line, base_qty) in lines.iter().zip(&line_base_qty) {
             rp_db::set_transaction_line_fulfilled(&mut *db_tx, line.id, line.qty).await?;
             let delta_id = Uuid::now_v7();
             rp_db::insert_inventory_delta(
@@ -624,8 +635,8 @@ impl Edge {
                     store_id: self.config().store_id,
                     product_id: line.product_id,
                     lot_number: None,
-                    delta_on_hand: -line.qty,
-                    delta_committed: -line.qty,
+                    delta_on_hand: -*base_qty,
+                    delta_committed: -*base_qty,
                     delta_on_order: Decimal::ZERO,
                     delta_in_transit: Decimal::ZERO,
                     unit_cost: line.base_unit_cost,

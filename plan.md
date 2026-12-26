@@ -329,3 +329,18 @@ Three evidence-based audits (29 tracker items end-to-end; legacy forms beyond th
 - **P1:** accounts payable/vouchers (biggest missing legacy subsystem, L — scope vs accounting package is Kiel's call); order-deposit completion (collect balance/convert order→sale; till special-order creation); invoice PDF renderer + attach; signature + audit-log HQ sync; cashier void-with-manager-PIN needs scoped override authorization design; same-name sync collisions + HQ-seeded unversioned rows (merge-rule decision); period close/lock (month/year, back-dating prevention); cross-store availability (multi-store only); Helm chart refresh or mark unsupported; SFTP/AS2 real transport (vendor/creds); portal/BOPIS cards/prompts/ship-to parity; spiff/promotion/prompt edit UI + pickers (backend exists).
 - **P2:** legacy reports (daily sales summary formatted, customer detailed sales, name-and-address/mailing, vendor receiving, units sold, rep×customer); classification maintenance + hazard/SDS field; receipt/invoice message customization; tax-code/tender/terms maintenance; record locking; bin locations; credit-hold since/reason; department names (ID-labelled in breakdown until a name table exists); portal invoice detail/PDF.
 - Already-fixed since older notes (plan was stale): portal login, POD photo upload, session token httpOnly cookie (localStorage line above superseded), provider refunds, auto-void on failed commit.
+
+## Slice 27 egui v0.29.0 (Dec 25, 2026, draft — not merged)
+
+Alternate UOMs real backend+GUI (migration `0049`
+`product_uoms.list_price`, exact Decimal, server-authoritative
+pricing, stock/eco/spiff in base units, org-scoped audited
+CRUD), Kiel tender corrections (Select Tender dropdown, two
+parallel payment columns, Amount Owing > Amount Tendered >
+Select Tender > Complete Sale), F10 Map removed, F-key rail
+replaced by hamburger menu (shortcuts kept), Job Name +
+Customer PO fields, 1100x700 Find/Discount clipping fix.
+OpenCode DeepSeek/Hy free limits blocked both workers at
+launch; Muse implemented the whole slice. Tauri/mobile
+alternate-UOM parity owed (edge API ready). Next free
+migration after this slice: `0050`.
