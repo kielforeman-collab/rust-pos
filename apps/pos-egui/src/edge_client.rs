@@ -45,7 +45,7 @@ pub(crate) fn start_edge(
             // Standalone terminal: cashier keys card amount on the
             // external terminal. Never a mock-approve provider here.
             edge.set_payment_provider(std::sync::Arc::new(rp_payments::StandaloneTerminal::new()));
-            let router = rp_edge::http::router(edge);
+            let router = rp_edge_http::router(edge);
             let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
                 Ok(l) => l,
                 Err(e) => {

@@ -295,7 +295,7 @@ impl Edge {
     /// the current value alone, so a bad row can never brick
     /// startup — the edge keeps running on its configured currency
     /// until the row is fixed in the Admin screen.
-    pub(crate) async fn apply_store_currency(&self) {
+    pub async fn apply_store_currency(&self) {
         let Ok(store) = rp_db::get_store(self.pool(), self.config.store_id).await else {
             return;
         };
@@ -895,59 +895,13 @@ impl Edge {
         }
         Ok(Arc::new(MockTerminal::new()))
     }
-
-    // --- serving ------------------------------------------------------------
-
-    /// The local HTTP API the POS talks to (see [`crate::http`]), with
-    /// default HTTP hardening (auth rate limiting, body limit, security
-    /// headers, fail-closed CORS).
-    pub fn router(&self) -> axum::Router {
-        crate::http::router(self.clone())
-    }
-
-    /// Build the local HTTP API router with explicit HTTP hardening
-    /// settings (CORS origin allowlist, auth rate-limit window, body cap).
-    pub fn router_with_hardening(
-        &self,
-        hardening: rp_auth_http::HttpHardeningConfig,
-    ) -> axum::Router {
-        crate::http::router_with_hardening(self.clone(), hardening)
-    }
-
-    /// Serve the router on `addr` until cancelled, reading hardening
-    /// settings from the environment (`RP_CORS_ORIGINS`, etc.).
-    pub async fn serve(&self, addr: std::net::SocketAddr) -> Result<(), EdgeError> {
-        self.serve_with_hardening(addr, rp_auth_http::HttpHardeningConfig::from_env())
-            .await
-    }
-
-    /// Serve the router on `addr` with explicit HTTP hardening settings
-    /// and per-connection `ConnectInfo<SocketAddr>` for IP rate limiting.
-    pub async fn serve_with_hardening(
-        &self,
-        addr: std::net::SocketAddr,
-        hardening: rp_auth_http::HttpHardeningConfig,
-    ) -> Result<(), EdgeError> {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(
-            listener,
-            self.router_with_hardening(hardening)
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await?;
-        Ok(())
-    }
 }
 
-/// Test helpers: an edge backed by in-memory SQLite, with an org,
-/// store and product row seeded. Used by the `http` tests too.
+/// Test helpers: an edge config and product fixture used by unit tests.
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::payments::TenderKind;
-    use crate::types::TenderInput;
-    use rp_db::models::{Organization, Product, Store};
-    use std::sync::Mutex;
+    use rp_db::models::Product;
 
     pub(crate) fn test_config() -> EdgeConfig {
         EdgeConfig {
@@ -958,35 +912,6 @@ pub(crate) mod test_support {
             currency: Currency::Usd,
             surcharge_rules: EdgeConfig::default_surcharge_rules(Currency::Usd),
         }
-    }
-
-    pub(crate) async fn test_edge() -> Edge {
-        let config = test_config();
-        let edge = Edge::open(config).await.unwrap();
-        let org = Organization {
-            id: Uuid::from_u128(0x2000),
-            name: "Test Paint Co".to_string(),
-            default_currency: "USD".to_string(),
-            enabled_modules: serde_json::json!({"core_pos": true}),
-            settings_json: serde_json::json!({}),
-            created_at: Utc::now(),
-        };
-        rp_db::insert_organization(edge.pool(), &org).await.unwrap();
-        let store = Store {
-            id: Uuid::from_u128(0x1000),
-            org_id: org.id,
-            code: "MAIN".to_string(),
-            name: "Main Store".to_string(),
-            country_code: "US".to_string(),
-            region_code: "CA".to_string(),
-            postal_code: "90210".to_string(),
-            currency: "USD".to_string(),
-            tax_zone_id: Uuid::now_v7(),
-            timezone: "America/Los_Angeles".to_string(),
-            is_warehouse: false,
-        };
-        rp_db::insert_store(edge.pool(), &store).await.unwrap();
-        edge
     }
 
     /// A 1-gallon architectural-paint product: list $100, cost $50,
@@ -1029,58 +954,5 @@ pub(crate) mod test_support {
         };
         rp_db::insert_product(edge.pool(), &product).await.unwrap();
         product_id
-    }
-
-    pub(crate) fn sale_input(product_id: Uuid, qty: &str, tender: TenderKind) -> SaleInput {
-        SaleInput {
-            salesperson_id: None,
-            customer_id: None,
-            job_id: None,
-            price_level_id: None,
-            job_name: None,
-            lines: vec![SaleLineInput {
-                product_id,
-                sku: "BM-REGAL-1G".to_string(),
-                description: "Regal Select Interior Gallon".to_string(),
-                qty: Decimal::from_str_exact(qty).unwrap(),
-                uom: "gal".to_string(),
-                unit_price: Money::from_units(100, Currency::Usd),
-                unit_cost: Money::from_units(50, Currency::Usd),
-                list_unit_price: None,
-                manual_discount_pct: None,
-                manual_discount_reason: None,
-                manual_unit_price: None,
-                prompt_answers: Vec::new(),
-            }],
-            tenders: vec![TenderInput {
-                kind: tender,
-                amount: None,
-                reference: None,
-            }],
-            po_number: None,
-            signature: None,
-            fulfilment_mode: None,
-            required_by: None,
-            ship_to: None,
-            discount_card_number: None,
-            price_override_approver_id: None,
-        }
-    }
-
-    /// A printer that captures every print into memory.
-    #[derive(Debug, Default)]
-    pub(crate) struct CapturingPrinter {
-        pub(crate) prints: Mutex<Vec<Vec<u8>>>,
-    }
-
-    impl Printer for CapturingPrinter {
-        fn print(&self, bytes: &[u8]) -> Result<(), crate::hw::HwError> {
-            self.prints.lock().expect("print lock").push(bytes.to_vec());
-            Ok(())
-        }
-
-        fn name(&self) -> &str {
-            "capturing-test-printer"
-        }
     }
 }

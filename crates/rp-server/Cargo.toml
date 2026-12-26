@@ -18,6 +18,7 @@ rp-backup = { workspace = true }
 rp-db = { workspace = true }
 rp-domain = { workspace = true }
 rp-edge = { workspace = true }
+rp-edge-http = { workspace = true }
 rp-jobs = { workspace = true }
 rp-mail = { workspace = true }
 rp-migrator = { workspace = true }
