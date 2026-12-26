@@ -9,6 +9,10 @@ description = "Rust POS egui interface — Till (checkout via embedded rp-edge o
 name = "rust-pos-egui"
 path = "src/main.rs"
 
+[features]
+default = []
+selftest = []
+
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

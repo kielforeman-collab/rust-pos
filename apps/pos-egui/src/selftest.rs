@@ -3,13 +3,6 @@
 //! main.rs; never touches a real store DB.
 use crate::*;
 
-/// Users in the DB, read-only; `None` when unreadable/no table.
-/// First-run banner logic only — the edge setup-status is truth.
-pub(crate) fn db_user_count(path: &str) -> Option<i64> {
-    let conn = open_ro(path)?;
-    conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
-        .ok()
-}
 /// Disposable-DB end-to-end checkout proof: fresh file, first-admin
 /// setup there (throwaway), one seeded product, cash sale through the
 /// same HTTP path the GUI uses. Never touches a real store DB.

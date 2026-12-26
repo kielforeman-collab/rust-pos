@@ -1,0 +1,145 @@
+//! Settings tab 5: ColorX / Sansin Tint MCP configuration.
+
+use crate::*;
+
+impl App {
+    pub(super) fn settings_tab_tint_mcp(&mut self, ui: &mut egui::Ui, theme: Theme) {
+        card(theme, ui, |ui| {
+            ui.label(
+                egui::RichText::new("Tint MCP — ColorX (Gennex 32) & Sansin (48)")
+                    .strong()
+                    .color(theme.accent)
+                    .size(17.0),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Commands are saved in the GUI config file and beat autodiscovery; \
+                             an environment variable, if set, still overrides. Shots per fl oz \
+                             are never converted between systems.",
+                )
+                .size(15.0)
+                .color(theme.muted),
+            );
+            let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([190.0, 36.0], egui::Label::new(label));
+                    ui.add_sized(
+                        [620.0, 36.0],
+                        egui::TextEdit::singleline(buf).hint_text("blank = autodiscover install"),
+                    );
+                });
+            };
+            field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
+            field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+            ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Save MCP commands")
+                                        .color(theme.on_accent),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            self.save_mcp_commands();
+                        }
+                        if ui.button("Test Sansin: Cloud White search").clicked() {
+                            self.status_msg = Some(match mcp_call(
+                                "Sansin",
+                                "search_colours",
+                                serde_json::json!({"query": "Cloud Wh", "limit": 5}),
+                            ) {
+                                Ok(p) => {
+                                    let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
+                                    (
+                                        false,
+                                        format!(
+                                            "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
+                                        ),
+                                    )
+                                }
+                                Err(e) => (true, format!("Sansin test failed: {e}")),
+                            });
+                        }
+                        if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
+                            self.status_msg = Some(
+                                match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
+                                    Ok(c) => (
+                                        false,
+                                        format!(
+                                            "ColorX OC-130 OK: {}",
+                                            c.iter()
+                                                .map(|(a, b, d)| format!("{a} {b}x{d}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" + ")
+                                        ),
+                                    ),
+                                    Err(e) => (true, format!("ColorX test failed: {e}")),
+                                },
+                            );
+                        }
+                    });
+            for (label, system, var) in [
+                ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
+                ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
+            ] {
+                let resolved = mcp_cmd(system).unwrap_or_else(|e| e);
+                let env_note = if std::env::var(var)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    format!(" (env {var} overrides the GUI value)")
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    egui::RichText::new(format!("{label} resolved: {resolved}{env_note}"))
+                        .size(15.0)
+                        .color(theme.muted),
+                );
+            }
+            ui.label(
+                egui::RichText::new(format!("Config file: {}", config_path().display()))
+                    .size(15.0)
+                    .color(theme.muted),
+            );
+        });
+    }
+
+    pub(crate) fn save_mcp_commands(&mut self) {
+        for (label, text) in [
+            ("ColorX", &self.mcp_colorx_text),
+            ("Sansin", &self.mcp_sansin_text),
+        ] {
+            let prog = text.split_whitespace().next().unwrap_or("");
+            if prog.contains('/') && !std::path::Path::new(prog).exists() {
+                self.status_msg = Some((
+                    true,
+                    format!(
+                        "{label} MCP command not saved: {prog} does not exist on this machine."
+                    ),
+                ));
+                return;
+            }
+        }
+        let save = |key: &str, text: &str| {
+            let t = text.trim();
+            config_set(key, if t.is_empty() { None } else { Some(t) })
+        };
+        match save("colorx_mcp", &self.mcp_colorx_text)
+            .and_then(|_| save("sansin_mcp", &self.mcp_sansin_text))
+        {
+            Ok(()) => {
+                // Long-lived Sansin child must respawn on the new command.
+                self.sansin_mcp = None;
+                self.sansin_mcp_failed = false;
+                self.status_msg = Some((
+                    false,
+                    "MCP commands saved to the GUI config (blank = autodiscover).".into(),
+                ));
+            }
+            Err(e) => self.status_msg = Some((true, format!("MCP config: {e}"))),
+        }
+    }
+}

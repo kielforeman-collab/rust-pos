@@ -3,6 +3,14 @@
 //! split step 6: moved verbatim from main.rs.
 use crate::*;
 
+/// Users in the DB, read-only; `None` when unreadable/no table.
+/// First-run banner logic only — the edge setup-status is truth.
+pub(crate) fn db_user_count(path: &str) -> Option<i64> {
+    let conn = open_ro(path)?;
+    conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .ok()
+}
+
 /// Manager/Admin approvers for the override PIN modal: id +
 /// display label only, read-only. Role names live in `roles`;
 /// if that table shape differs, fall back to every active user
