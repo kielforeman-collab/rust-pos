@@ -61,7 +61,7 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" + ");
                 // Snapshot into tint_formulas history via edge.
-                let mut saved: String;
+                let saved: String;
                 if let (Some(base), Some((tok, _))) = (self.edge_base.clone(), self.session.clone())
                 {
                     let prod = self.products[self.cart[li].product].clone();

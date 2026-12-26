@@ -30,7 +30,7 @@ impl App {
         });
         let path = format!("/pos/inventory/products/{}", pr.id);
         match http_post(&base, &path, &body, Some(&token)) {
-            Ok((status, v)) if status == 200 || status == 201 => {
+            Ok((status, _v)) if status == 200 || status == 201 => {
                 let p = &mut self.products[di];
                 p.name = self.inv_edit_name.trim().to_string();
                 p.list_cents = parse_cents(&self.inv_edit_list);
