@@ -38,35 +38,23 @@
 //! labor forecast + coverage check, over the `rp-scheduling`
 //! domain rules and the migration `0011_phase6` tables.
 
-pub mod ar;
-pub mod bi;
-pub mod counter;
-pub mod crm;
 pub mod customers;
-pub mod delivery;
-pub mod discount_cards;
 pub mod edge;
-pub mod edi;
-pub mod email;
 pub mod error;
-pub mod fulfilment;
-pub mod hw;
 pub mod inventory;
-pub mod invoice;
-pub mod item_prompts;
-pub mod merge;
+pub mod ops;
 pub mod payments;
-pub mod portal;
-pub mod pricing;
-pub mod promotions;
-pub mod return_reason_codes;
-pub mod scheduling;
-pub mod spiffs;
-pub mod tax_exempt_groups;
-pub mod till_closeout;
-pub mod tinting;
+pub mod sales;
 pub mod types;
-pub mod vendors;
+
+// Backward-compatible flat module re-exports so callers outside and
+// inside `rp-edge` keep using `rp_edge::<module>` with zero churn.
+pub use customers::{ar, crm, portal, tax_exempt_groups};
+pub use ops::{bi, delivery, edi, email, fulfilment, hw, merge, scheduling, vendors};
+pub use sales::{
+    counter, discount_cards, invoice, item_prompts, pricing, promotions, return_reason_codes,
+    spiffs, till_closeout, tinting,
+};
 
 pub use ar::{OpenInvoiceCharge, PostedArPayment};
 pub use counter::{ProductSearchResult, TransactionView};
