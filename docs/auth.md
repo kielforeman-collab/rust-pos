@@ -421,11 +421,16 @@ staff back door.
   (HQ) — no data, no session.
 - Auth login endpoints (listed above) — a session cannot be
   required to obtain a session.
-- BOPIS storefront (edge): `GET /catalog/products`,
-  `POST /bopis/orders`, `GET /bopis/orders/{id}` — the public
-  catalog and order placement/status. Order **completion**
-  (counter pickup) is deliberately NOT public: it requires
-  `PosCheckout`.
+- BOPIS storefront (edge): `GET /catalog/products?limit=&offset=`,
+  `POST /bopis/orders`, `GET /bopis/orders/{id}?contact=` — the
+  public catalog and order placement/status, per-IP rate-limited
+  (`RP_PUBLIC_RATE_LIMIT_MAX`, default 120/min catalog, 10/min
+  order creation, 30/min lookup). The catalog returns stripped
+  DTOs (no wholesale cost/margin/vendor fields), paginated; the
+  status lookup requires the contact used at checkout and
+  returns no line costs and no guest PII (audit S1). Order
+  **completion** (counter pickup) is deliberately NOT public: it
+  requires `PosCheckout`.
 - WebSocket `?token=` query param — browsers cannot set the
   `Authorization` header on the handshake.
 

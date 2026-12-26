@@ -569,8 +569,11 @@ pub struct LogoutResponse {
     pub revoked: bool,
 }
 
-/// A successful manager-override verification: audit fields only —
-/// no credential material is ever carried back.
+/// A successful manager-override verification: audit fields plus
+/// the single-use override token (audit S2), returned exactly once
+/// to the requesting session. The token is scoped (requesting
+/// user/session, store, action) and short-lived; only its hash is
+/// stored server-side. Clients must not persist or log it.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OverrideVerifyResponse {
     pub approved: bool,
@@ -578,6 +581,14 @@ pub struct OverrideVerifyResponse {
     pub approver_role: String,
     pub method: String,
     pub approved_at: String,
+    /// Single-use token to present as `price_override_token` at
+    /// checkout/layaway. Absent only in legacy/test constructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_action: Option<String>,
 }
 
 impl OverrideVerifyResponse {
@@ -591,7 +602,18 @@ impl OverrideVerifyResponse {
                 rp_auth::OverrideMethod::Pin => "pin".to_string(),
             },
             approved_at: approval.approved_at.to_rfc3339(),
+            override_token: None,
+            override_expires_at: None,
+            override_action: None,
         }
+    }
+
+    pub fn from_grant(grant: &rp_db_core::OverrideGrant) -> Self {
+        let mut response = Self::from_approval(&grant.approval);
+        response.override_token = Some(grant.token.clone());
+        response.override_expires_at = Some(grant.expires_at.to_rfc3339());
+        response.override_action = Some(grant.action.clone());
+        response
     }
 }
 

@@ -11,6 +11,16 @@
 //!   only `password_set: bool`, never the credential, and it is
 //!   never logged. Saving does not send queued mail; the existing
 //!   send path picks the saved row up (saved row beats `RP_SMTP_*`).
+//!   At rest (audit S5, stated honestly): a password saved here is
+//!   stored PLAINTEXT in the store database, so every database
+//!   backup/replica contains it. Responses say so
+//!   (`password_storage` + `password_storage_warning`).
+//!   Encryption/keychain storage is deferred (needs a key held
+//!   outside the DB and a migration story); until then prefer
+//!   `RP_SMTP_PASSWORD` from the environment — but note a saved
+//!   row currently beats the environment, so clear the saved
+//!   settings to use env-only credentials — and treat backups as
+//!   credential-bearing.
 //! * `GET /admin/tax-rates` — Manager / Admin
 //!   (`Permission::PricingManage`, like `POST /pricing/levels/{id}`).
 //!   Lazily seeds rows for the store's jurisdiction from the shipped
@@ -80,13 +90,27 @@ pub struct SmtpSettingsResponse {
     pub tls: String,
     pub username: Option<String>,
     pub password_set: bool,
+    /// Audit S5 honest at-rest label: `plaintext_in_database` when
+    /// a password is saved here, else `not_saved`.
+    pub password_storage: String,
+    /// Plain-language warning when `password_storage` is
+    /// `plaintext_in_database`; `None` otherwise.
+    pub password_storage_warning: Option<String>,
     pub from_address: Option<String>,
     /// A saved host is present, so the saved row (not `RP_SMTP_*`)
     /// governs sending.
     pub configured: bool,
 }
 
+/// Audit S5 warning carried on every SMTP-settings response that
+/// has a saved password. Keep in step with the egui label.
+pub const SMTP_PASSWORD_STORAGE_WARNING: &str = "SMTP password is stored plaintext in the store database: anyone with a database backup or replica can read it. Treat backups as credential-bearing, or clear these settings and use RP_SMTP_* environment variables instead.";
+
 fn smtp_response(settings: &SmtpSettings) -> SmtpSettingsResponse {
+    let password_set = settings
+        .password
+        .as_deref()
+        .is_some_and(|password| !password.is_empty());
     SmtpSettingsResponse {
         store_id: settings.store_id,
         org_id: settings.org_id,
@@ -94,10 +118,13 @@ fn smtp_response(settings: &SmtpSettings) -> SmtpSettingsResponse {
         port: settings.port,
         tls: settings.tls.clone(),
         username: settings.username.clone(),
-        password_set: settings
-            .password
-            .as_deref()
-            .is_some_and(|password| !password.is_empty()),
+        password_set,
+        password_storage: if password_set {
+            "plaintext_in_database".to_string()
+        } else {
+            "not_saved".to_string()
+        },
+        password_storage_warning: password_set.then(|| SMTP_PASSWORD_STORAGE_WARNING.to_string()),
         from_address: settings.from_address.clone(),
         configured: settings
             .host

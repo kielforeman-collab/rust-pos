@@ -114,6 +114,7 @@ fn cad_sale() -> SaleInput {
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
     }
 }
 

@@ -128,6 +128,7 @@ pub fn sale_input(product_id: Uuid, qty: &str, tender: TenderKind) -> SaleInput 
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
     }
 }
 

@@ -10,7 +10,11 @@
 //!   credential server-side. The model deliberately does not
 //!   implement `Serialize`; its `Debug` redacts the password, and
 //!   the HTTP layer returns only a `password_set` boolean. Audit
-//!   rows never carry the password either.
+//!   rows never carry the password either. At rest the saved
+//!   password is PLAINTEXT in this table (audit S5) — backups and
+//!   replicas therefore contain it; the HTTP layer and egui say so
+//!   plainly. Encryption with an external key / OS keychain is
+//!   deferred, not silently implied.
 //! * Tax/eco: the shipped `rp_domain::tax` presets are sample
 //!   values (the BC EHF / eco-handling-fee table is **UNVERIFIED**
 //!   against the official BC schedule). `ensure_store_rates`

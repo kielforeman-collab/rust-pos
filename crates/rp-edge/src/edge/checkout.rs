@@ -168,18 +168,26 @@ pub(super) fn reject_gift_card_tender(kind: TenderKind) -> Result<(), EdgeError>
     Ok(())
 }
 
+/// A peeked, not-yet-consumed override token (audit S2). Checkout
+/// peeks before card authorization, then consumes this inside the
+/// persist transaction so consumption and sale commit together.
+pub(crate) struct OverrideUse {
+    pub(crate) approver_id: Uuid,
+    pub(crate) token: String,
+    pub(crate) redemption: rp_db::OverrideRedemption,
+}
+
 impl Edge {
     /// Below-cost manual discounts need manager authority.
-    /// Two ways to hold it (slice 21): the signed-in cashier's
-    /// own role (`PosPriceOverride`, Manager/Admin only), or a
-    /// manager override PIN verified for this ticket — the till
-    /// names the approver in `price_override_approver_id` and
-    /// checkout honours it only when that user holds
-    /// `PosPriceOverride` AND a successful `override` audit row
-    /// for them exists from the last 15 minutes, so naming a
-    /// manager without their PIN approves nothing. Returns the
-    /// validated approver (stamped on price exceptions), or
-    /// `None` when no valid approval was claimed.
+    /// Two ways to hold it: the signed-in cashier's own role
+    /// (`PosPriceOverride`, Manager/Admin only), or a single-use
+    /// override token minted by a manager PIN verification for
+    /// this requesting user/session, store and action (audit S2 —
+    /// the old reusable 15-minute audit-row window is gone).
+    /// Returns the peeked token use to consume inside the persist
+    /// transaction, or `None` when no token is needed (nothing
+    /// below cost, or the cashier's own role covers it — in both
+    /// cases a presented token is left unconsumed).
     /// Scoped to manual lines only (discount % or explicit
     /// manual unit price): matrix / promo / discount-card
     /// pricing below cost is a configured pricing decision,
@@ -192,30 +200,8 @@ impl Edge {
         input: &SaleInput,
         priced: &crate::pricing::PricedSale,
         cashier_id: Option<Uuid>,
-    ) -> Result<Option<Uuid>, EdgeError> {
-        // Validate a claimed approver once, whether or not any
-        // line turns out below cost: the stamp on the price
-        // exception must name a real approval, never a claim.
-        let validated_approver = match input.price_override_approver_id {
-            Some(approver_id) => {
-                let holds_permission = rp_db::get_user_by_id(&self.pool, approver_id)
-                    .await
-                    .ok()
-                    .and_then(|user| rp_auth::role_from_id(user.role_id))
-                    .is_some_and(|role| role.has_permission(rp_auth::Permission::PosPriceOverride));
-                let recently_verified = holds_permission
-                    && rp_db::recent_override_approval(
-                        &self.pool,
-                        self.config.org_id,
-                        approver_id,
-                        Utc::now() - chrono::Duration::minutes(15),
-                    )
-                    .await
-                    .unwrap_or(false);
-                recently_verified.then_some(approver_id)
-            }
-            None => None,
-        };
+        session_id: Option<Uuid>,
+    ) -> Result<Option<OverrideUse>, EdgeError> {
         let mut below_cost: Vec<String> = Vec::new();
         for (entered, line) in input.lines.iter().zip(&priced.lines) {
             let manual = entered
@@ -242,8 +228,8 @@ impl Edge {
                 ));
             }
         }
-        if below_cost.is_empty() || validated_approver.is_some() {
-            return Ok(validated_approver);
+        if below_cost.is_empty() {
+            return Ok(None);
         }
         let actor = match cashier_id {
             Some(actor) => Some(actor),
@@ -253,23 +239,55 @@ impl Edge {
                 .flatten()
                 .map(|till| till.cashier_id),
         };
-        let allowed = match actor {
-            Some(actor) => rp_db::get_user_by_id(&self.pool, actor)
+        let holds_permission = |user_id: Uuid| async move {
+            rp_db::get_user_by_id(&self.pool, user_id)
                 .await
                 .ok()
                 .and_then(|user| rp_auth::role_from_id(user.role_id))
-                .is_some_and(|role| role.has_permission(rp_auth::Permission::PosPriceOverride)),
-            None => false,
+                .is_some_and(|role| role.has_permission(rp_auth::Permission::PosPriceOverride))
         };
-        if allowed {
-            Ok(validated_approver)
-        } else {
-            Err(EdgeError::Forbidden(format!(
-                "manual discount below cost requires a Manager or Admin \
-                 (manager override PIN): {}",
-                below_cost.join("; ")
-            )))
+        if let Some(actor) = actor
+            && holds_permission(actor).await
+        {
+            return Ok(None);
         }
+        // Token path: bound to the requesting cashier (and session
+        // when the HTTP layer supplied one). No actor = no binding
+        // possible = fail closed.
+        if let (Some(actor), Some(token)) = (
+            actor,
+            input
+                .price_override_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty()),
+        ) {
+            let redemption = rp_db::OverrideRedemption {
+                org_id: self.config.org_id,
+                store_id: self.config.store_id,
+                requesting_user_id: actor,
+                requesting_session_id: session_id,
+                action: rp_db::OVERRIDE_ACTION_BELOW_COST.to_string(),
+            };
+            if let Some(approver_id) =
+                rp_db::peek_override_token(&self.pool, token, &redemption).await?
+                && input
+                    .price_override_approver_id
+                    .is_none_or(|claimed| claimed == approver_id)
+                && holds_permission(approver_id).await
+            {
+                return Ok(Some(OverrideUse {
+                    approver_id,
+                    token: token.to_string(),
+                    redemption,
+                }));
+            }
+        }
+        Err(EdgeError::Forbidden(format!(
+            "manual discount below cost requires a Manager or Admin \
+             (manager override PIN for this ticket): {}",
+            below_cost.join("; ")
+        )))
     }
 
     /// Roll back already-authorized card tenders when a later
@@ -355,6 +373,20 @@ impl Edge {
         provider: &dyn PaymentProvider,
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
+        self.checkout_as_session(input, provider, cashier_id, None)
+            .await
+    }
+
+    /// [`Edge::checkout_as`] with the requesting session id, so a
+    /// manager-override token minted for that session can redeem
+    /// (audit S2). The HTTP layer passes `AuthSession::session_id`.
+    pub async fn checkout_as_session(
+        &self,
+        input: SaleInput,
+        provider: &dyn PaymentProvider,
+        cashier_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+    ) -> Result<CompletedSale, EdgeError> {
         self.validate_lines(&input.lines)?;
         self.ensure_sale_not_merged(&input).await?;
         if input.tenders.is_empty() {
@@ -417,9 +449,10 @@ impl Edge {
         // Below-cost manual discount gate: after pricing (the
         // final unit price is what counts), before any tender
         // resolution or card authorization.
-        let validated_approver = self
-            .enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
+        let override_use = self
+            .enforce_below_cost_manual_discounts(&input, &priced, cashier_id, session_id)
             .await?;
+        let validated_approver = override_use.as_ref().map(|use_| use_.approver_id);
         let pre_surcharge = priced
             .subtotal
             .checked_add(priced.tax_total)?
@@ -897,6 +930,24 @@ impl Edge {
             for entry in &outbox_entries {
                 Outbox::enqueue_exec(&mut *db_tx, entry).await?;
             }
+            // Audit S2: consume the override token in the same
+            // transaction as the sale. A token redeemed (or expired)
+            // since the peek aborts the sale; card authorizations
+            // are voided by the persist error path.
+            if let Some(use_) = &override_use
+                && !rp_db::consume_override_token_exec(
+                    &mut *db_tx,
+                    &use_.token,
+                    &use_.redemption,
+                    &tx_id.to_string(),
+                )
+                .await?
+            {
+                return Err(EdgeError::Forbidden(
+                    "manager override token already used or expired — verify the manager PIN again for this ticket"
+                        .to_string(),
+                ));
+            }
             db_tx.commit().await.map_err(DbError::Sqlx)?;
             Ok((tx_id, doc_number))
         }
@@ -1032,8 +1083,21 @@ impl Edge {
         input: SaleInput,
         cashier_id: Option<Uuid>,
     ) -> Result<CompletedSale, EdgeError> {
+        self.checkout_with_default_provider_as_session(input, cashier_id, None)
+            .await
+    }
+
+    /// [`Edge::checkout_with_default_provider_as`] with the
+    /// requesting session id for override-token redemption (S2).
+    pub async fn checkout_with_default_provider_as_session(
+        &self,
+        input: SaleInput,
+        cashier_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+    ) -> Result<CompletedSale, EdgeError> {
         let has_card = input.tenders.iter().any(|t| t.kind.is_card());
         let provider = self.http_provider(has_card)?;
-        self.checkout_as(input, provider.as_ref(), cashier_id).await
+        self.checkout_as_session(input, provider.as_ref(), cashier_id, session_id)
+            .await
     }
 }

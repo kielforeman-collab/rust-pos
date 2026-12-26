@@ -225,30 +225,147 @@ pub async fn record_audit_log(pool: &AnyPool, entry: &NewAuditLog) -> Result<Uui
     insert_audit_log_exec(pool, entry).await
 }
 
-/// Was there a successful manager-override verification by
-/// `approver_user_id` at or after `since` (slice 21)? The
-/// below-cost checkout gate uses this to honour a till's
-/// claimed approver only when the PIN was actually verified
-/// server-side recently — naming a manager in the sale body
-/// is never enough on its own. `created_at` compares as
-/// RFC 3339 text, the convention `list_audit_logs` documents.
-pub async fn recent_override_approval(
+/// The one action a manager-override token may currently be minted
+/// for (audit S2). Future override-gated flows add their own action
+/// string here and consume with it — a token minted for one action
+/// never authorizes another.
+pub const OVERRIDE_ACTION_BELOW_COST: &str = "below_cost_manual_discount";
+
+/// Override-token lifetime. Short on purpose: the manager is standing
+/// at the till; five minutes covers completing the ticket and no more.
+pub const OVERRIDE_TOKEN_TTL_MINUTES: i64 = 5;
+
+/// Scope a minted override token is bound to. `store_id`/`session_id`
+/// are `None` only when minted without an edge/session context (HQ,
+/// locked till); redemption then still requires the same requesting
+/// user and action, and a store-bound token never redeems elsewhere.
+#[derive(Debug, Clone)]
+pub struct OverrideTokenScope {
+    pub org_id: Uuid,
+    pub store_id: Option<Uuid>,
+    pub approver_user_id: Uuid,
+    pub requesting_user_id: Uuid,
+    pub requesting_session_id: Option<Uuid>,
+    pub action: String,
+    pub reason_code: String,
+}
+
+/// Mint a single-use override token (audit S2): stores only the
+/// SHA-256 hash, returns `(presented_token, expires_at)`. The raw
+/// token is returned exactly once and never logged or audited.
+pub async fn mint_override_token(
     pool: &AnyPool,
-    org_id: Uuid,
-    approver_user_id: Uuid,
-    since: DateTime<Utc>,
-) -> Result<bool, DbError> {
-    let row = sqlx::query(
-        "SELECT id FROM audit_logs WHERE org_id = $1 AND action = $2 \
-         AND approver_user_id = $3 AND created_at >= $4 LIMIT 1",
+    scope: &OverrideTokenScope,
+) -> Result<(String, DateTime<Utc>), DbError> {
+    let token = rp_auth::generate_override_token();
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::minutes(OVERRIDE_TOKEN_TTL_MINUTES);
+    // Opportunistic prune of long-expired rows so the table cannot
+    // grow without bound on a busy till (best-effort).
+    let _ = sqlx::query("DELETE FROM manager_override_tokens WHERE expires_at < $1")
+        .bind(dt_str(now - chrono::Duration::days(1)))
+        .execute(pool)
+        .await;
+    sqlx::query(
+        "INSERT INTO manager_override_tokens (id, org_id, store_id, approver_user_id, requesting_user_id, requesting_session_id, action, reason_code, token_hash, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
-    .bind(uuid_str(org_id))
-    .bind(action::OVERRIDE)
-    .bind(uuid_str(approver_user_id))
-    .bind(dt_str(since))
+    .bind(uuid_str(rp_domain::new_id()))
+    .bind(uuid_str(scope.org_id))
+    .bind(opt_uuid_str(scope.store_id))
+    .bind(uuid_str(scope.approver_user_id))
+    .bind(uuid_str(scope.requesting_user_id))
+    .bind(opt_uuid_str(scope.requesting_session_id))
+    .bind(&scope.action)
+    .bind(&scope.reason_code)
+    .bind(rp_auth::hash_token(&token))
+    .bind(dt_str(now))
+    .bind(dt_str(expires_at))
+    .execute(pool)
+    .await?;
+    Ok((token, expires_at))
+}
+
+/// What redemption must match. Mirrors the mint scope minus the
+/// approver (which redemption returns) and reason.
+#[derive(Debug, Clone)]
+pub struct OverrideRedemption {
+    pub org_id: Uuid,
+    pub store_id: Uuid,
+    pub requesting_user_id: Uuid,
+    pub requesting_session_id: Option<Uuid>,
+    pub action: String,
+}
+
+/// Peek (without consuming) whether `token` is currently redeemable
+/// under `scope`, returning the approver. Checkout peeks before card
+/// authorization so a bad token fails before money moves, then
+/// consumes atomically inside the persist transaction.
+pub async fn peek_override_token(
+    pool: &AnyPool,
+    token: &str,
+    scope: &OverrideRedemption,
+) -> Result<Option<Uuid>, DbError> {
+    let row = sqlx::query(
+        "SELECT approver_user_id FROM manager_override_tokens \
+         WHERE token_hash = $1 AND org_id = $2 AND action = $3 \
+           AND requesting_user_id = $4 \
+           AND (store_id IS NULL OR store_id = $5) \
+           AND (requesting_session_id IS NULL OR requesting_session_id = $6) \
+           AND consumed_at IS NULL AND expires_at > $7",
+    )
+    .bind(rp_auth::hash_token(token.trim()))
+    .bind(uuid_str(scope.org_id))
+    .bind(&scope.action)
+    .bind(uuid_str(scope.requesting_user_id))
+    .bind(uuid_str(scope.store_id))
+    .bind(opt_uuid_str(scope.requesting_session_id))
+    .bind(dt_str(Utc::now()))
     .fetch_optional(pool)
     .await?;
-    Ok(row.is_some())
+    match row {
+        Some(row) => Ok(Some(uuid_col(&row, "approver_user_id")?)),
+        None => Ok(None),
+    }
+}
+
+/// Atomically consume `token` under `scope` over any executor, so
+/// the caller joins it to the sale/layaway transaction: either the
+/// sale and the consumption both commit, or neither does. Returns
+/// `true` when this call consumed it, `false` when the token is
+/// unknown, expired, already consumed, or scoped to
+/// someone/something else (the caller then aborts its transaction).
+/// The single conditional UPDATE is the race guard — of two
+/// concurrent redemptions exactly one affects a row. Approver
+/// identity comes from the caller's prior peek.
+pub async fn consume_override_token_exec<'e, E>(
+    executor: E,
+    token: &str,
+    scope: &OverrideRedemption,
+    consumed_entity_id: &str,
+) -> Result<bool, DbError>
+where
+    E: Executor<'e, Database = sqlx::Any>,
+{
+    let result = sqlx::query(
+        "UPDATE manager_override_tokens \
+         SET consumed_at = $1, consumed_entity_id = $2 \
+         WHERE token_hash = $3 AND org_id = $4 AND action = $5 \
+           AND requesting_user_id = $6 \
+           AND (store_id IS NULL OR store_id = $7) \
+           AND (requesting_session_id IS NULL OR requesting_session_id = $8) \
+           AND consumed_at IS NULL AND expires_at > $1",
+    )
+    .bind(dt_str(Utc::now()))
+    .bind(consumed_entity_id)
+    .bind(rp_auth::hash_token(token.trim()))
+    .bind(uuid_str(scope.org_id))
+    .bind(&scope.action)
+    .bind(uuid_str(scope.requesting_user_id))
+    .bind(uuid_str(scope.store_id))
+    .bind(opt_uuid_str(scope.requesting_session_id))
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 fn audit_from_row(row: &sqlx::any::AnyRow) -> Result<AuditLogEntry, DbError> {

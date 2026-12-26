@@ -470,7 +470,8 @@ async fn manager_override_requires_manager_or_admin() {
     )
     .await
     .unwrap();
-    assert_eq!(by_password.approver_role, Role::Manager);
+    assert_eq!(by_password.approval.approver_role, Role::Manager);
+    assert!(by_password.token.starts_with("rov_"));
     let by_pin = verify_manager_override(
         &pool,
         "manager@example.invalid",
@@ -480,7 +481,8 @@ async fn manager_override_requires_manager_or_admin() {
     )
     .await
     .unwrap();
-    assert_eq!(by_pin.approver_role, Role::Manager);
+    assert_eq!(by_pin.approval.approver_role, Role::Manager);
+    assert_ne!(by_password.token, by_pin.token);
     // Cashier cannot approve even with a correct credential.
     assert!(matches!(
         verify_manager_override(

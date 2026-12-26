@@ -233,6 +233,20 @@ impl Edge {
         provider: &dyn PaymentProvider,
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
+        self.record_layaway_as_session(input, deposit, provider, cashier_id, None)
+            .await
+    }
+
+    /// [`Edge::record_layaway_as`] with the requesting session id
+    /// for override-token redemption (audit S2).
+    pub async fn record_layaway_as_session(
+        &self,
+        input: SaleInput,
+        deposit: TenderInput,
+        provider: &dyn PaymentProvider,
+        cashier_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+    ) -> Result<Uuid, EdgeError> {
         self.validate_lines(&input.lines)?;
         reject_gift_card_tender(deposit.kind)?;
         self.ensure_sale_not_merged(&input).await?;
@@ -268,7 +282,8 @@ impl Edge {
         // Slice 21: a layaway takes money at the manual price,
         // so the below-cost gate runs here too, not only at
         // checkout — otherwise deposit-then-payoff bypasses it.
-        self.enforce_below_cost_manual_discounts(&input, &priced, cashier_id)
+        let override_use = self
+            .enforce_below_cost_manual_discounts(&input, &priced, cashier_id, session_id)
             .await?;
         let pre_surcharge = priced
             .subtotal
@@ -463,6 +478,21 @@ impl Edge {
                 ),
             )
             .await?;
+            // Audit S2: consume the override token with the layaway.
+            if let Some(use_) = &override_use
+                && !rp_db::consume_override_token_exec(
+                    &mut *db_tx,
+                    &use_.token,
+                    &use_.redemption,
+                    &tx_id.to_string(),
+                )
+                .await?
+            {
+                return Err(EdgeError::Forbidden(
+                    "manager override token already used or expired — verify the manager PIN again for this ticket"
+                        .to_string(),
+                ));
+            }
             db_tx.commit().await.map_err(DbError::Sqlx)?;
             Ok(tx_id)
         }
@@ -496,8 +526,21 @@ impl Edge {
         deposit: TenderInput,
         cashier_id: Option<Uuid>,
     ) -> Result<Uuid, EdgeError> {
+        self.record_layaway_with_default_provider_as_session(input, deposit, cashier_id, None)
+            .await
+    }
+
+    /// [`Edge::record_layaway_with_default_provider_as`] with the
+    /// requesting session id for override-token redemption (S2).
+    pub async fn record_layaway_with_default_provider_as_session(
+        &self,
+        input: SaleInput,
+        deposit: TenderInput,
+        cashier_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+    ) -> Result<Uuid, EdgeError> {
         let provider = self.http_provider(deposit.kind.is_card())?;
-        self.record_layaway_as(input, deposit, provider.as_ref(), cashier_id)
+        self.record_layaway_as_session(input, deposit, provider.as_ref(), cashier_id, session_id)
             .await
     }
 
