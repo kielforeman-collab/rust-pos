@@ -107,10 +107,7 @@ pub(crate) fn http_post(
     let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
         let mut out = String::new();
         let mut rest = body_text;
-        loop {
-            let Some((size_line, after)) = rest.split_once("\r\n") else {
-                break;
-            };
+        while let Some((size_line, after)) = rest.split_once("\r\n") {
             let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
                 break;
             };
@@ -164,10 +161,7 @@ pub(crate) fn http_get(
     let body_text = if raw.to_lowercase().contains("transfer-encoding: chunked") {
         let mut out = String::new();
         let mut rest = body_text;
-        loop {
-            let Some((size_line, after)) = rest.split_once("\r\n") else {
-                break;
-            };
+        while let Some((size_line, after)) = rest.split_once("\r\n") {
             let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
                 break;
             };
@@ -258,10 +252,7 @@ pub(crate) fn http_get_bytes(
     }
     let mut out = Vec::new();
     let mut rest = body;
-    loop {
-        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") {
         let Ok(size) = usize::from_str_radix(String::from_utf8_lossy(&rest[..nl]).trim(), 16)
         else {
             break;

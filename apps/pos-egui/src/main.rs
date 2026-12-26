@@ -21,8 +21,8 @@
 //! validates the approver against the recent override audit
 //! and stamps reason + approver on the price exception,
 //! migration 0046), contract/special pricing visible at Till
-//! (customer job picker sends job_id; edge preview line prices
-//! + contract/manual labels on cart lines; tender/split run
+//! (customer job picker sends job_id; edge preview line prices +
+//! contract/manual labels on cart lines; tender/split run
 //! against the preview total), cash denominations + Complete
 //! pinned visible at 1366x768 (only split/sign-in scroll), and
 //! store-local date defaults (rp-jobs report date, rp-server
@@ -326,6 +326,36 @@ struct EcoRateEdit {
     orig_text: String,
 }
 
+type ArCache = (String, Option<(i64, i64, i64)>);
+
+type SuggLine = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+type SuggGroup = (String, String, Vec<SuggLine>);
+
+type VendorRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    i64,
+    i64,
+);
+
 struct App {
     products: Vec<Product>,
     customers: Vec<Customer>,
@@ -366,7 +396,7 @@ struct App {
     misc_desc: String,
     misc_qty: String,
     misc_price: String,
-    ar_cache: Option<(String, Option<(i64, i64, i64)>)>, // customer_id -> (balance, overdue, open) cents
+    ar_cache: Option<ArCache>, // customer_id -> (balance, overdue, open) cents
     // slice 21: line discount dialog, customer job pick
     // (contract pricing), preview line prices
     disc_open: bool,
@@ -456,35 +486,9 @@ struct App {
     po_tab: usize,
     sugg_days: String,
     sugg_lead: String,
-    sugg_groups: Vec<(
-        String,
-        String,
-        Vec<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            String,
-            String,
-            String,
-            String,
-            String,
-        )>,
-    )>,
+    sugg_groups: Vec<SuggGroup>,
     minmax_lines: Vec<String>,
-    vendor_rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        bool,
-        i64,
-        i64,
-    )>,
+    vendor_rows: Vec<VendorRow>,
     vendor_edit_id: String,
     vf_name: String,
     vf_contact: String,
@@ -773,6 +777,7 @@ fn cash_tendered_cents(cash_text: &str, total: i64) -> i64 {
 ///   overpay for change; non-cash must equal the total);
 /// * both set: split rules (cash may overpay, non-cash
 ///   total may not exceed the sale total).
+///
 /// Returns the resolved (kind, cents) tenders in column
 /// order plus change due, or a plain-language refusal.
 fn resolve_two_tenders(

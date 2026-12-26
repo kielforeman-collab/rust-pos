@@ -49,9 +49,7 @@ pub(crate) fn load_override_users(path: &str) -> Vec<(String, String)> {
     Vec::new()
 }
 
-pub(crate) fn load_db(
-    path: &str,
-) -> (
+pub(crate) type LoadedDb = (
     Vec<Product>,
     Vec<Customer>,
     Vec<String>,
@@ -60,7 +58,9 @@ pub(crate) fn load_db(
     String,
     f64,
     [String; 6], // code, country, region, postal, currency, timezone
-) {
+);
+
+pub(crate) fn load_db(path: &str) -> LoadedDb {
     let t = Instant::now();
     // Slice 12 first run: a missing/empty DB path is a fresh
     // install, not a crash — empty catalog, generated store/org

@@ -13,7 +13,6 @@ pub(crate) fn db_user_count(path: &str) -> Option<i64> {
 /// Disposable-DB end-to-end checkout proof: fresh file, first-admin
 /// setup there (throwaway), one seeded product, cash sale through the
 /// same HTTP path the GUI uses. Never touches a real store DB.
-
 pub(crate) fn selftest_checkout() -> i32 {
     let dir = std::env::temp_dir().join("rust-pos-egui-selftest");
     let _ = std::fs::create_dir_all(&dir);
