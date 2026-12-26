@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use rp_auth_http::AuthSession;
-use rp_db::models::{PortalPaymentRow, Product, StatementRow, TintFormula, Transaction};
+use rp_db::models::{PortalPaymentRow, StatementRow, TintFormula, Transaction};
 use rp_portal::{BillPayIntent, BillPayResult, BopisOrderRequest, MobileKpis, ReorderRequest};
 use uuid::Uuid;
 
@@ -14,6 +14,7 @@ use super::{ErrorResponse, HandlerResult, StoreQuery, err_response, store_or_def
 use rp_edge::edge::Edge;
 use rp_edge::portal::{
     BopisOrderResponse, BopisOrderView, PortalCustomerView, PortalReorderResponse,
+    PublicBopisOrderView, PublicCatalogProduct,
 };
 
 // --- contractor portal / BOPIS / mobile KPIs (Phase 5, v0.6) -------------
@@ -121,8 +122,20 @@ pub(super) async fn portal_pay_bill(
         .map_err(err_response)
 }
 
-pub(super) async fn catalog_products(State(edge): State<Arc<Edge>>) -> HandlerResult<Vec<Product>> {
-    edge.catalog_products()
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct CatalogQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Public catalog (audit S1): stripped DTOs, paginated
+/// (`?limit=&offset=`, limit clamped server-side), rate-limited
+/// in the router.
+pub(super) async fn catalog_products(
+    State(edge): State<Arc<Edge>>,
+    Query(query): Query<CatalogQuery>,
+) -> HandlerResult<Vec<PublicCatalogProduct>> {
+    edge.catalog_products(query.limit, query.offset)
         .await
         .map(Json)
         .map_err(err_response)
@@ -138,11 +151,24 @@ pub(super) async fn bopis_order_create(
         .map_err(err_response)
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct BopisLookupQuery {
+    pub contact: Option<String>,
+}
+
+/// Public BOPIS status lookup (audit S1): requires
+/// `?contact=` matching the checkout contact; returns the
+/// stripped view (no line costs, no guest PII). A missing or
+/// wrong contact is indistinguishable from an unknown id.
 pub(super) async fn bopis_order_get(
     State(edge): State<Arc<Edge>>,
     Path(id): Path<Uuid>,
-) -> HandlerResult<BopisOrderView> {
-    edge.bopis_order(id).await.map(Json).map_err(err_response)
+    Query(query): Query<BopisLookupQuery>,
+) -> HandlerResult<PublicBopisOrderView> {
+    edge.public_bopis_order(id, query.contact.as_deref().unwrap_or_default())
+        .await
+        .map(Json)
+        .map_err(err_response)
 }
 
 pub(super) async fn bopis_pickup_complete(

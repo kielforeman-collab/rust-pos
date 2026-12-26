@@ -302,9 +302,12 @@ impl App {
                     ui.label(
                         egui::RichText::new(
                             "Password is write-only: masked, never shown back or logged; \
-                                     blank keeps the saved one. Queued mail is not sent yet — \
-                                     saving settings does not mark anything sent; the sent-log \
-                                     status (left) is the truth.",
+                                     blank keeps the saved one. WARNING: a saved password is \
+                                     stored plaintext in the store database, so backups contain \
+                                     it — treat backups as credential-bearing, or clear these \
+                                     settings and use RP_SMTP_* environment variables. Queued \
+                                     mail is not sent yet — saving settings does not mark \
+                                     anything sent; the sent-log status (left) is the truth.",
                         )
                         .size(15.0)
                         .color(theme.muted),

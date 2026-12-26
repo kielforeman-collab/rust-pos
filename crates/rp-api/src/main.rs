@@ -77,6 +77,9 @@ async fn main() {
         eprintln!("rp-api: invalid HTTP hardening configuration: {err}");
         std::process::exit(2);
     }
+    if let Some(warning) = rp_auth_http::plain_http_exposure_warning(cli.listen, &hardening) {
+        eprintln!("rp-api: {warning}");
+    }
     let router = rp_api::create_router_with_hardening(state, hardening);
     let listener = tokio::net::TcpListener::bind(cli.listen)
         .await

@@ -57,8 +57,9 @@ pub use csrf::{
 
 pub use hardening::{
     AuthRateLimitConfig, AuthRateLimiter, DEFAULT_AUTH_RATE_LIMIT_MAX,
-    DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS, DEFAULT_MAX_BODY_BYTES, HttpHardeningConfig,
-    apply_http_hardening, auth_rate_limit,
+    DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS, DEFAULT_MAX_BODY_BYTES, DEFAULT_PUBLIC_RATE_LIMIT_MAX,
+    HttpHardeningConfig, apply_http_hardening, auth_rate_limit, plain_http_exposure_warning,
+    rate_limit,
 };
 
 /// Identity inserted on routes that accept either a staff session or a

@@ -96,6 +96,168 @@ pub struct BopisOrderView {
     pub contact: String,
 }
 
+/// One product on the public storefront catalog (audit S1).
+/// Deliberately a stripped DTO, never the `Product` row: no
+/// wholesale cost (`standard_cost` / `avg_cost`), no
+/// `min_margin_pct`, no vendor/department ids, and no
+/// `source_metadata` (the raw price-list columns can carry cost
+/// fields). Only what a guest needs to browse and order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicCatalogProduct {
+    pub id: Uuid,
+    pub sku: String,
+    pub manufacturer_code: Option<String>,
+    pub name: String,
+    pub base_uom: String,
+    pub list_price: Decimal,
+    pub msrp: Option<Decimal>,
+    pub category: Option<String>,
+    pub sheen: Option<String>,
+    pub container_volume_ml: Option<i32>,
+    pub is_active: bool,
+}
+
+impl From<&Product> for PublicCatalogProduct {
+    fn from(p: &Product) -> Self {
+        Self {
+            id: p.id,
+            sku: p.sku.clone(),
+            manufacturer_code: p.manufacturer_code.clone(),
+            name: p.name.clone(),
+            base_uom: p.base_uom.clone(),
+            list_price: p.list_price,
+            msrp: p.msrp,
+            category: p.category.clone(),
+            sheen: p.sheen.clone(),
+            container_volume_ml: p.container_volume_ml,
+            is_active: p.is_active,
+        }
+    }
+}
+
+/// Default / maximum page size for `GET /catalog/products`.
+pub const CATALOG_DEFAULT_LIMIT: usize = 500;
+pub const CATALOG_MAX_LIMIT: usize = 1000;
+
+/// Public BOPIS order header (audit S1): totals and status only —
+/// no org/store/till/customer/job/salesperson/cashier ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicBopisOrderHeader {
+    pub id: Uuid,
+    pub doc_number: String,
+    pub doc_type: String,
+    pub status: String,
+    pub currency: String,
+    pub subtotal: Decimal,
+    pub tax_total: Decimal,
+    pub eco_fee_total: Decimal,
+    pub grand_total: Decimal,
+    pub fulfillment_mode: String,
+    pub scheduled_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Public BOPIS order line (audit S1): no `base_unit_cost` /
+/// `tint_unit_cost`, no prompt/vertical JSON, no formula or
+/// linked-PO ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicBopisOrderLine {
+    pub id: Uuid,
+    pub line_no: i32,
+    pub product_id: Uuid,
+    pub description: String,
+    pub qty: Decimal,
+    pub uom_code: String,
+    pub unit_price: Decimal,
+    pub discount_amount: Decimal,
+    pub tax_amount: Decimal,
+    pub eco_fee_amount: Decimal,
+    pub line_total: Decimal,
+    pub fulfilled_qty: Decimal,
+}
+
+/// What the unauthenticated `GET /bopis/orders/{id}` returns
+/// (audit S1): the stripped order + lines, and **no guest PII** —
+/// `pickup_name` / `contact` are never serialized here. The
+/// caller must present the contact used at checkout (see
+/// [`Edge::public_bopis_order`]); the counter's staff-gated
+/// pickup flow keeps the full [`BopisOrderView`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicBopisOrderView {
+    pub order: PublicBopisOrderHeader,
+    pub lines: Vec<PublicBopisOrderLine>,
+}
+
+impl From<&BopisOrderView> for PublicBopisOrderView {
+    fn from(view: &BopisOrderView) -> Self {
+        let o = &view.order;
+        Self {
+            order: PublicBopisOrderHeader {
+                id: o.id,
+                doc_number: o.doc_number.clone(),
+                doc_type: o.doc_type.clone(),
+                status: o.status.clone(),
+                currency: o.currency.clone(),
+                subtotal: o.subtotal,
+                tax_total: o.tax_total,
+                eco_fee_total: o.eco_fee_total,
+                grand_total: o.grand_total,
+                fulfillment_mode: o.fulfillment_mode.clone(),
+                scheduled_at: o.scheduled_at,
+                completed_at: o.completed_at,
+                created_at: o.created_at,
+            },
+            lines: view
+                .lines
+                .iter()
+                .map(|l| PublicBopisOrderLine {
+                    id: l.id,
+                    line_no: l.line_no,
+                    product_id: l.product_id,
+                    description: l.description.clone(),
+                    qty: l.qty,
+                    uom_code: l.uom_code.clone(),
+                    unit_price: l.unit_price,
+                    discount_amount: l.discount_amount,
+                    tax_amount: l.tax_amount,
+                    eco_fee_amount: l.eco_fee_amount,
+                    line_total: l.line_total,
+                    fulfilled_qty: l.fulfilled_qty,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Normalize a BOPIS contact for comparison: trim + lowercase;
+/// phone-shaped contacts (no `@`) compare on digits only, so
+/// `+1 (604) 555-0100` matches `16045550100`.
+fn normalize_contact(contact: &str) -> String {
+    let trimmed = contact.trim().to_ascii_lowercase();
+    if trimmed.contains('@') {
+        trimmed
+    } else {
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 7 { digits } else { trimmed }
+    }
+}
+
+/// Constant-time-ish equality for the contact check (lengths of
+/// normalized contacts are not secret; content is compared
+/// without early exit).
+fn contact_matches(stored: &str, presented: &str) -> bool {
+    let a = normalize_contact(stored);
+    let b = normalize_contact(presented);
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 fn next_doc_number(count: i64) -> String {
     format!("TX-{:06}", count + 1)
 }
@@ -361,12 +523,32 @@ impl Edge {
     }
 
     /// The public catalog the BOPIS storefront browses: active
-    /// products for the org, cheapest first by SKU.
-    pub async fn catalog_products(&self) -> Result<Vec<Product>, EdgeError> {
+    /// products for the org, by SKU, as stripped
+    /// [`PublicCatalogProduct`] DTOs (audit S1 — never the full
+    /// `Product` row with wholesale cost/margin/vendor fields).
+    /// Paginated: `limit` is clamped to
+    /// `1..=CATALOG_MAX_LIMIT` (default
+    /// [`CATALOG_DEFAULT_LIMIT`] when `None`), `offset` defaults
+    /// to 0. Callers page with `offset += limit` until a short
+    /// page comes back.
+    pub async fn catalog_products(
+        &self,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<PublicCatalogProduct>, EdgeError> {
+        let limit = limit
+            .unwrap_or(CATALOG_DEFAULT_LIMIT)
+            .clamp(1, CATALOG_MAX_LIMIT);
+        let offset = offset.unwrap_or(0);
         let mut products = rp_db::list_products_for_org(self.pool(), self.config().org_id).await?;
         products.retain(|p| p.is_active);
         products.sort_by(|a, b| a.sku.cmp(&b.sku));
-        Ok(products)
+        Ok(products
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(PublicCatalogProduct::from)
+            .collect())
     }
 
     /// Place a BOPIS pickup order: price the lines, authorize the
@@ -571,6 +753,26 @@ impl Edge {
             pickup_name: pickup.pickup_name,
             contact: pickup.contact,
         })
+    }
+
+    /// Public BOPIS status lookup (audit S1): the caller must
+    /// present the contact (email or phone) used at checkout.
+    /// A missing/wrong contact answers exactly like an unknown
+    /// order id, so the endpoint is not an oracle for which ids
+    /// exist or whose they are. The response is the stripped
+    /// [`PublicBopisOrderView`] — no line costs, no guest PII.
+    pub async fn public_bopis_order(
+        &self,
+        order_id: Uuid,
+        contact: &str,
+    ) -> Result<PublicBopisOrderView, EdgeError> {
+        let view = self.bopis_order(order_id).await?;
+        if !contact_matches(&view.contact, contact) {
+            return Err(EdgeError::from(PortalError::OrderNotFound(
+                order_id.to_string(),
+            )));
+        }
+        Ok(PublicBopisOrderView::from(&view))
     }
 
     /// Complete a BOPIS pickup at the counter: the stock moves
@@ -833,5 +1035,27 @@ fn formula_line(
         manual_discount_reason: None,
         manual_unit_price: None,
         prompt_answers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod public_bopis_tests {
+    use super::{contact_matches, normalize_contact};
+
+    #[test]
+    fn contact_matching_normalizes_email_and_phone() {
+        assert!(contact_matches(
+            "Dana@Example.Invalid",
+            " dana@example.invalid "
+        ));
+        assert!(contact_matches("+1 (604) 555-0100", "16045550100"));
+        assert!(contact_matches("604-555-0100", "6045550100"));
+        assert!(!contact_matches(
+            "dana@example.invalid",
+            "other@example.invalid"
+        ));
+        assert!(!contact_matches("dana@example.invalid", ""));
+        assert!(!contact_matches("", ""));
+        assert_eq!(normalize_contact(" A@B.C "), "a@b.c");
     }
 }

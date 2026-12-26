@@ -6,16 +6,20 @@
 
 export type Money = { amount: string; currency: 'Usd' | 'Cad' }
 
-/** A catalog product: the public fields of the edge `Product` row. */
+/** A catalog product: the stripped public DTO (audit S1) — no
+ * wholesale cost, margin, vendor, or org fields ever reach the
+ * storefront. */
 export interface CatalogProduct {
   id: string
-  org_id: string
   sku: string
   manufacturer_code: string | null
   name: string
   base_uom: string
   list_price: string
-  standard_cost: string
+  msrp: string | null
+  category: string | null
+  sheen: string | null
+  container_volume_ml: number | null
   is_active: boolean
 }
 
@@ -59,11 +63,20 @@ export interface BopisOrderLine {
   fulfilled_qty: string
 }
 
+/** Staff-gated complete-pickup response: full view incl. pickup
+ * details for the counter. */
 export interface BopisOrderView {
   order: BopisOrderHeader
   lines: BopisOrderLine[]
   pickup_name: string
   contact: string
+}
+
+/** Public status lookup response (audit S1): contact-verified,
+ * and carries no guest PII and no line costs. */
+export interface PublicBopisOrderView {
+  order: BopisOrderHeader
+  lines: BopisOrderLine[]
 }
 
 // --- Exact decimal-string arithmetic (BigInt, no floats) ---------------

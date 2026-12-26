@@ -8,6 +8,35 @@ use crate::config::config_get;
 /// as reported (fractional shots preserved as text).
 /// Resolve MCP command: env > config file (colorx_mcp/sansin_mcp) >
 /// auto-discovered install (ColorX colorx-mcp / Sansin tint-mcp).
+/// Audit S4: a GUI-saved MCP command must name the expected tint
+/// binary (`colorx-mcp` / `tint-mcp`, optional `.exe`) — never an
+/// arbitrary program. Arguments are passed exec-style (no shell),
+/// but shell metacharacters are refused anyway. The env-var form
+/// is operator/OS-level configuration and is not gated here;
+/// autodiscovery only ever returns the expected binaries.
+pub(crate) fn validate_mcp_command(system: &str, cmd: &str) -> Result<(), String> {
+    let sansin = system.to_lowercase().contains("sansin");
+    let expected = if sansin { "tint-mcp" } else { "colorx-mcp" };
+    let mut parts = cmd.split_whitespace();
+    let prog = parts.next().unwrap_or("");
+    if prog.is_empty() {
+        return Ok(()); // blank = autodiscover
+    }
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if base != expected {
+        return Err(format!(
+            "{system} MCP command must run {expected} (got {prog}) — arbitrary commands are not allowed"
+        ));
+    }
+    if cmd.chars().any(|c| ";|&$`<>\n\r".contains(c)) {
+        return Err(format!(
+            "{system} MCP command contains shell characters — refused"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn mcp_cmd(system: &str) -> Result<String, String> {
     let sansin = system.to_lowercase().contains("sansin");
     let var = if sansin {
@@ -24,6 +53,9 @@ pub(crate) fn mcp_cmd(system: &str) -> Result<String, String> {
     // the env var above still overrides both.
     let key = if sansin { "sansin_mcp" } else { "colorx_mcp" };
     if let Some(v) = config_get(key) {
+        // Defense in depth (S4): even a hand-edited config file
+        // cannot point the till at an arbitrary program.
+        validate_mcp_command(system, &v)?;
         return Ok(v);
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -521,4 +553,28 @@ pub(crate) fn parse_formula_colorants(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod mcp_validation_tests {
+    use super::validate_mcp_command;
+
+    #[test]
+    fn allows_blank_and_expected_binaries() {
+        assert!(validate_mcp_command("ColorX", "").is_ok());
+        assert!(validate_mcp_command("ColorX", "   ").is_ok());
+        assert!(validate_mcp_command("ColorX", "/usr/local/bin/colorx-mcp --stdio").is_ok());
+        assert!(validate_mcp_command("Sansin", "tint-mcp.exe").is_ok());
+        assert!(validate_mcp_command("Sansin", r"C:\tools\tint-mcp.exe").is_ok());
+    }
+
+    #[test]
+    fn rejects_arbitrary_binaries_and_shell_metacharacters() {
+        assert!(validate_mcp_command("ColorX", "/bin/sh -c id").is_err());
+        assert!(validate_mcp_command("ColorX", "tint-mcp").is_err());
+        assert!(validate_mcp_command("Sansin", "colorx-mcp").is_err());
+        assert!(validate_mcp_command("Sansin", "tint-mcp; rm -rf /").is_err());
+        assert!(validate_mcp_command("ColorX", "colorx-mcp $(whoami)").is_err());
+        assert!(validate_mcp_command("ColorX", "colorx-mcp\nid").is_err());
+    }
 }
