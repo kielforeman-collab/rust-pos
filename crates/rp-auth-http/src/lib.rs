@@ -9,7 +9,7 @@
 //! * [`gate`] — an axum middleware (used with
 //!   `middleware::from_fn_with_state`) that validates
 //!   `Authorization: Bearer rsp_...` via
-//!   [`rp_db::validate_session_token`], rejects missing / invalid /
+//!   [`rp_db_core::validate_session_token`], rejects missing / invalid /
 //!   expired / revoked tokens with **401 JSON**, enforces the
 //!   route group's [`AuthRule`] with **403 JSON** (never 403 for a
 //!   missing token), and inserts the validated [`AuthSession`] into
@@ -38,13 +38,14 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, body::Body};
 use chrono::{DateTime, Utc};
 use rp_auth::{AuthError, Permission, Role, Session};
-use rp_db::AnyPool;
+use rp_db_core::AnyPool;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 pub mod csrf;
 pub mod hardening;
+#[cfg(feature = "test-support")]
 pub mod test_support;
 
 pub use csrf::{
@@ -390,7 +391,7 @@ pub fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
 /// override verify, Wave 6 #22): the handler validates the token
 /// itself to name the audit actor, without making the route
 /// require a session. Returns the raw token; validate it with
-/// `rp_db::validate_session_token` before trusting it.
+/// `rp_db_core::validate_session_token` before trusting it.
 pub fn presented_session_token(headers: &HeaderMap) -> Option<String> {
     bearer_token(headers).or_else(|| cookie_session_token(headers))
 }
@@ -398,8 +399,8 @@ pub fn presented_session_token(headers: &HeaderMap) -> Option<String> {
 /// Validate the bearer token and enforce the route group's rule.
 ///
 /// * No pool → 503 (HQ started without `--db`).
-/// * No token, or a token `rp_db::validate_session_token` /
-///   `rp_db::validate_service_token` rejects (unknown / expired /
+/// * No token, or a token `rp_db_core::validate_session_token` /
+///   `rp_db_core::validate_service_token` rejects (unknown / expired /
 ///   revoked / inactive user) → **401**. The token failures are
 ///   deliberately one response: callers must not distinguish them.
 /// * Valid token, wrong role or unpermitted service-token scope → **403**.
@@ -429,7 +430,7 @@ pub async fn gate(State(gate): State<Gate>, mut req: Request<Body>, next: Next) 
     };
 
     if token.starts_with(rp_auth::SERVICE_TOKEN_PREFIX) {
-        let service_token = match rp_db::validate_service_token(pool, &token).await {
+        let service_token = match rp_db_core::validate_service_token(pool, &token).await {
             Ok(t) => t,
             Err(AuthError::InvalidSession | AuthError::AccountInactive) => {
                 return unauthenticated();
@@ -460,7 +461,7 @@ pub async fn gate(State(gate): State<Gate>, mut req: Request<Body>, next: Next) 
         return next.run(req).await;
     }
 
-    let session = match rp_db::validate_session_token(pool, &token).await {
+    let session = match rp_db_core::validate_session_token(pool, &token).await {
         Ok(session) => session,
         Err(AuthError::InvalidSession | AuthError::AccountInactive) => {
             return unauthenticated();
@@ -517,7 +518,7 @@ pub async fn gate(State(gate): State<Gate>, mut req: Request<Body>, next: Next) 
 /// — browser clients ignore it in favour of the httpOnly session
 /// cookie set alongside this response; the native Tauri shell keeps
 /// it in memory only) plus the identity the session carries. Built
-/// from [`rp_db::LoginOutcome`].
+/// from [`rp_db_core::LoginOutcome`].
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct LoginResponse {
     pub token: String,
@@ -538,14 +539,14 @@ pub struct LoginResponse {
 }
 
 impl LoginResponse {
-    pub fn from_outcome(outcome: &rp_db::LoginOutcome) -> Self {
+    pub fn from_outcome(outcome: &rp_db_core::LoginOutcome) -> Self {
         Self::from_outcome_with_csrf(outcome, None)
     }
 
     /// [`from_outcome`] with the CSRF token minted for this
     /// session — the variant the HTTP login handlers use.
     pub fn from_outcome_with_csrf(
-        outcome: &rp_db::LoginOutcome,
+        outcome: &rp_db_core::LoginOutcome,
         csrf_token: Option<String>,
     ) -> Self {
         Self {
@@ -631,22 +632,22 @@ pub fn login_error(err: AuthError) -> (StatusCode, Json<ErrorBody>) {
     }
 }
 
-/// Map a first-run setup [`rp_db::SetupError`] to an HTTP status
+/// Map a first-run setup [`rp_db_core::SetupError`] to an HTTP status
 /// and message. Already-setup is **409** (and creates nothing),
 /// bad input is **400**, and a database failure is a **500**
 /// without the DB text (it can name tables).
-pub fn setup_error(err: rp_db::SetupError) -> (StatusCode, Json<ErrorBody>) {
+pub fn setup_error(err: rp_db_core::SetupError) -> (StatusCode, Json<ErrorBody>) {
     match err {
-        rp_db::SetupError::AlreadySetup => (
+        rp_db_core::SetupError::AlreadySetup => (
             StatusCode::CONFLICT,
             Json(ErrorBody {
                 error: "setup already complete — a user already exists".to_string(),
             }),
         ),
-        rp_db::SetupError::InvalidInput(message) => {
+        rp_db_core::SetupError::InvalidInput(message) => {
             (StatusCode::BAD_REQUEST, Json(ErrorBody { error: message }))
         }
-        rp_db::SetupError::Database(_) => (
+        rp_db_core::SetupError::Database(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 error: "setup failed".to_string(),
@@ -663,7 +664,7 @@ pub fn setup_error(err: rp_db::SetupError) -> (StatusCode, Json<ErrorBody>) {
 pub async fn setup_status_response(
     pool: &AnyPool,
 ) -> Result<Json<SetupStatusResponse>, (StatusCode, Json<ErrorBody>)> {
-    match rp_db::count_users(pool).await {
+    match rp_db_core::count_users(pool).await {
         Ok(count) => Ok(Json(SetupStatusResponse {
             needs_setup: count == 0,
         })),
@@ -682,13 +683,13 @@ pub async fn setup_status_response(
 /// /pos/auth/setup`) and HQ (`POST /api/v1/auth/setup`) handlers;
 /// the caller only supplies the pool and its configured org id.
 /// Success is **201**; a second setup is **409** and creates
-/// nothing (see [`rp_db::setup_first_admin`]).
+/// nothing (see [`rp_db_core::setup_first_admin`]).
 pub async fn setup_admin_response(
     pool: &AnyPool,
     org_id: Uuid,
     body: SetupRequest,
 ) -> Result<(StatusCode, Json<LoginResponse>), (StatusCode, Json<ErrorBody>)> {
-    rp_db::setup_first_admin(
+    rp_db_core::setup_first_admin(
         pool,
         org_id,
         &body.email,
@@ -710,7 +711,7 @@ pub async fn setup_admin_response(
 /// always Admin — and unknown fields are rejected, so a `role`
 /// parameter cannot slip through silently. `display_name` is
 /// optional: when missing or blank it defaults to the email local
-/// part (see [`rp_db::setup_first_admin`]).
+/// part (see [`rp_db_core::setup_first_admin`]).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetupRequest {

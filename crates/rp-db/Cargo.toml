@@ -12,6 +12,7 @@ rp-ar = { workspace = true }
 rp-auth = { workspace = true }
 rp-domain = { workspace = true }
 rp-crm = { workspace = true }
+rp-db-core = { workspace = true }
 rp-delivery = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }

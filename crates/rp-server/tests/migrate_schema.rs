@@ -35,7 +35,7 @@ fn migrate_schema_applies_once_then_reports_up_to_date() {
     // Expected set derived from the migration files on disk, so adding
     // a migration never breaks this test with a stale hardcoded list.
     let migrations_dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rp-db/migrations/sqlite");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rp-db-core/migrations/sqlite");
     let mut expected: Vec<i64> = std::fs::read_dir(&migrations_dir)
         .expect("read sqlite migrations dir")
         .filter_map(|entry| {

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rp-ar",
     "crates/rp-domain",
+    "crates/rp-db-core",
     "crates/rp-db",
     "crates/rp-auth",
     "crates/rp-auth-http",
@@ -56,6 +57,7 @@ rp-delivery = { path = "crates/rp-delivery" }
 rp-accounting = { path = "crates/rp-accounting" }
 rp-api = { path = "crates/rp-api" }
 rp-db = { path = "crates/rp-db" }
+rp-db-core = { path = "crates/rp-db-core" }
 rp-domain = { path = "crates/rp-domain" }
 rp-edge = { path = "crates/rp-edge" }
 rp-edge-http = { path = "crates/rp-edge-http" }

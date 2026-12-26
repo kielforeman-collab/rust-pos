@@ -27,7 +27,7 @@ utoipa = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-rp-auth-http = { workspace = true }
+rp-auth-http = { workspace = true, features = ["test-support"] }
 rp-sync = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
