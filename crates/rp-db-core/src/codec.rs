@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::models::{ColorCatalogEntry, Colorant, TintFormula};
 
-pub(crate) fn bool_col(row: &AnyRow, name: &str) -> Result<bool, DbError> {
+pub fn bool_col(row: &AnyRow, name: &str) -> Result<bool, DbError> {
     // PostgreSQL returns a native bool; SQLite returns INTEGER 0/1
     // (reported as BIGINT), so try bool first, then integer.
     if let Ok(value) = row.try_get::<bool, _>(name) {
@@ -30,7 +30,7 @@ pub(crate) fn bool_col(row: &AnyRow, name: &str) -> Result<bool, DbError> {
     Ok(value != 0)
 }
 
-pub(crate) fn color_from_row(row: &AnyRow) -> Result<ColorCatalogEntry, DbError> {
+pub fn color_from_row(row: &AnyRow) -> Result<ColorCatalogEntry, DbError> {
     Ok(ColorCatalogEntry {
         id: uuid_col(row, "id")?,
         org_id: uuid_col(row, "org_id")?,
@@ -43,7 +43,7 @@ pub(crate) fn color_from_row(row: &AnyRow) -> Result<ColorCatalogEntry, DbError>
     })
 }
 
-pub(crate) fn colorant_from_row(row: &AnyRow) -> Result<Colorant, DbError> {
+pub fn colorant_from_row(row: &AnyRow) -> Result<Colorant, DbError> {
     Ok(Colorant {
         id: uuid_col(row, "id")?,
         org_id: uuid_col(row, "org_id")?,
@@ -55,7 +55,7 @@ pub(crate) fn colorant_from_row(row: &AnyRow) -> Result<Colorant, DbError> {
     })
 }
 
-pub(crate) fn tint_formula_from_row(row: &AnyRow) -> Result<TintFormula, DbError> {
+pub fn tint_formula_from_row(row: &AnyRow) -> Result<TintFormula, DbError> {
     Ok(TintFormula {
         id: uuid_col(row, "id")?,
         org_id: uuid_col(row, "org_id")?,
@@ -85,7 +85,7 @@ pub fn uuid_str(id: Uuid) -> String {
     id.to_string()
 }
 
-pub(crate) fn opt_uuid_str(id: Option<Uuid>) -> Option<String> {
+pub fn opt_uuid_str(id: Option<Uuid>) -> Option<String> {
     id.map(|i| i.to_string())
 }
 
@@ -93,7 +93,7 @@ pub fn dec_str(amount: Decimal) -> String {
     amount.to_string()
 }
 
-pub(crate) fn opt_dec_str(amount: Option<Decimal>) -> Option<String> {
+pub fn opt_dec_str(amount: Option<Decimal>) -> Option<String> {
     amount.map(|a| a.to_string())
 }
 
@@ -101,7 +101,7 @@ pub fn dt_str(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339()
 }
 
-pub(crate) fn opt_dt_str(dt: Option<DateTime<Utc>>) -> Option<String> {
+pub fn opt_dt_str(dt: Option<DateTime<Utc>>) -> Option<String> {
     dt.map(|d| d.to_rfc3339())
 }
 
@@ -115,12 +115,12 @@ pub fn opt_text_col(row: &AnyRow, name: &str) -> Result<Option<String>, DbError>
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
-pub(crate) fn uuid_col(row: &AnyRow, name: &str) -> Result<Uuid, DbError> {
+pub fn uuid_col(row: &AnyRow, name: &str) -> Result<Uuid, DbError> {
     Uuid::parse_str(&text_col(row, name)?)
         .map_err(|e| DbError::InvalidData(format!("column {name} is not a UUID: {e}")))
 }
 
-pub(crate) fn opt_uuid_col(row: &AnyRow, name: &str) -> Result<Option<Uuid>, DbError> {
+pub fn opt_uuid_col(row: &AnyRow, name: &str) -> Result<Option<Uuid>, DbError> {
     match opt_text_col(row, name)? {
         None => Ok(None),
         Some(text) => Uuid::parse_str(&text)
@@ -129,12 +129,12 @@ pub(crate) fn opt_uuid_col(row: &AnyRow, name: &str) -> Result<Option<Uuid>, DbE
     }
 }
 
-pub(crate) fn dec_col(row: &AnyRow, name: &str) -> Result<Decimal, DbError> {
+pub fn dec_col(row: &AnyRow, name: &str) -> Result<Decimal, DbError> {
     Decimal::from_str(&text_col(row, name)?)
         .map_err(|e| DbError::InvalidData(format!("column {name} is not a decimal: {e}")))
 }
 
-pub(crate) fn opt_dec_col(row: &AnyRow, name: &str) -> Result<Option<Decimal>, DbError> {
+pub fn opt_dec_col(row: &AnyRow, name: &str) -> Result<Option<Decimal>, DbError> {
     match opt_text_col(row, name)? {
         None => Ok(None),
         Some(text) => Decimal::from_str(&text)
@@ -143,14 +143,14 @@ pub(crate) fn opt_dec_col(row: &AnyRow, name: &str) -> Result<Option<Decimal>, D
     }
 }
 
-pub(crate) fn dt_col(row: &AnyRow, name: &str) -> Result<DateTime<Utc>, DbError> {
+pub fn dt_col(row: &AnyRow, name: &str) -> Result<DateTime<Utc>, DbError> {
     let text = text_col(row, name)?;
     DateTime::parse_from_rfc3339(&text)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| DbError::InvalidData(format!("column {name} is not RFC 3339: {e}")))
 }
 
-pub(crate) fn opt_dt_col(row: &AnyRow, name: &str) -> Result<Option<DateTime<Utc>>, DbError> {
+pub fn opt_dt_col(row: &AnyRow, name: &str) -> Result<Option<DateTime<Utc>>, DbError> {
     match opt_text_col(row, name)? {
         None => Ok(None),
         Some(text) => DateTime::parse_from_rfc3339(&text)
@@ -159,23 +159,23 @@ pub(crate) fn opt_dt_col(row: &AnyRow, name: &str) -> Result<Option<DateTime<Utc
     }
 }
 
-pub(crate) fn i32_col(row: &AnyRow, name: &str) -> Result<i32, DbError> {
+pub fn i32_col(row: &AnyRow, name: &str) -> Result<i32, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
-pub(crate) fn opt_i32_col(row: &AnyRow, name: &str) -> Result<Option<i32>, DbError> {
+pub fn opt_i32_col(row: &AnyRow, name: &str) -> Result<Option<i32>, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
-pub(crate) fn date_col(row: &AnyRow, name: &str) -> Result<NaiveDate, DbError> {
+pub fn date_col(row: &AnyRow, name: &str) -> Result<NaiveDate, DbError> {
     let text = text_col(row, name)?;
     NaiveDate::parse_from_str(&text, "%Y-%m-%d")
         .map_err(|e| DbError::InvalidData(format!("column {name} is not a date: {e}")))
 }
 
-pub(crate) fn opt_date_col(row: &AnyRow, name: &str) -> Result<Option<NaiveDate>, DbError> {
+pub fn opt_date_col(row: &AnyRow, name: &str) -> Result<Option<NaiveDate>, DbError> {
     match opt_text_col(row, name)? {
         None => Ok(None),
         Some(text) => NaiveDate::parse_from_str(&text, "%Y-%m-%d")
@@ -184,11 +184,11 @@ pub(crate) fn opt_date_col(row: &AnyRow, name: &str) -> Result<Option<NaiveDate>
     }
 }
 
-pub(crate) fn opt_date_str(date: Option<NaiveDate>) -> Option<String> {
+pub fn opt_date_str(date: Option<NaiveDate>) -> Option<String> {
     date.map(|d| d.to_string())
 }
 
-pub(crate) fn date_str(date: NaiveDate) -> String {
+pub fn date_str(date: NaiveDate) -> String {
     date.to_string()
 }
 
@@ -197,13 +197,13 @@ pub fn i64_col(row: &AnyRow, name: &str) -> Result<i64, DbError> {
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
-pub(crate) fn json_col(row: &AnyRow, name: &str) -> Result<serde_json::Value, DbError> {
+pub fn json_col(row: &AnyRow, name: &str) -> Result<serde_json::Value, DbError> {
     let text = text_col(row, name)?;
     serde_json::from_str(&text)
         .map_err(|e| DbError::InvalidData(format!("column {name} is not JSON: {e}")))
 }
 
-pub(crate) fn not_found(what: &str) -> impl Fn(sqlx::Error) -> DbError + '_ {
+pub fn not_found(what: &str) -> impl Fn(sqlx::Error) -> DbError + '_ {
     move |e| match e {
         sqlx::Error::RowNotFound => DbError::NotFound(what.to_string()),
         other => DbError::Sqlx(other),

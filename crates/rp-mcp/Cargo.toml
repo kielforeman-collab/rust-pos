@@ -9,7 +9,7 @@ description = "Read-only MCP server for Rust POS (stdio JSON-RPC, service-token 
 [dependencies]
 chrono = { workspace = true }
 rp-auth = { workspace = true }
-rp-db = { workspace = true }
+rp-db-core = { workspace = true }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

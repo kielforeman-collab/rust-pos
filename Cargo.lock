@@ -5039,6 +5039,7 @@ dependencies = [
  "rand 0.9.5",
  "rp-auth",
  "rp-db",
+ "rp-db-core",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -5085,6 +5086,25 @@ version = "1.6.2"
 dependencies = [
  "chrono",
  "rp-ar",
+ "rp-auth",
+ "rp-crm",
+ "rp-db-core",
+ "rp-delivery",
+ "rp-domain",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "rp-db-core"
+version = "1.6.2"
+dependencies = [
+ "chrono",
  "rp-auth",
  "rp-crm",
  "rp-delivery",
@@ -5258,7 +5278,7 @@ version = "1.6.2"
 dependencies = [
  "chrono",
  "rp-auth",
- "rp-db",
+ "rp-db-core",
  "rust_decimal",
  "serde_json",
  "sqlx",

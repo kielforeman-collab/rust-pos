@@ -33,7 +33,7 @@ const FORBIDDEN_TOKENS: &[&str] = &[
 ];
 
 fn migration_files() -> Vec<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rp-db-core/migrations");
     let mut files = Vec::new();
     for dialect in ["postgres", "sqlite"] {
         let dir = root.join(dialect);

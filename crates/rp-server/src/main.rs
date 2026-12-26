@@ -533,8 +533,8 @@ mod tests {
         let applied = applied_migration_versions(&pool).await;
         // Expected set derived from the migration files on disk, so
         // adding a migration never breaks this test with a stale list.
-        let migrations_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rp-db/migrations/sqlite");
+        let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rp-db-core/migrations/sqlite");
         let mut expected: Vec<i64> = std::fs::read_dir(&migrations_dir)
             .expect("read sqlite migrations dir")
             .filter_map(|entry| {

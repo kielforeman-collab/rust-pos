@@ -653,7 +653,7 @@ pub struct BopisOrderRow {
 /// `0.20` for Gold's 20% off list; the matching matrix rule stores
 /// the same discount as percent points (`20`) because
 /// `rp-domain::pricing::CalcMethod::PctOffList` takes percent — see
-/// [`crate::ensure_price_levels`].
+/// `rp_db::ensure_price_levels`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceLevel {
     pub id: Uuid,
@@ -923,7 +923,7 @@ pub struct PurchaseOrderRow {
 /// There is no `received_qty` column by design: received quantities
 /// are derived from the append-only `inventory_ledger`
 /// (`reason_type = 'po_receive'`, `reference_id` = PO id) — see
-/// [`crate::purchase_orders::po_received_by_product`].
+/// `rp_db::purchase_orders::po_received_by_product`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PurchaseOrderLineRow {
     pub id: Uuid,

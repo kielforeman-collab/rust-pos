@@ -34,7 +34,7 @@ async fn migration_0046_upgrades_existing_db_with_data() {
     let pool = connect("sqlite::memory:").await.unwrap();
 
     // --- Build a genuine pre-0046 database -------------------
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rp-db-core/migrations/sqlite");
     let all = Migrator::new(dir.as_path()).await.unwrap();
     assert!(all.version_exists(45), "0045 must exist");
     assert!(all.version_exists(46), "0046 must exist");

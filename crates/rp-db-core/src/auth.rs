@@ -199,7 +199,7 @@ pub async fn get_user_by_id(pool: &AnyPool, id: Uuid) -> Result<UserRow, DbError
         .fetch_one(pool)
         .await
         .map_err(not_found(&format!("user {id}")))?;
-    crate::repos::user_from_row(&row)
+    crate::org_store::user_from_row(&row)
 }
 
 /// The signed-in account's saved theme pick (`users.theme`,
@@ -237,7 +237,7 @@ pub async fn list_users_for_org(pool: &AnyPool, org_id: Uuid) -> Result<Vec<User
         .bind(uuid_str(org_id))
         .fetch_all(pool)
         .await?;
-    rows.iter().map(crate::repos::user_from_row).collect()
+    rows.iter().map(crate::org_store::user_from_row).collect()
 }
 
 /// How many users exist in total, across all orgs. The first-run

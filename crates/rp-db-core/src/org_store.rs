@@ -2,11 +2,10 @@ use sqlx::any::AnyRow;
 use sqlx::{AnyPool, Executor};
 use uuid::Uuid;
 
-use super::{
-    dt_col, dt_str, json_col, not_found, opt_dec_col, opt_dec_str, opt_i32_col, opt_text_col,
-    opt_uuid_col, opt_uuid_str, text_col, uuid_col, uuid_str,
+use crate::codec::{
+    bool_col, dt_col, dt_str, json_col, not_found, opt_dec_col, opt_dec_str, opt_i32_col,
+    opt_text_col, opt_uuid_col, opt_uuid_str, text_col, uuid_col, uuid_str,
 };
-use crate::codec::bool_col;
 use crate::error::DbError;
 use crate::models::{FinanceChargeSettings, HardwareSettings, Organization, Store, UserRow};
 

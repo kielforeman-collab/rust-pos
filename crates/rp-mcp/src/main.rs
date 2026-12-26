@@ -38,7 +38,7 @@ async fn main() {
         eprintln!("rp-mcp: --db and --token are required (or DATABASE_URL / RP_MCP_TOKEN)");
         std::process::exit(2);
     };
-    let pool = match rp_db::connect(&db).await {
+    let pool = match rp_db_core::connect(&db).await {
         Ok(pool) => pool,
         Err(err) => {
             eprintln!("rp-mcp: database connect failed: {err}");

@@ -39,15 +39,14 @@ use uuid::Uuid;
 
 mod ar_entries;
 mod customers;
-mod org_store;
 mod pricing;
 mod products;
 
 pub use ar_entries::*;
 pub use customers::*;
-pub use org_store::*;
 pub use pricing::*;
 pub use products::*;
+pub use rp_db_core::org_store::*;
 
 use crate::error::DbError;
 
@@ -154,12 +153,6 @@ pub(super) fn i32_col(row: &AnyRow, name: &str) -> Result<i32, DbError> {
 pub(super) fn opt_i32_col(row: &AnyRow, name: &str) -> Result<Option<i32>, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
-}
-
-pub(super) fn json_col(row: &AnyRow, name: &str) -> Result<serde_json::Value, DbError> {
-    let text = text_col(row, name)?;
-    serde_json::from_str(&text)
-        .map_err(|e| DbError::InvalidData(format!("column {name} is not JSON: {e}")))
 }
 
 pub(super) fn opt_json_col(row: &AnyRow, name: &str) -> Result<Option<serde_json::Value>, DbError> {

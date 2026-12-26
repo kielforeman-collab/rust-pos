@@ -16,7 +16,7 @@
 use std::str::FromStr;
 
 use chrono::Utc;
-use rp_db::AnyPool;
+use rp_db_core::AnyPool;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -33,7 +33,7 @@ pub struct McpServer {
 impl McpServer {
     /// Validate `raw_token` against the DB and require `mcp:read`.
     pub async fn authenticate(pool: AnyPool, raw_token: &str) -> Result<Self, String> {
-        let token = rp_db::validate_service_token(&pool, raw_token)
+        let token = rp_db_core::validate_service_token(&pool, raw_token)
             .await
             .map_err(|_| "invalid service token".to_string())?;
         if !token.has_scope(rp_auth::SCOPE_MCP_READ) {
@@ -509,8 +509,10 @@ mod tests {
     use super::*;
 
     async fn seeded() -> (McpServer, Uuid, Uuid, String) {
-        let pool = rp_db::connect("sqlite::memory:").await.unwrap();
-        rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
+        let pool = rp_db_core::connect("sqlite::memory:").await.unwrap();
+        rp_db_core::migrate(&pool, rp_db_core::Dialect::Sqlite)
+            .await
+            .unwrap();
         let (org, store, product, customer) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -623,7 +625,7 @@ mod tests {
             vec![Uuid::now_v7().to_string(), store.to_string()],
         )
         .await;
-        let (raw, _) = rp_db::create_service_token(
+        let (raw, _) = rp_db_core::create_service_token(
             &pool,
             org,
             store,
@@ -734,9 +736,11 @@ mod tests {
 
     #[tokio::test]
     async fn token_without_mcp_scope_is_rejected() {
-        let pool = rp_db::connect("sqlite::memory:").await.unwrap();
-        rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
-        let (raw, _) = rp_db::create_service_token(
+        let pool = rp_db_core::connect("sqlite::memory:").await.unwrap();
+        rp_db_core::migrate(&pool, rp_db_core::Dialect::Sqlite)
+            .await
+            .unwrap();
+        let (raw, _) = rp_db_core::create_service_token(
             &pool,
             Uuid::now_v7(),
             Uuid::now_v7(),
