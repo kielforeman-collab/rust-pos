@@ -110,9 +110,12 @@ async fn migration_0046_upgrades_existing_db_with_data() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    // 0047/0048 (slice 26 store settings) ride along on the same
-    // upgrade; 0046 itself is proven by the columns above.
-    assert_eq!(applied.last(), Some(&48), "applied: {applied:?}");
+    // Subsequent migrations (0047+) ride along on the same upgrade;
+    // 0046 itself is proven by the columns above and being recorded.
+    assert!(
+        applied.contains(&46) && applied.last().copied().unwrap_or(0) >= 46,
+        "applied: {applied:?}"
+    );
 
     // Old row intact, new fields NULL.
     let rows = rp_db::list_price_exceptions(
