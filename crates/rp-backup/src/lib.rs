@@ -36,6 +36,8 @@
 //! beyond what the database itself already holds (sessions are
 //! hashes; raw tokens are never stored).
 
+pub mod replica;
+
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -59,7 +61,7 @@ const BACKUP_PREFIX: &str = "rust-pos-backup-";
 const BACKUP_SUFFIX: &str = ".db";
 
 /// Errors a backup / restore operation can return. Mapped to
-/// [`crate::error::EdgeError`] by the Admin handlers (validation
+/// `rp_edge::EdgeError` by the Admin handlers (validation
 /// failures are 400s, missing files are 404s).
 #[derive(Debug, Error)]
 pub enum BackupError {
@@ -171,7 +173,7 @@ async fn checkpoint(pool: &AnyPool) -> Result<(), BackupError> {
 /// Is this a backup file name (`rust-pos-backup-*.db`, no path
 /// separators)? The only names a restore accepts. Shared with the
 /// replication module, which prunes only such names.
-pub(crate) fn is_backup_file_name(name: &str) -> bool {
+pub fn is_backup_file_name(name: &str) -> bool {
     name.starts_with(BACKUP_PREFIX)
         && name.ends_with(BACKUP_SUFFIX)
         && !name.contains('/')
@@ -316,7 +318,7 @@ pub async fn create_backup(
     // best-effort, after the local backup has succeeded — a
     // replication failure can never fail this backup. Unconfigured
     // targets are a no-op.
-    let _ = crate::backup_replica::replicate_after_backup(&info, backups_dir).await;
+    let _ = crate::replica::replicate_after_backup(&info, backups_dir).await;
     Ok(info)
 }
 
@@ -464,13 +466,13 @@ pub async fn apply_pending_restore(
 /// // rp-server ops.rs:
 /// runner.register(
 ///     JobDefinition {
-///         name: rp_edge::backup::BACKUP_JOB_NAME,
+///         name: rp_backup::BACKUP_JOB_NAME,
 ///         description: "Daily local SQLite backup (Admin restores from the Admin screen)",
 ///         schedule: Schedule::Daily { hour: 3, minute: 0 },
 ///     },
 ///     Arc::new(|ctx: &JobContext| {
 ///         Box::pin(async move {
-///             let info = rp_edge::backup::run_scheduled_backup(&ctx.pool, None)
+///             let info = rp_backup::run_scheduled_backup(&ctx.pool, None)
 ///                 .await
 ///                 .map_err(|e| JobError::Failed(e.to_string()))?;
 ///             Ok((

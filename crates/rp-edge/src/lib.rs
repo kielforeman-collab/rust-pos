@@ -39,8 +39,6 @@
 //! domain rules and the migration `0011_phase6` tables.
 
 pub mod ar;
-pub mod backup;
-pub mod backup_replica;
 pub mod bi;
 pub mod counter;
 pub mod crm;

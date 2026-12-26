@@ -6,6 +6,7 @@ members = [
     "crates/rp-db",
     "crates/rp-auth",
     "crates/rp-auth-http",
+    "crates/rp-backup",
     "crates/rp-api",
     "crates/rp-sync",
     "crates/rp-edge",
@@ -47,6 +48,7 @@ clap = { version = "4", features = ["derive"] }
 rp-ar = { path = "crates/rp-ar" }
 rp-auth = { path = "crates/rp-auth" }
 rp-auth-http = { path = "crates/rp-auth-http" }
+rp-backup = { path = "crates/rp-backup" }
 rp-crm = { path = "crates/rp-crm" }
 rp-delivery = { path = "crates/rp-delivery" }
 rp-accounting = { path = "crates/rp-accounting" }

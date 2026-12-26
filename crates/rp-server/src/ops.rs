@@ -117,13 +117,13 @@ pub(crate) struct JobsRunArgs {
 fn register_daily_sqlite_backup_job(runner: &JobRunner) {
     runner.register(
         JobDefinition {
-            name: rp_edge::backup::BACKUP_JOB_NAME,
+            name: rp_backup::BACKUP_JOB_NAME,
             description: "Daily local SQLite backup (Admin restores from the Admin screen)",
             schedule: Schedule::Daily { hour: 3, minute: 0 },
         },
         Arc::new(|ctx: &JobContext| {
             Box::pin(async move {
-                let info = rp_edge::backup::run_scheduled_backup(&ctx.pool, None)
+                let info = rp_backup::run_scheduled_backup(&ctx.pool, None)
                     .await
                     .map_err(|e| JobError::Failed(e.to_string()))?;
                 // Off-machine replication runs inside create_backup
@@ -132,9 +132,9 @@ fn register_daily_sqlite_backup_job(runner: &JobRunner) {
                 // copy left the machine. A missing status file just
                 // means replication is not configured.
                 let mut message = format!("backed up to {}", info.file_name);
-                if let Ok(Some(db_path)) = rp_edge::backup::sqlite_db_path(&ctx.pool).await {
-                    let dir = rp_edge::backup::backups_dir_for_db(&db_path);
-                    if let Some(summary) = rp_edge::backup_replica::replica_summary(&dir) {
+                if let Ok(Some(db_path)) = rp_backup::sqlite_db_path(&ctx.pool).await {
+                    let dir = rp_backup::backups_dir_for_db(&db_path);
+                    if let Some(summary) = rp_backup::replica::replica_summary(&dir) {
                         message.push_str(&format!("; {summary}"));
                     }
                 }

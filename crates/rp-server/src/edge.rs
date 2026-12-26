@@ -70,8 +70,8 @@ pub(crate) async fn run_edge(args: EdgeRunArgs) -> ! {
     // Staged backup restore (Admin screen): swap the file in before
     // any pool opens it. A corrupt staged file must not take the store
     // down — warn loudly, keep the live DB, leave the marker staged.
-    if let Ok(db_path) = rp_edge::backup::db_path_for_url(&config.db_url) {
-        match rp_edge::backup::apply_pending_restore(&db_path, org_id).await {
+    if let Ok(db_path) = rp_backup::db_path_for_url(&config.db_url) {
+        match rp_backup::apply_pending_restore(&db_path, org_id).await {
             Ok(Some(restored)) => println!(
                 "rp-server edge: restored database from backup {restored} (restart applied)"
             ),
