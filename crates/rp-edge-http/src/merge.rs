@@ -21,7 +21,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Extension, State};
 use rp_auth_http::AuthSession;
-use rp_db::{MergeOutcome, MergePreview};
+use rp_merge::{MergeOutcome, MergePreview};
 use serde::Deserialize;
 use uuid::Uuid;
 

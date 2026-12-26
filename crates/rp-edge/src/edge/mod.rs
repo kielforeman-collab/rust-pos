@@ -788,9 +788,9 @@ impl Edge {
     /// customer or a merged product line is rejected before
     /// pricing / authorization, naming the survivor to use.
     pub(crate) async fn ensure_sale_not_merged(&self, input: &SaleInput) -> Result<(), EdgeError> {
-        rp_db::ensure_customer_not_merged(&self.pool, input.customer_id).await?;
+        rp_merge::ensure_customer_not_merged(&self.pool, input.customer_id).await?;
         let product_ids: Vec<Uuid> = input.lines.iter().map(|line| line.product_id).collect();
-        rp_db::ensure_products_not_merged(&self.pool, &product_ids).await?;
+        rp_merge::ensure_products_not_merged(&self.pool, &product_ids).await?;
         Ok(())
     }
 

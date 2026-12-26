@@ -106,9 +106,9 @@ impl Edge {
         // merge the original rows name the survivor, so this
         // fires only for rows that still name the duplicate —
         // e.g. synced in after the merge.)
-        rp_db::ensure_customer_not_merged(&self.pool, original.customer_id).await?;
+        rp_merge::ensure_customer_not_merged(&self.pool, original.customer_id).await?;
         let return_product_ids: Vec<Uuid> = lines.iter().map(|line| line.product_id).collect();
-        rp_db::ensure_products_not_merged(&self.pool, &return_product_ids).await?;
+        rp_merge::ensure_products_not_merged(&self.pool, &return_product_ids).await?;
         let original_lines = rp_db::list_transaction_lines(&self.pool, original_tx_id).await?;
         // Net prior returns (migration `0041` link): cumulative
         // returned quantity per product and cumulative card

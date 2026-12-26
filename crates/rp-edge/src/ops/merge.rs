@@ -1,10 +1,10 @@
 //! Merge customers / merge inventory (Wave 9 #12): thin Edge
-//! wrappers over `rp_db::merge`, scoped to this edge's org/store.
+//! wrappers over `rp_merge`, scoped to this edge's org/store.
 //! The HTTP layer gates these Admin-only (`SystemAdmin`); the
 //! actor recorded in `merge_log` + the audit trail is the
 //! session user passed in by the handler, never a body field.
 
-use rp_db::{MergeOutcome, MergePreview};
+use rp_merge::{MergeOutcome, MergePreview};
 use uuid::Uuid;
 
 use crate::edge::Edge;
@@ -16,7 +16,7 @@ impl Edge {
         survivor_id: Uuid,
         duplicate_id: Uuid,
     ) -> Result<MergePreview, EdgeError> {
-        Ok(rp_db::preview_customer_merge(
+        Ok(rp_merge::preview_customer_merge(
             self.pool(),
             self.config().org_id,
             survivor_id,
@@ -30,7 +30,7 @@ impl Edge {
         survivor_id: Uuid,
         duplicate_id: Uuid,
     ) -> Result<MergePreview, EdgeError> {
-        Ok(rp_db::preview_product_merge(
+        Ok(rp_merge::preview_product_merge(
             self.pool(),
             self.config().org_id,
             survivor_id,
@@ -45,7 +45,7 @@ impl Edge {
         survivor_id: Uuid,
         duplicate_id: Uuid,
     ) -> Result<MergeOutcome, EdgeError> {
-        Ok(rp_db::merge_customers(
+        Ok(rp_merge::merge_customers(
             self.pool(),
             self.config().org_id,
             Some(self.config().store_id),
@@ -62,7 +62,7 @@ impl Edge {
         survivor_id: Uuid,
         duplicate_id: Uuid,
     ) -> Result<MergeOutcome, EdgeError> {
-        Ok(rp_db::merge_products(
+        Ok(rp_merge::merge_products(
             self.pool(),
             self.config().org_id,
             Some(self.config().store_id),

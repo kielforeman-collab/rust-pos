@@ -25,6 +25,7 @@ members = [
     "crates/rp-delivery",
     "crates/rp-scheduling",
     "crates/rp-migrator",
+    "crates/rp-merge",
     "crates/rp-mcp",
     "apps/pos-desktop/src-tauri",
     "apps/pos-egui",
@@ -66,6 +67,7 @@ rp-payments = { path = "crates/rp-payments" }
 rp-portal = { path = "crates/rp-portal" }
 rp-scheduling = { path = "crates/rp-scheduling" }
 rp-migrator = { path = "crates/rp-migrator" }
+rp-merge = { path = "crates/rp-merge" }
 rp-mcp = { path = "crates/rp-mcp" }
 rp-plugin-sdk = { path = "crates/rp-plugin-sdk" }
 rp-reports = { path = "crates/rp-reports" }

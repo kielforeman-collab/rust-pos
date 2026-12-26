@@ -5141,6 +5141,7 @@ dependencies = [
  "rp-edi",
  "rp-hw",
  "rp-mail",
+ "rp-merge",
  "rp-payments",
  "rp-portal",
  "rp-reports",
@@ -5176,6 +5177,7 @@ dependencies = [
  "rp-edge",
  "rp-edi",
  "rp-mail",
+ "rp-merge",
  "rp-payments",
  "rp-portal",
  "rp-reports",
@@ -5258,6 +5260,21 @@ dependencies = [
  "rp-auth",
  "rp-db",
  "rust_decimal",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "rp-merge"
+version = "1.6.2"
+dependencies = [
+ "chrono",
+ "rp-db",
+ "rp-domain",
+ "rust_decimal",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -5387,6 +5404,7 @@ dependencies = [
  "chrono",
  "reqwest",
  "rp-db",
+ "rp-merge",
  "rust_decimal",
  "serde",
  "serde_json",

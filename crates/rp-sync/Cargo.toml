@@ -9,6 +9,7 @@ description = "UUIDv7 idempotent delta sync for rust-pos: outbox, HQ sink trait,
 [dependencies]
 chrono = { workspace = true }
 rp-db = { workspace = true }
+rp-merge = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust_decimal = { workspace = true }
 serde = { workspace = true }

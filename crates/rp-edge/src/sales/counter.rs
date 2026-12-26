@@ -131,7 +131,7 @@ impl Edge {
         // Merged-away products never surface at the counter
         // (Wave 9 #12); their barcodes now resolve to the
         // survivor, so a scan still finds the right row.
-        let merged = rp_db::list_merged_product_ids(self.pool(), self.config().org_id).await?;
+        let merged = rp_merge::list_merged_product_ids(self.pool(), self.config().org_id).await?;
         let products: Vec<Product> = products
             .into_iter()
             .filter(|p| !merged.contains(&p.id))
@@ -172,7 +172,7 @@ impl Edge {
     /// substring over account number, company name, first/last
     /// name and email. An empty query returns every customer.
     pub async fn search_customers(&self, q: Option<&str>) -> Result<Vec<Customer>, EdgeError> {
-        let merged = rp_db::list_merged_customer_ids(self.pool(), self.config().org_id).await?;
+        let merged = rp_merge::list_merged_customer_ids(self.pool(), self.config().org_id).await?;
         let all: Vec<Customer> = rp_db::list_customers_for_org(self.pool(), self.config().org_id)
             .await?
             .into_iter()

@@ -19,6 +19,7 @@ rp-domain = { workspace = true }
 rp-edi = { workspace = true }
 rp-hw = { workspace = true }
 rp-mail = { workspace = true }
+rp-merge = { workspace = true }
 rp-payments = { workspace = true }
 rp-portal = { workspace = true }
 rp-reports = { workspace = true }

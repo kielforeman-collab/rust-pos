@@ -100,9 +100,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AnyPool, Row};
 use uuid::Uuid;
 
-use crate::audit::{NewAuditLog, action, insert_audit_log_exec};
-use crate::codec::{dec_str, dt_str, i64_col, opt_text_col, text_col, uuid_str};
-use crate::error::DbError;
+use rp_db::audit::{NewAuditLog, action, insert_audit_log_exec};
+use rp_db::codec::{dec_str, dt_str, i64_col, opt_text_col, text_col, uuid_str};
+use rp_db::error::DbError;
 
 /// Customer referencing columns: `(table, column)`. Order is the
 /// preview/report order.
@@ -1678,7 +1678,7 @@ async fn merged_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dialect, connect, migrate};
+    use rp_db::{Dialect, connect, migrate};
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
