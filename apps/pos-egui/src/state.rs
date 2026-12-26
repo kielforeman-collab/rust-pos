@@ -369,6 +369,9 @@ pub(crate) struct App {
     pub(crate) override_reason: String,
     pub(crate) override_approved: Option<String>, // approver label, one-shot
     pub(crate) override_approver_id: Option<String>, // approver user id (slice 21)
+    /// Single-use override token for this ticket (audit S2);
+    /// memory only, never persisted in drafts/holds/config.
+    pub(crate) override_token: Option<String>,
     pub(crate) guardrail_blocked: Option<String>,
     // slice 11: Daily Work row actions, F1 help
     pub(crate) help_open: bool,

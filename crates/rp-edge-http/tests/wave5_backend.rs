@@ -350,6 +350,7 @@ fn sale_input(manual_discount_pct: Option<Decimal>) -> SaleInput {
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
         job_name: None,
         price_level_id: None,
     }
@@ -424,11 +425,12 @@ async fn checkout_manual_discount_records_price_exception() {
     assert_eq!(report.summary.count, 1);
 }
 
-/// Slice 21: explicit manual unit price is the final price,
-/// reason + validated approver land on the exception, and a
-/// below-cost manual price needs manager authority — cashier
-/// alone refused, naming a manager without a recent PIN
-/// verification refused, recent override audit approves.
+/// Slice 21 + audit S2: explicit manual unit price is the final
+/// price, reason + validated approver land on the exception, and
+/// a below-cost manual price needs manager authority — cashier
+/// alone refused, naming a manager without the single-use token
+/// refused, token approves exactly once for its requesting
+/// cashier and never again / for anyone else.
 #[tokio::test]
 async fn manual_unit_price_below_cost_needs_validated_approver() {
     let (edge, users) = seeded_edge().await;
@@ -462,23 +464,10 @@ async fn manual_unit_price_below_cost_needs_validated_approver() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("below cost"), "{err}");
-    // A stale override audit (an hour old) does not approve.
-    // (record_audit_log stamps now, so write the row directly
-    // via a backdated insert is not exposed; instead verify
-    // the recent-approval helper window directly.)
-    assert!(
-        !rp_db::recent_override_approval(
-            edge.pool(),
-            Uuid::from_u128(ORG_ID),
-            users.manager.id(),
-            Utc::now() - chrono::Duration::minutes(15),
-        )
-        .await
-        .unwrap()
-    );
-    // Manager PIN verified (audit row written by the verify
-    // path): the same sale completes at the manual price.
-    rp_db::verify_manager_override(
+    // Manager PIN verified: mints a single-use token bound to
+    // this cashier. Naming the manager without presenting the
+    // token still refuses (the old 15-minute window is gone).
+    let grant = rp_db::verify_manager_override(
         edge.pool(),
         "manager@example.invalid",
         &rp_auth::OverrideCredential::Pin(rp_auth_http::test_support::TEST_PIN.to_string()),
@@ -487,14 +476,38 @@ async fn manual_unit_price_below_cost_needs_validated_approver() {
     )
     .await
     .unwrap();
-    let completed = edge
+    let err = edge
         .checkout_as(
             manual_sale("40.0000", Some(users.manager.id())),
             &MockTerminal::new(),
             Some(users.cashier.id()),
         )
         .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below cost"), "{err}");
+    // The token does not redeem for a different requesting user.
+    let mut other = manual_sale("40.0000", Some(users.manager.id()));
+    other.price_override_token = Some(grant.token.clone());
+    let err = edge
+        .checkout_as(other, &MockTerminal::new(), Some(Uuid::now_v7()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below cost"), "{err}");
+    // Presenting the token completes the sale at the manual price.
+    let mut approved = manual_sale("40.0000", Some(users.manager.id()));
+    approved.price_override_token = Some(grant.token.clone());
+    let completed = edge
+        .checkout_as(approved, &MockTerminal::new(), Some(users.cashier.id()))
+        .await
         .unwrap();
+    // Single-use: the same token never approves a second sale.
+    let mut replay = manual_sale("40.0000", Some(users.manager.id()));
+    replay.price_override_token = Some(grant.token.clone());
+    let err = edge
+        .checkout_as(replay, &MockTerminal::new(), Some(users.cashier.id()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below cost"), "{err}");
     // 2 x $40 manual + US/CA tax on $80.
     assert!(completed.grand_total.amount() > dec("80"));
     let report = edge
@@ -509,10 +522,7 @@ async fn manual_unit_price_below_cost_needs_validated_approver() {
     assert_eq!(row.reason.as_deref(), Some("damaged can"));
     assert_eq!(row.approved_by_user_id, Some(users.manager.id()));
     // Above-cost manual price needs no approver and records
-    // no approver stamp even if one is named without a PIN
-    // audit for a different manager... (manager audit is
-    // recent here, so use the cashier as named approver:
-    // no permission, never stamped).
+    // no approver stamp even if one is named.
     edge.checkout_as(
         manual_sale("90.0000", Some(users.cashier.id())),
         &MockTerminal::new(),
@@ -670,10 +680,17 @@ async fn wave5_http_routes_and_rbac() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Price exceptions bucket by UTC calendar day (documented
+    // in rp-reports::price_exceptions) while the handler's
+    // default range is store-local today, so the default call
+    // misses this evening's exception after 16:00 PST. Query
+    // the UTC day explicitly; unifying report date semantics
+    // is a separate change.
+    let today_utc = Utc::now().date_naive();
     let (status, body) = call(
         &edge,
         Method::GET,
-        "/bi/price-exceptions",
+        &format!("/bi/price-exceptions?date={today_utc}"),
         serde_json::json!(null),
         Some(manager),
     )
@@ -685,7 +702,7 @@ async fn wave5_http_routes_and_rbac() {
     let (status, body) = call(
         &edge,
         Method::GET,
-        "/bi/price-exceptions?format=csv",
+        &format!("/bi/price-exceptions?date={today_utc}&format=csv"),
         serde_json::json!(null),
         Some(manager),
     )

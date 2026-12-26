@@ -431,15 +431,16 @@ export async function logout(): Promise<void> {
 }
 
 /**
- * Manager override check. `reasonCode` is 'void' or 'price_override'
- * (assumed values — the backend defines the accepted set). A 401/403
- * answer means "not verified"; other failures are thrown.
+ * Manager override check. Returns the single-use override token
+ * (audit S2, memory only) on success — '' when an older backend
+ * approved without minting one — or null when not verified
+ * (401/403); other failures are thrown.
  */
 export async function verifyOverride(
   userId: string,
   pin: string,
   reasonCode: string,
-): Promise<boolean> {
+): Promise<string | null> {
   try {
     const json = (await authPost('/pos/auth/override-verify', {
       user_id: userId,
@@ -447,12 +448,13 @@ export async function verifyOverride(
       reason_code: reasonCode,
     })) as Record<string, unknown> | null
     if (json && (json.ok === false || json.verified === false || json.approved === false)) {
-      return false
+      return null
     }
-    return true
+    // Audit S2: the single-use override token (memory only).
+    return typeof json?.override_token === 'string' ? json.override_token : ''
   } catch (err) {
     if ((err as ErrorWithStatus).status === 401 || (err as ErrorWithStatus).status === 403) {
-      return false
+      return null
     }
     throw err
   }

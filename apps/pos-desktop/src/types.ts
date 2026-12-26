@@ -140,9 +140,12 @@ export interface SaleInput {
    * the till (Wave 8 #15). Pricing is min(level, promo,
    * card); a bad card is rejected with a clear error. */
   discount_card_number?: string | null
-  /** Slice 21: manager who PIN-approved a below-cost manual
-   * discount; the edge validates against the override audit. */
+  /** Slice 21: manager who PIN-approved a below-cost manual discount. */
   price_override_approver_id?: string | null
+  /** Audit S2: single-use token from override-verify, bound to this
+   * session/store/action; consumed atomically with the sale.
+   * Memory only — never persist it (holds/quotes omit it). */
+  price_override_token?: string | null
 }
 
 // --- Spiffs and commission (GET /pos/spiffs/*, /pos/commission/*) ----------

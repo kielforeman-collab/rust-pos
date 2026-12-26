@@ -20,10 +20,9 @@ export default function OverridePrompt({
 }: {
   label: string
   reasonCode: 'void' | 'price_override'
-  /** Receives the verified manager's user id so the sale can
-   * name the approver (slice 22: the edge validates it against
-   * the override audit and stamps the price exception). */
-  onVerified: (managerId: string) => void
+  /** Receives the verified manager's user id + the single-use
+   * override token (audit S2) so the sale can present both. */
+  onVerified: (managerId: string, overrideToken: string) => void
   onCancel: () => void
 }) {
   const [managerId, setManagerId] = useState('')
@@ -39,12 +38,12 @@ export default function OverridePrompt({
     setBusy(true)
     setError(null)
     try {
-      const ok = await verifyOverride(managerId.trim(), pin, reasonCode)
-      if (!ok) {
+      const token = await verifyOverride(managerId.trim(), pin, reasonCode)
+      if (token === null) {
         setError('Override not verified — check the manager id and PIN.')
         return
       }
-      onVerified(managerId.trim())
+      onVerified(managerId.trim(), token)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {

@@ -315,6 +315,7 @@ impl App {
             override_reason: String::new(),
             override_approved: None,
             override_approver_id: None,
+            override_token: None,
             guardrail_blocked: None,
             help_open: false,
             layaway_pay: None,
