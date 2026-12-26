@@ -39,10 +39,6 @@
 //!
 //! All money is `rust_decimal::Decimal` — never floats.
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 use chrono::{Datelike, NaiveDate};
 use rp_ar::{AgingSummary, Statement, StatementLine};
 use rp_db::models::{ArLedgerEntry, Customer, StatementRow};
@@ -119,30 +115,10 @@ pub fn format_money(money: Money) -> String {
     format!("{sign}${grouped}.{cents_part:02}")
 }
 
-/// Escape text for Typst markup: every character that would start
-/// markup, code, math or a comment gets a backslash. Shared with
-/// the KPI dashboard PDF (Phase 6).
-pub(crate) fn escape_typst(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' | '#' | '$' | '*' | '_' | '`' | '<' | '>' | '@' | '[' | ']' | '{' | '}' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn money_cell(money: Money) -> String {
-    if money.is_zero() {
-        "—".to_string()
-    } else {
-        escape_typst(&format_money(money))
-    }
-}
+#[cfg(feature = "pdf")]
+pub use crate::pdf::{
+    frozen_statement_pdf, render_statement_pdf, render_statement_typst, resolve_typst_binary,
+};
 
 /// The period label for a statement (`"YYYY-MM"` from `period_start`).
 pub fn period_label(statement: &Statement) -> String {
@@ -151,201 +127,6 @@ pub fn period_label(statement: &Statement) -> String {
         statement.period_start.year(),
         statement.period_start.month()
     )
-}
-
-/// Render the Typst source for a statement: header (store/org,
-/// account, period), summary box, line-item table, aging summary and
-/// a remittance stub.
-pub fn render_statement_typst(statement: &Statement, header: &StatementHeader) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "#set page(paper: \"us-letter\", margin: (x: 2cm, y: 2cm))"
-    );
-    let _ = writeln!(out, "#set text(size: 10pt)");
-    let _ = writeln!(out, "#set table(stroke: 0.5pt + gray)");
-    let _ = writeln!(
-        out,
-        "= Monthly Statement — {}",
-        escape_typst(&period_label(statement))
-    );
-    let _ = writeln!(
-        out,
-        "{}  ·  {}",
-        escape_typst(&header.org_name),
-        escape_typst(&header.store_name)
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "== Account");
-    let _ = writeln!(
-        out,
-        "{}  ·  Account {}",
-        escape_typst(&header.customer_name),
-        escape_typst(&statement.account_number)
-    );
-    if let Some(address) = &header.billing_address {
-        let _ = writeln!(out, "{}", escape_typst(address));
-    }
-    let _ = writeln!(
-        out,
-        "Statement date: {}  ·  Amount due by {}",
-        statement.period_end, header.due_date
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "== Summary");
-    let _ = writeln!(
-        out,
-        "#table(columns: (1fr, auto), [Opening balance], [{}], [Charges], [{}], [Payments received], [({})], [Finance charges], [{}], [*Amount due*], [*{}*])",
-        money_cell(statement.opening_balance),
-        money_cell(statement.charges_total),
-        escape_typst(&format_money(statement.payments_total)),
-        money_cell(statement.finance_charge_total),
-        escape_typst(&format_money(statement.closing_balance)),
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "== Activity");
-    if statement.lines.is_empty() {
-        let _ = writeln!(out, "No activity this period.");
-    } else {
-        let _ = writeln!(
-            out,
-            "#table(columns: (auto, 1fr, auto, auto, auto, auto), [*Date*], [*Description*], [*Reference*], [*Charges*], [*Payments*], [*Balance*],"
-        );
-        let mut running = statement.opening_balance;
-        for line in &statement.lines {
-            running = running
-                .checked_add(line.amount)
-                .expect("same currency, addition cannot fail");
-            let (charge, payment) = if line.amount.amount() >= Decimal::ZERO {
-                (line.amount, Money::zero(line.amount.currency()))
-            } else {
-                (
-                    Money::zero(line.amount.currency()),
-                    Money::new(-line.amount.amount(), line.amount.currency()),
-                )
-            };
-            let _ = writeln!(
-                out,
-                "[{}], [{}], [{}], [{}], [{}], [{}],",
-                line.entry_date,
-                escape_typst(&line.entry_type),
-                escape_typst(&line.reference),
-                money_cell(charge),
-                money_cell(payment),
-                escape_typst(&format_money(running)),
-            );
-        }
-        let _ = writeln!(out, ")");
-    }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "== Aging summary (as of {})", statement.period_end);
-    let aging = &statement.aging;
-    let _ = writeln!(
-        out,
-        "#table(columns: (1fr, 1fr, 1fr, 1fr, 1fr, 1fr), [*Current*], [*31–60 days*], [*61–90 days*], [*91–120 days*], [*120+ days*], [*Total*], [{}], [{}], [{}], [{}], [{}], [*{}*])",
-        escape_typst(&format_money(aging.current)),
-        escape_typst(&format_money(aging.days_31_60)),
-        escape_typst(&format_money(aging.days_61_90)),
-        escape_typst(&format_money(aging.days_91_120)),
-        escape_typst(&format_money(aging.over_120)),
-        escape_typst(&format_money(
-            aging
-                .total()
-                .unwrap_or_else(|_| Money::zero(statement.currency))
-        )),
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "== Remittance stub");
-    let _ = writeln!(
-        out,
-        "Please remit *{}* by {} for account {}. Make cheques payable to {}.",
-        escape_typst(&format_money(statement.closing_balance)),
-        header.due_date,
-        escape_typst(&statement.account_number),
-        escape_typst(&header.org_name),
-    );
-    let _ = writeln!(
-        out,
-        "Statement {}  ·  {}",
-        statement.id,
-        escape_typst(&period_label(statement))
-    );
-    out
-}
-
-/// Resolve the `typst` binary: an explicit path first, then the
-/// `RP_TYPST_BIN` environment variable, then `typst` on `PATH`,
-/// then the developer install this VM carries at
-/// `~/workspace/tools/typst/`. Returns `None` when no usable binary
-/// is found.
-pub fn resolve_typst_binary(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-        return None;
-    }
-    if let Ok(path) = std::env::var("RP_TYPST_BIN") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if Command::new("typst").arg("--version").output().is_ok() {
-        return Some(PathBuf::from("typst"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let path =
-            PathBuf::from(home).join("workspace/tools/typst/typst-x86_64-unknown-linux-musl/typst");
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-/// Render a statement to real PDF bytes via Typst. Fails with
-/// [`ReportError::Typst`] when no Typst binary is resolvable or
-/// `typst compile` fails — never a fake PDF.
-pub fn render_statement_pdf(
-    statement: &Statement,
-    header: &StatementHeader,
-    typst_bin: Option<&Path>,
-) -> Result<Vec<u8>, ReportError> {
-    let typst = resolve_typst_binary(typst_bin).ok_or_else(|| {
-        ReportError::Typst(
-            "no typst binary found: pass --typst-bin, set RP_TYPST_BIN, or install typst (see rp-reports statement docs)".to_string(),
-        )
-    })?;
-    let source = render_statement_typst(statement, header);
-    let dir = std::env::temp_dir().join(format!("rp-statement-{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&dir)?;
-    let input = dir.join("statement.typ");
-    let output = dir.join("statement.pdf");
-    std::fs::write(&input, source)?;
-    let status = Command::new(&typst)
-        .arg("compile")
-        .arg(&input)
-        .arg(&output)
-        .output()
-        .map_err(|e| ReportError::Typst(format!("failed to run typst ({typst:?}): {e}")))?;
-    let result = (|| -> Result<Vec<u8>, ReportError> {
-        if !status.status.success() {
-            return Err(ReportError::Typst(format!(
-                "typst compile failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            )));
-        }
-        let bytes = std::fs::read(&output)?;
-        if !bytes.starts_with(b"%PDF") {
-            return Err(ReportError::Typst(
-                "typst produced output that is not a PDF".to_string(),
-            ));
-        }
-        Ok(bytes)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    result
 }
 
 /// SHA-256 hex of rendered PDF bytes — the value the `statements`
@@ -473,63 +254,6 @@ pub async fn frozen_statement(
         aging: aging_from_json(&row.aging_json, currency)?,
         lines: frozen_statement_lines(&entries, start, end, currency),
     }))
-}
-
-/// Render a frozen statement to real Typst PDF bytes,
-/// recording the hash on the frozen row. Returns
-/// `(bytes, sha256, file_name)`. Fails — never a fake PDF —
-/// when the customer is outside the org, the batch has not
-/// run for the period, or no Typst binary resolves. This is
-/// the one renderer behind the statement download endpoint
-/// and the Wave 8 #19 statement-email attachment, so both
-/// attach/download the identical document. `fallback_name`
-/// names the org/store when their rows are missing.
-pub async fn frozen_statement_pdf(
-    pool: &rp_db::AnyPool,
-    org_id: Uuid,
-    store_id: Uuid,
-    customer_id: Uuid,
-    period: &str,
-    currency: Currency,
-    fallback_name: &str,
-) -> Result<(Vec<u8>, String, String), ReportError> {
-    let customer = rp_db::get_customer(pool, customer_id).await?;
-    if customer.org_id != org_id {
-        return Err(ReportError::InvalidInput(format!(
-            "customer {customer_id} is not in this organization"
-        )));
-    }
-    let statement = frozen_statement(pool, &customer, period, currency)
-        .await?
-        .ok_or_else(|| {
-            ReportError::InvalidInput(format!(
-                "no statement for customer {customer_id} in period {period} — run the batch first"
-            ))
-        })?;
-    let org_name = rp_db::get_organization(pool, org_id)
-        .await
-        .map(|org| org.name)
-        .unwrap_or_else(|_| fallback_name.to_string());
-    let store_name = rp_db::get_store(pool, store_id)
-        .await
-        .map(|store| store.name)
-        .unwrap_or_else(|_| fallback_name.to_string());
-    let header = header_for(&customer, &org_name, &store_name, statement.period_end);
-    let pdf = render_statement_pdf(&statement, &header, None)?;
-    let sha256 = statement_pdf_sha256(&pdf);
-    rp_db::set_statement_pdf_sha256(pool, statement.id, &sha256).await?;
-    let safe_account: String = customer
-        .account_number
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Ok((pdf, sha256, format!("{safe_account}-{period}.pdf")))
 }
 
 // --- batch builder -----------------------------------------------------------
@@ -730,6 +454,8 @@ mod tests {
     use crate::test_support::test_pool;
     use chrono::Utc;
     use rp_db::models::{ArAllocation, Customer, Organization, Store};
+    #[cfg(feature = "pdf")]
+    use std::process::Command;
     use std::str::FromStr as _;
 
     fn dec(s: &str) -> Decimal {
@@ -825,6 +551,7 @@ mod tests {
         assert_eq!(format_money(money("1000000.0000")), "$1,000,000.00");
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn typst_template_contains_all_sections_and_figures() {
         let (statement, header) = realistic_statement();
@@ -847,6 +574,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn typst_escapes_markup_characters() {
         let (statement, mut header) = realistic_statement();
@@ -861,6 +589,7 @@ mod tests {
     /// figures are NOT recoverable from the raw content streams —
     /// `pdftotext` is the extractor here; when it is absent the
     /// test still asserts the PDF header and a non-trivial size.
+    #[cfg(feature = "pdf")]
     #[test]
     fn render_statement_pdf_is_a_real_pdf_with_the_key_figures() {
         let (statement, header) = realistic_statement();

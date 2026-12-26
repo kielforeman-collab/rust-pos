@@ -407,13 +407,7 @@ pub async fn tax_remittance_report(
 /// bases repeat, so they are not summed) and its
 /// `tax_collected` is the report total — both match the JSON.
 pub fn render_tax_csv(report: &TaxRemittanceReport) -> String {
-    fn field(value: &str) -> String {
-        if value.contains(',') || value.contains('"') || value.contains('\n') {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value.to_string()
-        }
-    }
+    let field = crate::csv::csv_field;
     let mut out = String::from(
         "country_code,region_code,store_code,tax_code,rate,transaction_count,line_count,base_amount,tax_collected\n",
     );

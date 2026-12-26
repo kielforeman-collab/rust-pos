@@ -182,13 +182,7 @@ impl SalesReports {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
+use crate::csv::csv_field;
 
 /// The four sections as one CSV: a `section` column says which
 /// aggregation each row belongs to (`by_rep`, `by_hour`,

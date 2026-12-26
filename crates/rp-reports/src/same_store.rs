@@ -181,13 +181,7 @@ impl SameStoreReport {
     }
 }
 
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
+use crate::csv::csv_field;
 
 /// The report as one CSV: a `section` column says which
 /// part each row belongs to (`same_store`,

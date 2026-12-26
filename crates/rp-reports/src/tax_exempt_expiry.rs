@@ -210,13 +210,7 @@ pub async fn tax_exempt_expiry_report(
 
 /// CSV rendering (header + one row per warning).
 pub fn render_tax_exempt_expiry_csv(report: &TaxExemptExpiryReport) -> String {
-    fn field(value: &str) -> String {
-        if value.contains(',') || value.contains('"') || value.contains('\n') {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value.to_string()
-        }
-    }
+    let field = crate::csv::csv_field;
     let mut out = String::from(
         "entity_type,name,account_number,group_name,source,cert_number,expires_on,days_until_expiry,status,member_count\n",
     );
