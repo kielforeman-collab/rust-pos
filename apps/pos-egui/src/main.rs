@@ -229,6 +229,7 @@ mod format;
 mod mcp;
 mod model;
 mod screens;
+#[cfg(feature = "selftest")]
 mod selftest;
 mod theme;
 
@@ -239,6 +240,7 @@ use edge_client::*;
 use format::*;
 use mcp::*;
 use model::*;
+#[cfg(feature = "selftest")]
 use selftest::*;
 use theme::*;
 
@@ -750,6 +752,7 @@ fn payment_tender_kind(kind: usize) -> rp_edge::TenderKind {
 /// Cash tendered for the sale body: empty (or unparseable/zero)
 /// means exact total; otherwise the parsed amount (cash may overpay
 /// for change, underpay is refused by the modal / edge).
+#[cfg(feature = "selftest")]
 fn cash_tendered_cents(cash_text: &str, total: i64) -> i64 {
     if cash_text.trim().is_empty() {
         total
@@ -2248,7 +2251,15 @@ fn main() -> eframe::Result {
                 i += 1; // value read by load_nav_top / load_theme
             }
             "--selftest-checkout" => {
+                #[cfg(feature = "selftest")]
                 std::process::exit(selftest_checkout());
+                #[cfg(not(feature = "selftest"))]
+                {
+                    eprintln!(
+                        "selftest is disabled in this build; rebuild with --features selftest"
+                    );
+                    std::process::exit(2);
+                }
             }
             "--test-sansin" => {
                 // Real tint-mcp: search Cloud Wh, fetch first identity gallon.

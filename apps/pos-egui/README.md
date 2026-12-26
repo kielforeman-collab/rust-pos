@@ -17,7 +17,7 @@ inventory edit save via edge (copy + sign-in), token-based theme
 cargo run -p pos-egui --release            # Till, read-only, ~/pos-desktop.db
 cargo run -p pos-egui --release -- --screen customers
 cargo run -p pos-egui --release -- --checkout-db /path/to/copy.db
-cargo run -p pos-egui --release -- --selftest-checkout
+cargo run -p pos-egui --release --features selftest -- --selftest-checkout
 ```
 
 Nav switchable top/left (default left), persisted in
