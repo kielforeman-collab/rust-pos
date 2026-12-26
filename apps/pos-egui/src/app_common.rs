@@ -5,6 +5,12 @@
 use crate::*;
 
 impl App {
+    /// Audit S4: only a signed-in Manager/Admin may view, edit or
+    /// test Tint MCP commands (they execute a local program).
+    pub(crate) fn can_manage_mcp(&self) -> bool {
+        self.session.is_some() && matches!(self.session_role.as_str(), "Manager" | "Admin")
+    }
+
     /// True when any dialog/window owns the keyboard; F-keys and
     /// screen-level shortcuts must not fire behind it.
     pub(crate) fn any_modal_open(&self) -> bool {
@@ -206,6 +212,7 @@ impl App {
                     .unwrap_or(&self.login_email)
                     .to_string();
                 self.session_user_id = v["user_id"].as_str().unwrap_or("").to_string();
+                self.session_role = v["role"].as_str().unwrap_or("").to_string();
                 self.session = Some((token, name.clone()));
                 self.settings_fetched = [false; 9];
                 self.login_password.clear();

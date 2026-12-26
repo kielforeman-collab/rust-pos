@@ -4,6 +4,9 @@ use crate::*;
 
 impl App {
     pub(super) fn settings_tab_tint_mcp(&mut self, ui: &mut egui::Ui, theme: Theme) {
+        // Audit S4: MCP commands execute a local program, so
+        // viewing/editing/testing them is Manager/Admin only.
+        let can_mcp = self.can_manage_mcp();
         card(theme, ui, |ui| {
             ui.label(
                 egui::RichText::new("Tint MCP — ColorX (Gennex 32) & Sansin (48)")
@@ -12,28 +15,41 @@ impl App {
                     .size(17.0),
             );
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(if can_mcp {
                     "Commands are saved in the GUI config file and beat autodiscovery; \
-                             an environment variable, if set, still overrides. Shots per fl oz \
-                             are never converted between systems.",
-                )
+                     an environment variable, if set, still overrides. Shots per fl oz \
+                     are never converted between systems. Only colorx-mcp / tint-mcp \
+                     binaries are accepted."
+                } else {
+                    "Manager/Admin sign-in required to view, edit or test Tint MCP \
+                     commands. Tint lookups at the Till still work for every role."
+                })
                 .size(15.0)
-                .color(theme.muted),
+                .color(if can_mcp {
+                    theme.muted
+                } else {
+                    theme.amber_text
+                }),
             );
             let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
                 ui.horizontal(|ui| {
                     ui.add_sized([190.0, 36.0], egui::Label::new(label));
                     ui.add_sized(
                         [620.0, 36.0],
-                        egui::TextEdit::singleline(buf).hint_text("blank = autodiscover install"),
+                        egui::TextEdit::singleline(buf)
+                            .interactive(can_mcp)
+                            .hint_text("blank = autodiscover install"),
                     );
                 });
             };
-            field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
-            field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+            if can_mcp {
+                field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
+                field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+            }
             ui.horizontal(|ui| {
                         if ui
-                            .add(
+                            .add_enabled(
+                                can_mcp,
                                 egui::Button::new(
                                     egui::RichText::new("Save MCP commands")
                                         .color(theme.on_accent),
@@ -44,7 +60,10 @@ impl App {
                         {
                             self.save_mcp_commands();
                         }
-                        if ui.button("Test Sansin: Cloud White search").clicked() {
+                        if ui
+                            .add_enabled(can_mcp, egui::Button::new("Test Sansin: Cloud White search"))
+                            .clicked()
+                        {
                             self.status_msg = Some(match mcp_call(
                                 "Sansin",
                                 "search_colours",
@@ -62,7 +81,10 @@ impl App {
                                 Err(e) => (true, format!("Sansin test failed: {e}")),
                             });
                         }
-                        if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
+                        if ui
+                            .add_enabled(can_mcp, egui::Button::new("Test ColorX: OC-130 / F549 gallon"))
+                            .clicked()
+                        {
                             self.status_msg = Some(
                                 match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
                                     Ok(c) => (
@@ -80,10 +102,15 @@ impl App {
                             );
                         }
                     });
-            for (label, system, var) in [
-                ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
-                ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
-            ] {
+            for (label, system, var) in if can_mcp {
+                [
+                    ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
+                    ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
+                ]
+                .as_slice()
+            } else {
+                [].as_slice()
+            } {
                 let resolved = mcp_cmd(system).unwrap_or_else(|e| e);
                 let env_note = if std::env::var(var)
                     .map(|v| !v.trim().is_empty())
@@ -108,10 +135,22 @@ impl App {
     }
 
     pub(crate) fn save_mcp_commands(&mut self) {
+        // Audit S4: role gate enforced here too, not just in the UI.
+        if !self.can_manage_mcp() {
+            self.status_msg = Some((
+                true,
+                "Tint MCP commands need a Manager/Admin sign-in.".into(),
+            ));
+            return;
+        }
         for (label, text) in [
             ("ColorX", &self.mcp_colorx_text),
             ("Sansin", &self.mcp_sansin_text),
         ] {
+            if let Err(e) = validate_mcp_command(label, text) {
+                self.status_msg = Some((true, format!("{label} MCP command not saved: {e}")));
+                return;
+            }
             let prog = text.split_whitespace().next().unwrap_or("");
             if prog.contains('/') && !std::path::Path::new(prog).exists() {
                 self.status_msg = Some((

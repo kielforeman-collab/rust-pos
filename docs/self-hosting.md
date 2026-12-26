@@ -159,10 +159,50 @@ data).
 | `RP_CORS_ORIGINS` | edge, hq | *(empty — fail closed)* | Comma-separated exact allowed browser origins (e.g. `https://pos.example.com`). Wildcard `*` is rejected. |
 | `RP_AUTH_RATE_LIMIT_MAX` / `RP_AUTH_RATE_LIMIT_WINDOW_SECS` | edge, hq | `20` / `60` | Per-client-IP auth endpoint rate limit (`0` disables). Returns `429` + `Retry-After` before Argon2id runs. |
 | `RP_MAX_BODY_BYTES` | edge, hq | `4194304` (4 MiB) | Maximum HTTP request body size. |
-| `RP_TRUST_PROXY_HEADERS` | edge, hq | `false` | Set `true` only behind a trusted TLS/mTLS reverse proxy that overwrites `X-Forwarded-For`. |
-| `RP_COOKIE_SECURE` | edge, hq | `false` | Set `true` ONLY behind a TLS reverse proxy serving the POS over HTTPS: adds the `Secure` flag to the session + CSRF cookies. Over plain HTTP the cookies are never sent back — login looks successful and every later request 401s. |
+| `RP_PUBLIC_RATE_LIMIT_MAX` / `RP_PUBLIC_RATE_LIMIT_WINDOW_SECS` | edge | `120` / `60` | Per-client-IP rate limit on the public storefront routes (`GET /catalog/products`, `POST /bopis/orders`, `GET /bopis/orders/{id}`; order creation is capped at 10/window and lookup at 30/window, or this value when lower). `0` disables public throttling. |
+| `RP_TRUST_PROXY_HEADERS` | edge, hq | `false` | Set `true` only behind a trusted TLS/mTLS reverse proxy that strictly overwrites `X-Forwarded-For` (otherwise clients can spoof it to evade per-IP rate limits). |
+| `RP_COOKIE_SECURE` | edge, hq | `false` | Set `true` ONLY behind a TLS reverse proxy serving the POS over HTTPS: adds the `Secure` flag to the session + CSRF cookies and a `Strict-Transport-Security` (HSTS) response header. Over plain HTTP the cookies are never sent back — login looks successful and every later request 401s. |
 | `RP_BACKUP_REPLICA_PATH` | edge | *(empty)* | Directory to copy each finished backup to (a mounted NAS share / network path, e.g. `\\nas\rust-pos-backups` or `/mnt/nas/rust-pos-backups`). The copy is SHA-256-verified and pruned to the newest 14, like local backups. Replication is best-effort and never fails the local backup; the last attempt is shown in Admin → Backups and in the daily job's run message. |
 | `RP_BACKUP_S3_ENDPOINT` / `RP_BACKUP_S3_BUCKET` / `RP_BACKUP_S3_ACCESS_KEY` / `RP_BACKUP_S3_SECRET_KEY` | edge | *(empty)* | S3-compatible off-machine target (AWS S3, Cloudflare R2, Backblaze B2 S3 API, MinIO): all four must be set or none — a partial set is a recorded config error, not a silent skip. The object is PUT with a SigV4 signature, GET back and SHA-256-verified, and stale objects are pruned to the newest 14. Optional: `RP_BACKUP_S3_REGION` (default `us-east-1`), `RP_BACKUP_S3_PREFIX` (default `rust-pos-backups/`), `RP_BACKUP_S3_PATH_STYLE` (default `true`; `false` = virtual-host style). No account is created by the POS — bring your own bucket + keys. |
+
+## TLS / HTTPS exposure (audit F9)
+
+The edge and HQ servers speak plain HTTP; TLS is terminated at a
+reverse proxy. That is the supported shape for anything beyond a
+trusted store LAN — do not port-forward the plain-HTTP ports to
+the internet. The servers print a startup warning when bound
+beyond loopback without `RP_COOKIE_SECURE=true`.
+
+Example with [Caddy](https://caddyserver.com) (automatic HTTPS)
+in front of a loopback-bound edge:
+
+```caddyfile
+pos.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+```sh
+# edge bound to loopback only; Caddy is the public face
+RP_COOKIE_SECURE=true \
+RP_TRUST_PROXY_HEADERS=true \
+./target/release/rp-server edge --db sqlite:edge.db \
+  --store-id <uuid> --org-id <uuid> --listen 127.0.0.1:8080 \
+  --currency CAD --country CA --region BC
+```
+
+- `RP_COOKIE_SECURE=true` — `Secure` session/CSRF cookies + HSTS.
+  Only with real HTTPS in front (see the env table).
+- `RP_TRUST_PROXY_HEADERS=true` — rate limiting keys on
+  `X-Forwarded-For`. Only when the proxy overwrites that header
+  (Caddy/nginx/Traefik do when configured as the sole ingress);
+  never when clients can reach the edge directly.
+- With Docker Compose, bind the published ports to loopback
+  (`"127.0.0.1:8080:8080"`, `"127.0.0.1:3000:3000"`) and put the
+  proxy on the host, or add the proxy as a compose service and
+  drop the edge/hq port mappings entirely.
+- Native in-process TLS (rustls) and mTLS client certificates
+  are not implemented; the reverse proxy owns certificates.
 
 ## Volumes & ports
 

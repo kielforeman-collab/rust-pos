@@ -31,6 +31,9 @@ pub(crate) struct EdgeRunArgs {
 /// The `rp-server edge` daemon.
 pub(crate) async fn run_edge(args: EdgeRunArgs) -> ! {
     let hardening = args.hardening.into_config("edge");
+    if let Some(warning) = rp_auth_http::plain_http_exposure_warning(args.listen, &hardening) {
+        eprintln!("rp-server edge: {warning}");
+    }
     let currency: Currency = match args.currency.parse() {
         Ok(currency) => currency,
         Err(err) => {

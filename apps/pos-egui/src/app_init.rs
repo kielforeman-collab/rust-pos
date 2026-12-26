@@ -253,6 +253,7 @@ impl App {
             report_tab: 0,
             report_table: None,
             session_user_id: String::new(),
+            session_role: String::new(),
             till_id: String::new(),
             till_line: String::new(),
             opening_float_text: "150.00".into(),

@@ -33,6 +33,7 @@ impl HardeningFlags {
         }
         if self.trust_proxy_headers {
             cfg.auth_rate_limit.trust_proxy_headers = true;
+            cfg.public_rate_limit.trust_proxy_headers = true;
         }
         if let Err(err) = cfg.validate() {
             eprintln!("rp-server {mode}: invalid HTTP hardening configuration: {err}");
@@ -72,6 +73,9 @@ pub(crate) async fn run_hq(
         store_id,
         ..rp_api::ApiState::default()
     };
+    if let Some(warning) = rp_auth_http::plain_http_exposure_warning(listen, &hardening) {
+        eprintln!("rp-server hq: {warning}");
+    }
     let router = rp_api::create_router_with_hardening(state, hardening);
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(listener) => listener,

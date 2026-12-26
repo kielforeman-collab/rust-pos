@@ -179,6 +179,7 @@ impl App {
                 self.su_password.clear();
                 self.su_password2.clear();
                 self.session_user_id = v["user_id"].as_str().unwrap_or("").to_string();
+                self.session_role = v["role"].as_str().unwrap_or("Admin").to_string();
                 self.session = Some((token.clone(), name.clone()));
                 self.settings_fetched = [false; 9];
                 self.needs_setup = false;

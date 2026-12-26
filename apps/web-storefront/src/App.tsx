@@ -6,7 +6,11 @@ import {
   getHealth,
   placeBopisOrder,
 } from './api'
-import type { BopisOrderResponse, BopisOrderView, CatalogProduct } from './types'
+import type {
+  BopisOrderResponse,
+  CatalogProduct,
+  PublicBopisOrderView,
+} from './types'
 import { addDecimals, fmtAmount, fmtMoney, fmtQty, mulDecimals } from './types'
 import ThemeSelect from '../../shared-themes/ThemeSelect'
 import { useTheme } from '../../shared-themes/themes'
@@ -39,7 +43,8 @@ export default function App() {
   const [placed, setPlaced] = useState<BopisOrderResponse | null>(null)
 
   const [lookupId, setLookupId] = useState('')
-  const [lookedUp, setLookedUp] = useState<BopisOrderView | null>(null)
+  const [lookupContact, setLookupContact] = useState('')
+  const [lookedUp, setLookedUp] = useState<PublicBopisOrderView | null>(null)
 
   // Public BOPIS — no sign-in, so the theme is the browser-local
   // choice only; it is never stored on an account.
@@ -162,9 +167,17 @@ export default function App() {
       setError('Enter an order id to look up.')
       return
     }
+    // The public lookup is contact-verified (audit S1): use the
+    // contact typed here, or the one from checkout when jumping
+    // straight from the confirmation.
+    const lookupWith = lookupContact.trim() || contact.trim()
+    if (!lookupWith) {
+      setError('Enter the contact (email or phone) used at checkout to look up the order.')
+      return
+    }
     setBusy(true)
     try {
-      const view = await getBopisOrder(id)
+      const view = await getBopisOrder(id, lookupWith)
       setLookedUp(view)
       setLookupId(id)
       say(`Order ${view.order.doc_number} is ${view.order.status}.`)
@@ -394,7 +407,8 @@ export default function App() {
             <h2>Order status</h2>
             <p className="hint">
               Look up a pickup order by its order id (shown on the confirmation after
-              checkout). The counter uses the button below to hand the order over.
+              checkout) and the contact used at checkout. The counter uses the button
+              below to hand the order over.
             </p>
             <div className="entry">
               <input
@@ -402,6 +416,12 @@ export default function App() {
                 onChange={(e) => setLookupId(e.target.value)}
                 placeholder="Order id (UUID)"
                 aria-label="Order id"
+              />
+              <input
+                value={lookupContact}
+                onChange={(e) => setLookupContact(e.target.value)}
+                placeholder="Contact used at checkout"
+                aria-label="Contact used at checkout"
               />
               <button type="button" onClick={() => void doLookup()} disabled={busy}>
                 Look up order
@@ -413,8 +433,6 @@ export default function App() {
                   {lookedUp.order.doc_number} — {lookedUp.order.status}
                 </h3>
                 <p>
-                  Pickup: {lookedUp.pickup_name} ({lookedUp.contact})
-                  <br />
                   Scheduled: {lookedUp.order.scheduled_at
                     ? new Date(lookedUp.order.scheduled_at).toLocaleString()
                     : '—'}

@@ -293,6 +293,9 @@ pub(crate) struct App {
     pub(crate) report_tab: usize, // 0 reports, 1 till closeout
     pub(crate) report_table: Option<(Vec<String>, Vec<Vec<String>>)>,
     pub(crate) session_user_id: String,
+    /// Signed-in role name from the login response (audit S4:
+    /// gates Tint MCP command editing to Manager/Admin).
+    pub(crate) session_role: String,
     pub(crate) till_id: String,
     pub(crate) till_line: String,
     pub(crate) opening_float_text: String,

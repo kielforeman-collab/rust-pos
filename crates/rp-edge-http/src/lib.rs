@@ -356,9 +356,9 @@
 //! * `POST /portal/reorders` — reorder a stored formula as an open order (pickup/delivery)
 //! * `POST /portal/payments` — online bill pay: mock-provider authorization, then FIFO AR
 //!   allocation; the idempotency key makes a retry a no-op
-//! * `GET /catalog/products` — public active-product catalog for the BOPIS storefront
-//! * `POST /bopis/orders` — place a BOPIS pickup order (card authorized via the mock provider)
-//! * `GET /bopis/orders/{id}` — a BOPIS order with lines + pickup details
+//! * `GET /catalog/products?limit=&offset=` — public catalog (stripped DTOs, paginated, rate-limited)
+//! * `POST /bopis/orders` — place a BOPIS pickup order (rate-limited; card authorized via the mock provider)
+//! * `GET /bopis/orders/{id}?contact=` — BOPIS status (contact-verified, no costs/PII, rate-limited)
 //! * `POST /bopis/orders/{id}/complete-pickup` — counter pickup completion (stock to sold)
 //! * `GET /mobile/kpis?store_id=` — Outside Sales KPIs: today's sales, open quotes/orders,
 //!   total open AR, deliveries out
@@ -476,7 +476,8 @@ use chrono::NaiveDate;
 use futures_util::{SinkExt, StreamExt};
 use rp_auth::Permission;
 use rp_auth_http::{
-    AuthRateLimiter, AuthRule, Gate, HttpHardeningConfig, apply_http_hardening, auth_rate_limit,
+    AuthRateLimitConfig, AuthRateLimiter, AuthRule, Gate, HttpHardeningConfig,
+    apply_http_hardening, auth_rate_limit, rate_limit,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -617,16 +618,70 @@ fn store_or_default(edge: &Edge, store_id: Option<Uuid>) -> Uuid {
     store_id.unwrap_or(edge.config().store_id)
 }
 
+/// Sanitize a download filename for `Content-Disposition`
+/// (audit S6): keep `[A-Za-z0-9._-]`, replace everything else
+/// (quotes, CR/LF, path separators, non-ASCII) with `-`, and
+/// never return an empty or dot-only name. A caller-supplied
+/// filename can therefore never break out of the header value
+/// or panic header construction.
+fn sanitize_download_filename(filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "download.csv".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// A CSV download response (`format=csv` on report endpoints).
-fn csv_response(filename: String, body: String) -> axum::response::Response {
+/// Filename is sanitized and header construction cannot panic
+/// (audit S6): on the impossible builder error, fall back to a
+/// plain 500 body instead of `unwrap()`.
+pub(crate) fn csv_response(filename: String, body: String) -> axum::response::Response {
+    download_response("text/csv", &filename, body)
+}
+
+/// A file-download response with a sanitized filename; see
+/// [`csv_response`].
+pub(crate) fn download_response(
+    content_type: &str,
+    filename: &str,
+    body: String,
+) -> axum::response::Response {
+    let filename = sanitize_download_filename(filename);
     axum::response::Response::builder()
-        .header("content-type", "text/csv")
+        .header("content-type", content_type)
         .header(
             "content-disposition",
             format!("attachment; filename=\"{filename}\""),
         )
         .body(axum::body::Body::from(body))
-        .unwrap()
+        .unwrap_or_else(|_| {
+            axum::response::Response::new(axum::body::Body::from("download failed"))
+        })
+}
+
+/// A JSON response body without `unwrap()` on serialization or
+/// header construction (audit S6 companion).
+pub(crate) fn json_response<T: Serialize>(report: &T) -> axum::response::Response {
+    let body = serde_json::to_string(report)
+        .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_string());
+    axum::response::Response::builder()
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| {
+            axum::response::Response::new(axum::body::Body::from("serialization failed"))
+        })
 }
 
 /// JSON-or-CSV report response: `format=csv` downloads `csv`,
@@ -640,12 +695,7 @@ fn json_or_csv<T: Serialize>(
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     match format {
         Some("csv") => Ok(csv_response(filename, csv)),
-        None | Some("json") => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(report).unwrap(),
-            ))
-            .unwrap()),
+        None | Some("json") => Ok(json_response(report)),
         Some(other) => Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -843,14 +893,52 @@ pub fn router_from_arc(state: Arc<Edge>, hardening: HttpHardeningConfig) -> Rout
 
     let rate_limiter = AuthRateLimiter::new(hardening.auth_rate_limit.clone());
 
-    // Public by design: health, setup-status, and the public BOPIS
-    // storefront catalog + order placement/status.
+    // Public by design: health and setup-status. The BOPIS
+    // storefront routes are public too, but throttled per client
+    // IP (audit S1): catalog browsing gets the configured public
+    // cap, order creation (stock commitment + payment-provider
+    // call) and status lookup (contact guessing) get stricter
+    // caps derived from it. `RP_PUBLIC_RATE_LIMIT_MAX=0`
+    // disables all three.
+    let public_limiter = |cap: u32| {
+        let base = &hardening.public_rate_limit;
+        AuthRateLimiter::new(AuthRateLimitConfig {
+            max_requests: if base.max_requests == 0 {
+                0
+            } else {
+                base.max_requests.min(cap)
+            },
+            window: base.window,
+            trust_proxy_headers: base.trust_proxy_headers,
+        })
+    };
     let public = Router::new()
         .route("/health", get(health))
         .route("/pos/auth/setup-status", get(edge_setup_status))
-        .route("/catalog/products", get(catalog_products))
-        .route("/bopis/orders", post(bopis_order_create))
-        .route("/bopis/orders/{id}", get(bopis_order_get));
+        .merge(
+            Router::new()
+                .route("/catalog/products", get(catalog_products))
+                .route_layer(middleware::from_fn_with_state(
+                    public_limiter(u32::MAX),
+                    rate_limit,
+                )),
+        )
+        .merge(
+            Router::new()
+                .route("/bopis/orders", post(bopis_order_create))
+                .route_layer(middleware::from_fn_with_state(
+                    public_limiter(10),
+                    rate_limit,
+                )),
+        )
+        .merge(
+            Router::new()
+                .route("/bopis/orders/{id}", get(bopis_order_get))
+                .route_layer(middleware::from_fn_with_state(
+                    public_limiter(30),
+                    rate_limit,
+                )),
+        );
 
     // Credential-checking endpoints (Argon2id / first-run setup):
     // rate-limited per client IP (closes F10).
@@ -1612,4 +1700,24 @@ pub async fn serve_with_hardening(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod csv_response_tests {
+    use super::sanitize_download_filename;
+
+    #[test]
+    fn download_filename_is_sanitized() {
+        assert_eq!(
+            sanitize_download_filename("slow-stock-2026-12-25.csv"),
+            "slow-stock-2026-12-25.csv"
+        );
+        assert_eq!(sanitize_download_filename("a\"b\r\nc.csv"), "a-b--c.csv");
+        assert_eq!(
+            sanitize_download_filename("../../etc/passwd"),
+            "..-..-etc-passwd"
+        );
+        assert_eq!(sanitize_download_filename(""), "download.csv");
+        assert_eq!(sanitize_download_filename("..."), "download.csv");
+    }
 }
