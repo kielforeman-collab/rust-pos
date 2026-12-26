@@ -326,8 +326,13 @@ impl Edge {
             .expect("midnight exists")
             .and_utc();
         let window_start = window_end - chrono::Duration::days(28);
-        let transactions =
-            rp_db::list_transactions_for_store(self.pool(), self.sched_store_id()).await?;
+        let transactions = rp_db::list_transactions_for_store_range(
+            self.pool(),
+            self.sched_store_id(),
+            window_start,
+            window_end,
+        )
+        .await?;
         let sales: Vec<rp_scheduling::SalePoint> = transactions
             .iter()
             .filter(|tx| tx.status == "completed")

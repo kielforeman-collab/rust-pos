@@ -254,6 +254,8 @@ impl App {
             report_table: None,
             session_user_id: String::new(),
             session_role: String::new(),
+            bg_status_rx: None,
+            bg_status_label: String::new(),
             till_id: String::new(),
             till_line: String::new(),
             opening_float_text: "150.00".into(),

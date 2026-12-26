@@ -350,7 +350,11 @@ pub async fn same_store_report(
     let mut same_prior = Decimal::ZERO;
     let mut comparable_store_count = 0usize;
     for store in &stores {
-        let transactions = rp_db::list_transactions_for_store(pool, store.id).await?;
+        let (window_from, window_to) =
+            crate::standard::utc_date_range(prior_from.min(from), prior_to.max(to));
+        let transactions =
+            rp_db::list_transactions_for_store_range(pool, store.id, window_from, window_to)
+                .await?;
         // (net, sales, returns) per period; prior activity
         // is any completed sale/return in the prior window.
         let mut current = (Decimal::ZERO, 0u32, 0u32);

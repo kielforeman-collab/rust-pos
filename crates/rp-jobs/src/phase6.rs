@@ -73,7 +73,8 @@ pub async fn refresh_labor_forecast(
         .expect("midnight exists")
         .and_utc();
     let window_start = window_end - chrono::Duration::days(FORECAST_HISTORY_DAYS);
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_start, window_end).await?;
     let sales: Vec<rp_scheduling::SalePoint> = transactions
         .iter()
         .filter(|tx| tx.status == "completed")
@@ -163,12 +164,13 @@ pub fn register_phase6_jobs(runner: &JobRunner) {
                 )
                 .await
                 .map_err(JobError::Report)?;
-                let pdf = rp_reports::render_kpi_dashboard_pdf(
-                    &dashboard,
-                    &org.name,
-                    &store.name,
-                    ctx.typst_bin.as_deref(),
+                let pdf = rp_reports::render_kpi_dashboard_pdf_async(
+                    dashboard,
+                    org.name.clone(),
+                    store.name.clone(),
+                    ctx.typst_bin.clone(),
                 )
+                .await
                 .map_err(JobError::Report)?;
                 let remittance = rp_reports::eco_remittance_report(
                     &ctx.pool,

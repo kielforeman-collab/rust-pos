@@ -154,6 +154,21 @@ pub fn render_statement_pdf(
     compile_typst_pdf("rp-statement", "statement", &source, typst_bin)
 }
 
+/// [`render_statement_pdf`] on the blocking pool (audit P3):
+/// Typst is a subprocess; async callers must not stall a Tokio
+/// worker on it. Sync/CLI callers keep the plain function.
+pub async fn render_statement_pdf_async(
+    statement: Statement,
+    header: StatementHeader,
+    typst_bin: Option<std::path::PathBuf>,
+) -> Result<Vec<u8>, ReportError> {
+    tokio::task::spawn_blocking(move || {
+        render_statement_pdf(&statement, &header, typst_bin.as_deref())
+    })
+    .await
+    .map_err(|err| ReportError::Typst(format!("typst worker failed: {err}")))?
+}
+
 /// Render a frozen statement to real Typst PDF bytes,
 /// recording the hash on the frozen row. Returns
 /// `(bytes, sha256, file_name)`. Fails — never a fake PDF —
@@ -194,7 +209,7 @@ pub async fn frozen_statement_pdf(
         .map(|store| store.name)
         .unwrap_or_else(|_| fallback_name.to_string());
     let header = header_for(&customer, &org_name, &store_name, statement.period_end);
-    let pdf = render_statement_pdf(&statement, &header, None)?;
+    let pdf = render_statement_pdf_async(statement.clone(), header, None).await?;
     let sha256 = statement_pdf_sha256(&pdf);
     rp_db::set_statement_pdf_sha256(pool, statement.id, &sha256).await?;
     let safe_account: String = customer

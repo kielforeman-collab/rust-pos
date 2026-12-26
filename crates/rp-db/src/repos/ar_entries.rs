@@ -79,14 +79,47 @@ pub async fn ar_balance_for_customer(
 /// Every AR ledger entry for a store, oldest first — the raw material
 /// for the aging and collections views (bucketed in Rust with
 /// `rp-domain::ar`, never by SQL `SUM` over text decimals).
+/// Aging genuinely needs full history (an old charge can still
+/// be open); windowed callers use
+/// [`list_ar_entries_for_store_range`] instead (audit P2).
 pub async fn list_ar_entries_for_store(
     pool: &AnyPool,
     store_id: Uuid,
 ) -> Result<Vec<ArLedgerEntry>, DbError> {
-    let rows = sqlx::query("SELECT * FROM ar_ledger WHERE store_id = $1 ORDER BY created_at ASC")
-        .bind(uuid_str(store_id))
-        .fetch_all(pool)
-        .await?;
+    list_ar_entries_for_store_range(pool, store_id, None, None, None).await
+}
+
+/// AR ledger entries for a store created in `[from, to)`
+/// (either bound optional), optionally narrowed to one
+/// `entry_type`, oldest first (audit P2). Timestamps are
+/// RFC 3339 UTC text, so the text range is the time range.
+pub async fn list_ar_entries_for_store_range(
+    pool: &AnyPool,
+    store_id: Uuid,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    entry_type: Option<&str>,
+) -> Result<Vec<ArLedgerEntry>, DbError> {
+    let mut sql = String::from("SELECT * FROM ar_ledger WHERE store_id = $1");
+    let mut binds: Vec<String> = vec![uuid_str(store_id)];
+    if let Some(from) = from {
+        binds.push(dt_str(from));
+        sql.push_str(&format!(" AND created_at >= ${}", binds.len()));
+    }
+    if let Some(to) = to {
+        binds.push(dt_str(to));
+        sql.push_str(&format!(" AND created_at < ${}", binds.len()));
+    }
+    if let Some(entry_type) = entry_type {
+        binds.push(entry_type.to_string());
+        sql.push_str(&format!(" AND entry_type = ${}", binds.len()));
+    }
+    sql.push_str(" ORDER BY created_at ASC");
+    let mut query = sqlx::query(&sql);
+    for bind in binds {
+        query = query.bind(bind);
+    }
+    let rows = query.fetch_all(pool).await?;
     rows.iter().map(ar_entry_from_row).collect()
 }
 

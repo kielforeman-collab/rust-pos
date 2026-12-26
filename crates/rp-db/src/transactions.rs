@@ -215,19 +215,109 @@ pub async fn count_transactions_for_store(pool: &AnyPool, store_id: Uuid) -> Res
     i64_col(&row, "n")
 }
 
-/// All transactions for a store, oldest first. Callers filter by
-/// date / status in Rust (see `list_tint_jobs_for_store` for why the
-/// date filter is not SQL).
+/// All transactions for a store, oldest first. Prefer
+/// [`list_transactions_for_store_filtered`] whenever the caller
+/// knows a date window, status, or document type (audit P2):
+/// this loads the store's entire history.
 pub async fn list_transactions_for_store(
     pool: &AnyPool,
     store_id: Uuid,
 ) -> Result<Vec<Transaction>, DbError> {
-    let rows =
-        sqlx::query("SELECT * FROM transactions WHERE store_id = $1 ORDER BY created_at ASC")
-            .bind(uuid_str(store_id))
-            .fetch_all(pool)
-            .await?;
+    list_transactions_for_store_filtered(pool, store_id, &TransactionFilter::default()).await
+}
+
+/// SQL-side filters for [`list_transactions_for_store_filtered`].
+/// Every field is optional; `None` / empty disables that clause.
+/// Date bounds are `[from, to)` on the named timestamp column.
+/// Timestamps are stored as RFC 3339 UTC text (see `dt_str`), so
+/// the text range is the time range and
+/// `idx_transactions_store (store_id, created_at)` serves the
+/// `created_at` window. Callers that bucket by store-local date
+/// pass the UTC instants of their local-day bounds and keep
+/// their exact local-date check in Rust.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransactionFilter<'a> {
+    pub created_from: Option<DateTime<Utc>>,
+    pub created_to: Option<DateTime<Utc>>,
+    pub completed_from: Option<DateTime<Utc>>,
+    pub completed_to: Option<DateTime<Utc>>,
+    pub status: Option<&'a str>,
+    pub doc_types: &'a [&'a str],
+    pub salesperson_id: Option<Uuid>,
+}
+
+/// Transactions for a store matching `filter`, oldest first —
+/// the date/status/doc-type clauses run in SQL (audit P2)
+/// instead of loading all history and filtering in Rust.
+pub async fn list_transactions_for_store_filtered(
+    pool: &AnyPool,
+    store_id: Uuid,
+    filter: &TransactionFilter<'_>,
+) -> Result<Vec<Transaction>, DbError> {
+    let mut sql = String::from("SELECT * FROM transactions WHERE store_id = $1");
+    let mut binds: Vec<String> = vec![uuid_str(store_id)];
+    let clause = |sql: &mut String, binds: &mut Vec<String>, text: &str, value: String| {
+        binds.push(value);
+        sql.push_str(&format!(" AND {text} ${}", binds.len()));
+    };
+    if let Some(from) = filter.created_from {
+        clause(&mut sql, &mut binds, "created_at >=", dt_str(from));
+    }
+    if let Some(to) = filter.created_to {
+        clause(&mut sql, &mut binds, "created_at <", dt_str(to));
+    }
+    if let Some(from) = filter.completed_from {
+        clause(&mut sql, &mut binds, "completed_at >=", dt_str(from));
+    }
+    if let Some(to) = filter.completed_to {
+        clause(&mut sql, &mut binds, "completed_at <", dt_str(to));
+    }
+    if let Some(status) = filter.status {
+        clause(&mut sql, &mut binds, "status =", status.to_string());
+    }
+    if !filter.doc_types.is_empty() {
+        let mut placeholders = Vec::with_capacity(filter.doc_types.len());
+        for doc_type in filter.doc_types {
+            binds.push((*doc_type).to_string());
+            placeholders.push(format!("${}", binds.len()));
+        }
+        sql.push_str(&format!(" AND doc_type IN ({})", placeholders.join(", ")));
+    }
+    if let Some(salesperson_id) = filter.salesperson_id {
+        clause(
+            &mut sql,
+            &mut binds,
+            "salesperson_id =",
+            uuid_str(salesperson_id),
+        );
+    }
+    sql.push_str(" ORDER BY created_at ASC");
+    let mut query = sqlx::query(&sql);
+    for bind in binds {
+        query = query.bind(bind);
+    }
+    let rows = query.fetch_all(pool).await?;
     rows.iter().map(transaction_from_row).collect()
+}
+
+/// Transactions for a store created in `[from, to)`, oldest
+/// first (audit P2 date-windowed report loader).
+pub async fn list_transactions_for_store_range(
+    pool: &AnyPool,
+    store_id: Uuid,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<Transaction>, DbError> {
+    list_transactions_for_store_filtered(
+        pool,
+        store_id,
+        &TransactionFilter {
+            created_from: Some(from),
+            created_to: Some(to),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 pub async fn list_transactions_for_customer(
@@ -958,4 +1048,109 @@ pub async fn search_transactions_page(
         .map(transaction_search_row_from_row)
         .collect::<Result<Vec<_>, _>>()?;
     Ok((rows, total))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(day: u32, hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn filtered_transactions_apply_window_status_doc_and_rep_in_sql() {
+        let pool = crate::connect("sqlite::memory:").await.unwrap();
+        crate::migrate(&pool, crate::Dialect::Sqlite).await.unwrap();
+        let (org, store, rep) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        // (doc, doc_type, status, salesperson, completed_at, created_at)
+        for (i, (doc, doc_type, status, salesperson, completed, created)) in [
+            (
+                "TX-1",
+                "sale",
+                "completed",
+                Some(rep),
+                Some(at(24, 11)),
+                at(24, 11),
+            ),
+            (
+                "TX-2",
+                "sale",
+                "completed",
+                None,
+                Some(at(23, 11)),
+                at(24, 12),
+            ),
+            ("TX-3", "quote", "open", Some(rep), None, at(24, 13)),
+            (
+                "TX-4",
+                "sale",
+                "completed",
+                Some(rep),
+                Some(at(25, 0)),
+                at(25, 0),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO transactions (id, org_id, store_id, doc_number, doc_type, status, \
+                 salesperson_id, subtotal, tax_total, grand_total, completed_at, created_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,'10','1','11',$8,$9)",
+            )
+            .bind(uuid_str(Uuid::from_u128(10 + i as u128)))
+            .bind(uuid_str(org))
+            .bind(uuid_str(store))
+            .bind(doc)
+            .bind(doc_type)
+            .bind(status)
+            .bind(salesperson.map(uuid_str))
+            .bind(completed.map(dt_str))
+            .bind(dt_str(created))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let docs = |rows: Vec<Transaction>| {
+            rows.iter()
+                .map(|tx| tx.doc_number.clone())
+                .collect::<Vec<_>>()
+        };
+        // [from, to) on created_at: TX-4 at exactly `to` is out.
+        let rows = list_transactions_for_store_range(&pool, store, at(24, 0), at(25, 0))
+            .await
+            .unwrap();
+        assert_eq!(docs(rows), ["TX-1", "TX-2", "TX-3"]);
+        // Completed window + status/doc/rep clauses together.
+        let rows = list_transactions_for_store_filtered(
+            &pool,
+            store,
+            &TransactionFilter {
+                completed_from: Some(at(24, 0)),
+                completed_to: Some(at(25, 0)),
+                status: Some("completed"),
+                doc_types: &["sale", "return"],
+                salesperson_id: Some(rep),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(docs(rows), ["TX-1"]);
+        // Open-document filter.
+        let rows = list_transactions_for_store_filtered(
+            &pool,
+            store,
+            &TransactionFilter {
+                status: Some("open"),
+                doc_types: &["quote", "layaway"],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(docs(rows), ["TX-3"]);
+    }
 }

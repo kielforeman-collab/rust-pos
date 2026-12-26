@@ -13,7 +13,7 @@
 use chrono::Utc;
 use rp_db::models::{Organization, Product, Store};
 use rp_domain::{Currency, Money};
-use rp_edge::hw::run_hardware_diagnostics;
+use rp_edge::hw::{Printer, run_hardware_diagnostics};
 use rp_edge::payments::{PaymentProvider, StripeTerminal};
 use rp_edge::{Edge, EdgeConfig, MockPrinter, MockTerminal};
 use uuid::Uuid;
@@ -121,7 +121,7 @@ async fn seeded_edge() -> Edge {
 #[tokio::test]
 async fn diagnostics_pass_except_the_physical_label_print() {
     let edge = seeded_edge().await;
-    let printer = MockPrinter::new();
+    let printer = std::sync::Arc::new(MockPrinter::new());
     let provider = MockTerminal::new();
     let samples = vec![
         "012345678905\r\n".to_string(),
@@ -132,7 +132,7 @@ async fn diagnostics_pass_except_the_physical_label_print() {
         edge.pool(),
         Uuid::from_u128(ORG_ID),
         Currency::Usd,
-        Some(&printer),
+        Some(printer.clone() as std::sync::Arc<dyn Printer>),
         Some(&provider),
         None,
         &samples,
@@ -201,7 +201,7 @@ async fn diagnostics_without_hardware_fails_honestly() {
 #[tokio::test]
 async fn diagnostics_reports_unconfigured_stripe_terminal_not_ready() {
     let edge = seeded_edge().await;
-    let printer = MockPrinter::new();
+    let printer = std::sync::Arc::new(MockPrinter::new());
     // Obviously fake credentials, no reader: the provider reports
     // not-ready and diagnostics attempts no live call.
     let stripe = StripeTerminal::new("sk_test_fake".to_string(), "tml_fake_location".to_string());
@@ -210,7 +210,7 @@ async fn diagnostics_reports_unconfigured_stripe_terminal_not_ready() {
         edge.pool(),
         Uuid::from_u128(ORG_ID),
         Currency::Usd,
-        Some(&printer),
+        Some(printer.clone() as std::sync::Arc<dyn Printer>),
         Some(&stripe),
         None,
         &["BM-REGAL-1G".to_string()],

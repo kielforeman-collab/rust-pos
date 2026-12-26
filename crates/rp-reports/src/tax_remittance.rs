@@ -288,7 +288,10 @@ pub async fn tax_remittance_report(
     let mut exempt_tax_total = zero;
     let mut total = zero;
     for store in &stores {
-        let transactions = rp_db::list_transactions_for_store(pool, store.id).await?;
+        let (window_from, window_to) = crate::standard::utc_date_range(start, end);
+        let transactions =
+            rp_db::list_transactions_for_store_range(pool, store.id, window_from, window_to)
+                .await?;
         for tx in &transactions {
             let date = tx.created_at.date_naive();
             if date < start

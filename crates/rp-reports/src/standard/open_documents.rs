@@ -151,7 +151,16 @@ pub async fn open_documents_aging_report(
     };
 
     let mut rows: Vec<OpenDocumentRow> = Vec::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let transactions = rp_db::list_transactions_for_store_filtered(
+        pool,
+        store_id,
+        &rp_db::TransactionFilter {
+            status: Some("open"),
+            doc_types: &["layaway", "quote"],
+            ..Default::default()
+        },
+    )
+    .await?;
     for tx in &transactions {
         if tx.status != "open" || !matches!(tx.doc_type.as_str(), "layaway" | "quote") {
             continue;

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::any::AnyRow;
 use sqlx::{AnyPool, Executor};
@@ -262,6 +263,69 @@ pub async fn list_products_for_org(pool: &AnyPool, org_id: Uuid) -> Result<Vec<P
     rows.iter().map(product_from_row).collect()
 }
 
+/// Counter product search in SQL (audit P1): case-insensitive
+/// substring over SKU / name / UPC / category / line / colour /
+/// source-metadata string values, merged-away products
+/// excluded, ordered by SKU, capped at `limit` rows — instead
+/// of loading the whole catalog and filtering in Rust on every
+/// search. `q` of `None`/blank returns the first `limit`
+/// products by SKU. Metadata matching is over string *values*
+/// only (nested included), never keys, matching the previous
+/// in-Rust walk.
+pub async fn search_products_for_org(
+    pool: &AnyPool,
+    org_id: Uuid,
+    q: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Product>, DbError> {
+    let limit = limit.clamp(1, 500);
+    let needle = q.map(str::trim).filter(|v| !v.is_empty()).map(|v| {
+        format!(
+            "%{}%",
+            v.to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        )
+    });
+    // source_metadata_json is TEXT in both dialects.
+    let metadata_match = if pool
+        .connect_options()
+        .database_url
+        .scheme()
+        .starts_with("postgres")
+    {
+        "(source_metadata_json IS NOT NULL AND (\
+           (jsonb_typeof(source_metadata_json::jsonb) = 'string' \
+            AND LOWER(source_metadata_json::jsonb #>> '{}') LIKE $2 ESCAPE '\\') \
+           OR EXISTS (\
+             SELECT 1 FROM jsonb_path_query(source_metadata_json::jsonb, '$..*') AS v \
+             WHERE jsonb_typeof(v) = 'string' AND LOWER(v #>> '{}') LIKE $2 ESCAPE '\\')))"
+    } else {
+        "EXISTS (SELECT 1 FROM json_tree(products.source_metadata_json) \
+                 WHERE type = 'text' AND LOWER(value) LIKE $2 ESCAPE '\\')"
+    };
+    let sql = format!(
+        "SELECT * FROM products WHERE org_id = $1 AND merged_into IS NULL \
+         AND ($2 IS NULL \
+              OR LOWER(sku) LIKE $2 ESCAPE '\\' \
+              OR LOWER(name) LIKE $2 ESCAPE '\\' \
+              OR LOWER(COALESCE(upc, '')) LIKE $2 ESCAPE '\\' \
+              OR LOWER(COALESCE(category, '')) LIKE $2 ESCAPE '\\' \
+              OR LOWER(COALESCE(line_code, '')) LIKE $2 ESCAPE '\\' \
+              OR LOWER(COALESCE(color_name, '')) LIKE $2 ESCAPE '\\' \
+              OR {metadata_match}) \
+         ORDER BY sku ASC LIMIT $3"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(uuid_str(org_id))
+        .bind(needle)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(product_from_row).collect()
+}
+
 /// Filters for the price-list matrix page query. `q` is a
 /// case-insensitive substring over SKU / name / UPC; the other
 /// three are exact matches on the import-controlled columns.
@@ -500,15 +564,40 @@ pub async fn list_tint_formulas_for_customer(
 
 /// Every stored formula for a store, newest first — the raw material
 /// for formula-usage reporting (tracking only: formulas as recorded,
-/// never a dispense/machine record).
+/// never a dispense/machine record). Windowed callers use
+/// [`list_tint_formulas_for_store_range`] instead (audit P2).
 pub async fn list_tint_formulas_for_store(
     pool: &AnyPool,
     store_id: Uuid,
 ) -> Result<Vec<TintFormula>, DbError> {
-    let rows =
-        sqlx::query("SELECT * FROM tint_formulas WHERE store_id = $1 ORDER BY dispensed_at DESC")
-            .bind(uuid_str(store_id))
-            .fetch_all(pool)
-            .await?;
+    list_tint_formulas_for_store_range(pool, store_id, None, None).await
+}
+
+/// Stored formulas for a store dispensed in `[from, to)`
+/// (either bound optional), newest first (audit P2).
+/// Timestamps are RFC 3339 UTC text, so the text range is
+/// the time range.
+pub async fn list_tint_formulas_for_store_range(
+    pool: &AnyPool,
+    store_id: Uuid,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<Vec<TintFormula>, DbError> {
+    let mut sql = String::from("SELECT * FROM tint_formulas WHERE store_id = $1");
+    let mut binds: Vec<String> = vec![uuid_str(store_id)];
+    if let Some(from) = from {
+        binds.push(dt_str(from));
+        sql.push_str(&format!(" AND dispensed_at >= ${}", binds.len()));
+    }
+    if let Some(to) = to {
+        binds.push(dt_str(to));
+        sql.push_str(&format!(" AND dispensed_at < ${}", binds.len()));
+    }
+    sql.push_str(" ORDER BY dispensed_at DESC");
+    let mut query = sqlx::query(&sql);
+    for bind in binds {
+        query = query.bind(bind);
+    }
+    let rows = query.fetch_all(pool).await?;
     rows.iter().map(tint_formula_from_row).collect()
 }

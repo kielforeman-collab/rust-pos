@@ -913,53 +913,55 @@ impl Edge {
 
         // Best-effort receipt + drawer kick, after the commit.
         let kick_drawer = payments.iter().any(|p| p.tender == TenderKind::Cash);
-        let receipt_printed = self.print_receipt(
-            &ReceiptData {
-                store_name: self.config.store_name.clone(),
-                doc_number: doc_number.clone(),
-                lines: priced
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .map(|(index, l)| ReceiptLine {
-                        description: l.description.clone(),
-                        qty: l.qty,
-                        unit_price: l.unit_price,
-                        line_total: l.line_total,
-                        // Prompt answers print under the line
-                        // (#28), as on the invoice.
-                        notes: prompt_snapshots[index]
-                            .as_array()
-                            .map(|answers| {
-                                answers
-                                    .iter()
-                                    .filter_map(|a| {
-                                        Some(format!(
-                                            "{} {}",
-                                            a.get("text")?.as_str()?,
-                                            a.get("answer")?.as_str()?
-                                        ))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    })
-                    .collect(),
-                discount_card: if priced.discount_card_applied {
-                    priced.discount_card.as_ref().map(|c| c.display_label())
-                } else {
-                    None
+        let receipt_printed = self
+            .print_receipt_async(
+                ReceiptData {
+                    store_name: self.config.store_name.clone(),
+                    doc_number: doc_number.clone(),
+                    lines: priced
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .map(|(index, l)| ReceiptLine {
+                            description: l.description.clone(),
+                            qty: l.qty,
+                            unit_price: l.unit_price,
+                            line_total: l.line_total,
+                            // Prompt answers print under the line
+                            // (#28), as on the invoice.
+                            notes: prompt_snapshots[index]
+                                .as_array()
+                                .map(|answers| {
+                                    answers
+                                        .iter()
+                                        .filter_map(|a| {
+                                            Some(format!(
+                                                "{} {}",
+                                                a.get("text")?.as_str()?,
+                                                a.get("answer")?.as_str()?
+                                            ))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        })
+                        .collect(),
+                    discount_card: if priced.discount_card_applied {
+                        priced.discount_card.as_ref().map(|c| c.display_label())
+                    } else {
+                        None
+                    },
+                    subtotal: priced.subtotal,
+                    tax_total: priced.tax_total,
+                    eco_fee_total: priced.eco_fee_total,
+                    pos_fee_total,
+                    grand_total,
+                    payments: payments.iter().map(Self::payment_summary).collect(),
+                    change_due,
                 },
-                subtotal: priced.subtotal,
-                tax_total: priced.tax_total,
-                eco_fee_total: priced.eco_fee_total,
-                pos_fee_total,
-                grand_total,
-                payments: payments.iter().map(Self::payment_summary).collect(),
-                change_due,
-            },
-            kick_drawer,
-        );
+                kick_drawer,
+            )
+            .await;
         let _ = self.events.send(
             serde_json::json!({
                 "type": "sale_completed",

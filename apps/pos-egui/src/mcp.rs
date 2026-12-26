@@ -176,6 +176,7 @@ pub(crate) fn mcp_call(
         }
     })();
     let _ = child.kill();
+    let _ = child.wait(); // reap: no zombie (audit P5)
     result
 }
 
@@ -268,7 +269,12 @@ impl SansinMcp {
             "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}))
             .and_then(|_| writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})))
             .and_then(|_| stdin.flush())
-            .map_err(|e| format!("MCP write: {e}"))?;
+            .map_err(|e| {
+                // Reap on the spawn-failure path too (audit P5).
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("MCP write: {e}")
+            })?;
         Ok(Self {
             child,
             stdin,
@@ -328,6 +334,7 @@ impl SansinMcp {
 impl Drop for SansinMcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait(); // reap: no zombie (audit P5)
     }
 }
 
@@ -474,6 +481,7 @@ pub(crate) fn mcp_get_formula(
         }
     })();
     let _ = child.kill();
+    let _ = child.wait(); // reap: no zombie (audit P5)
     result
 }
 

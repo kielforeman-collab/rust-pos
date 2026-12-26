@@ -229,9 +229,11 @@ pub async fn kpi_dashboard(
     }
     let zero = Money::zero(currency);
     let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
+    let (window_from, window_to) = crate::standard::local_date_range_utc(start, end, tz);
 
     // --- sales + margin -------------------------------------------------
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     let mut sale_count = 0u32;
     let mut return_count = 0u32;
     let mut gross_sales = zero;
@@ -292,7 +294,11 @@ pub async fn kpi_dashboard(
     };
 
     // --- inventory turns ------------------------------------------------
-    let entries = rp_db::list_inventory_entries_for_store(pool, store_id).await?;
+    // Inventory value at start/end needs every entry up to
+    // `end`, so an upper bound in SQL, not a window.
+    let entries =
+        rp_db::list_inventory_entries_for_store_range(pool, store_id, None, Some(window_to), &[])
+            .await?;
     let value_at = |date: NaiveDate| {
         entries
             .iter()
@@ -315,6 +321,8 @@ pub async fn kpi_dashboard(
     };
 
     // --- AR aging -------------------------------------------------------
+    // Full AR history is inherent here: an old charge can
+    // still be open, so no date window can bound this load.
     let ar_entries = rp_db::list_ar_entries_for_store(pool, store_id).await?;
     let customer_ids: BTreeSet<Uuid> = ar_entries.iter().map(|e| e.customer_id).collect();
     let mut allocations = Vec::new();
@@ -332,7 +340,13 @@ pub async fn kpi_dashboard(
     let total_open_ar = Money::new(rp_ar::ledger::open_balance(&open), currency);
 
     // --- formula usage (tracking only) ----------------------------------
-    let formulas = rp_db::list_tint_formulas_for_store(pool, store_id).await?;
+    let formulas = rp_db::list_tint_formulas_for_store_range(
+        pool,
+        store_id,
+        Some(window_from),
+        Some(window_to),
+    )
+    .await?;
     let mut per_color: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut formulas_created = 0u32;
     let mut total_tint_cost = zero;
@@ -455,7 +469,10 @@ pub async fn run_inquiry(
         )));
     }
     let (_timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let (window_from, window_to) =
+        crate::standard::local_date_range_utc(inquiry.start, inquiry.end, tz);
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     let mut rows = Vec::new();
     for tx in &transactions {
         let date = crate::standard::local_date(tx.created_at, tz);

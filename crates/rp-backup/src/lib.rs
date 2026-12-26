@@ -204,10 +204,48 @@ fn backup_info_for(
     })
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// Streaming SHA-256 of a file in 64 KiB chunks (audit P3: never
+/// load the whole database into RAM to hash it).
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Read only the 16-byte SQLite header (audit P3).
+fn sqlite_header_ok(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let mut file = std::fs::File::open(path)?;
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = file.read(&mut header[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(filled == 16 && &header == b"SQLite format 3\0")
+}
+
+/// Run backup filesystem work on the blocking pool (audit P3).
+async fn blocking_backup<T, F>(work: F) -> Result<T, BackupError>
+where
+    F: FnOnce() -> Result<T, BackupError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| BackupError::Io(std::io::Error::other(format!("backup worker: {err}"))))?
 }
 
 /// Validate a candidate backup file: SQLite header magic, `PRAGMA
@@ -217,8 +255,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// `-shm` sidecars the open creates beside it are removed after.
 /// The file itself is never modified.
 async fn validate_backup_file(path: &Path, org_id: Uuid) -> Result<(), BackupError> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() < 16 || &bytes[..16] != b"SQLite format 3\0" {
+    let header_path = path.to_path_buf();
+    let header_ok = blocking_backup(move || Ok(sqlite_header_ok(&header_path)?)).await?;
+    if !header_ok {
         return Err(BackupError::InvalidBackup(format!(
             "{} is not a SQLite database file (bad header)",
             path.display()
@@ -269,26 +308,33 @@ pub async fn create_backup(
     backups_dir: &Path,
 ) -> Result<BackupInfo, BackupError> {
     checkpoint(pool).await?;
-    std::fs::create_dir_all(backups_dir)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let file_name = format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}");
     let dest = backups_dir.join(&file_name);
-    if dest.exists() {
-        return Err(BackupError::InvalidBackup(format!(
-            "backup {file_name} already exists — retry in a second"
-        )));
-    }
-    std::fs::copy(db_path, &dest)?;
-    let bytes = std::fs::read(&dest)?;
-    let sha256 = sha256_hex(&bytes);
-    // Verify the copy, not just the live file: a short read or a
-    // concurrent write would otherwise ship a corrupt backup.
-    if bytes.len() < 16 || &bytes[..16] != b"SQLite format 3\0" {
-        let _ = std::fs::remove_file(&dest);
-        return Err(BackupError::InvalidBackup(
-            "backup copy failed header validation".to_string(),
-        ));
-    }
+    // Copy + streaming hash + header check on the blocking pool.
+    let sha256 = {
+        let db_path = db_path.to_path_buf();
+        let backups_dir = backups_dir.to_path_buf();
+        let dest = dest.clone();
+        let file_name = file_name.clone();
+        blocking_backup(move || {
+            std::fs::create_dir_all(&backups_dir)?;
+            if dest.exists() {
+                return Err(BackupError::InvalidBackup(format!(
+                    "backup {file_name} already exists — retry in a second"
+                )));
+            }
+            std::fs::copy(&db_path, &dest)?;
+            if !sqlite_header_ok(&dest)? {
+                let _ = std::fs::remove_file(&dest);
+                return Err(BackupError::InvalidBackup(
+                    "backup copy failed header validation".to_string(),
+                ));
+            }
+            Ok(sha256_file(&dest)?)
+        })
+        .await?
+    };
     let copy_pool = rp_db::connect(&format!("sqlite:{}", dest.to_string_lossy())).await;
     if let Ok(copy_pool) = copy_pool {
         let checked = sqlx::query("PRAGMA integrity_check")
@@ -312,8 +358,15 @@ pub async fn create_backup(
             ));
         }
     }
-    prune_backups(backups_dir)?;
-    let info = backup_info_for(&dest, backups_dir, Some(sha256))?;
+    let info = {
+        let dest = dest.clone();
+        let backups_dir = backups_dir.to_path_buf();
+        blocking_backup(move || {
+            prune_backups(&backups_dir)?;
+            backup_info_for(&dest, &backups_dir, Some(sha256))
+        })
+        .await?
+    };
     // Off-machine replication (post-v1.3.0, roadmap item 4):
     // best-effort, after the local backup has succeeded — a
     // replication failure can never fail this backup. Unconfigured
@@ -375,17 +428,20 @@ pub async fn stage_restore(
         return Err(BackupError::NotFound(file_name.to_string()));
     }
     validate_backup_file(&source, org_id).await?;
-    let staged_path = staged_restore_path(db_path);
-    std::fs::copy(&source, &staged_path)?;
     let staged = PendingRestore {
         backup_name: file_name.to_string(),
         staged_at: Utc::now().to_rfc3339(),
         restart_required: true,
     };
-    std::fs::write(
-        pending_marker_path(db_path),
-        serde_json::to_string_pretty(&staged)?,
-    )?;
+    let staged_path = staged_restore_path(db_path);
+    let marker_path = pending_marker_path(db_path);
+    let marker_text = serde_json::to_string_pretty(&staged)?;
+    blocking_backup(move || {
+        std::fs::copy(&source, &staged_path)?;
+        std::fs::write(&marker_path, marker_text)?;
+        Ok(())
+    })
+    .await?;
     Ok(staged)
 }
 

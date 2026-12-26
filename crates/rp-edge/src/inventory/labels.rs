@@ -181,10 +181,19 @@ impl Edge {
             .iter()
             .map(|label| label.zpl.as_str())
             .collect();
-        printer.print(zpl.as_bytes()).map_err(EdgeError::Hw)?;
+        // Label-printer I/O on the blocking pool (audit P3).
+        let printer_name = printer.name().to_string();
+        tokio::task::spawn_blocking(move || printer.print(zpl.as_bytes()))
+            .await
+            .map_err(|err| {
+                EdgeError::Hw(rp_hw::HwError::Printer(format!(
+                    "label print worker: {err}"
+                )))
+            })?
+            .map_err(EdgeError::Hw)?;
         Ok(PrintBarcodeLabelsResponse {
             labels_printed: preview.total_labels,
-            printer: printer.name().to_string(),
+            printer: printer_name,
         })
     }
 }

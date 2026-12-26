@@ -60,32 +60,37 @@ impl App {
                         {
                             self.save_mcp_commands();
                         }
+                        // Audit P5: MCP tests run off the render
+                        // thread (up to 3 s), result via status_msg.
                         if ui
                             .add_enabled(can_mcp, egui::Button::new("Test Sansin: Cloud White search"))
                             .clicked()
                         {
-                            self.status_msg = Some(match mcp_call(
-                                "Sansin",
-                                "search_colours",
-                                serde_json::json!({"query": "Cloud Wh", "limit": 5}),
-                            ) {
-                                Ok(p) => {
-                                    let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
-                                    (
-                                        false,
-                                        format!(
-                                            "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
-                                        ),
-                                    )
+                            self.spawn_bg_status("Testing Sansin tint-mcp", || {
+                                match mcp_call(
+                                    "Sansin",
+                                    "search_colours",
+                                    serde_json::json!({"query": "Cloud Wh", "limit": 5}),
+                                ) {
+                                    Ok(p) => {
+                                        let n =
+                                            p["results"].as_array().map(|a| a.len()).unwrap_or(0);
+                                        (
+                                            false,
+                                            format!(
+                                                "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
+                                            ),
+                                        )
+                                    }
+                                    Err(e) => (true, format!("Sansin test failed: {e}")),
                                 }
-                                Err(e) => (true, format!("Sansin test failed: {e}")),
                             });
                         }
                         if ui
                             .add_enabled(can_mcp, egui::Button::new("Test ColorX: OC-130 / F549 gallon"))
                             .clicked()
                         {
-                            self.status_msg = Some(
+                            self.spawn_bg_status("Testing ColorX MCP", || {
                                 match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
                                     Ok(c) => (
                                         false,
@@ -98,8 +103,8 @@ impl App {
                                         ),
                                     ),
                                     Err(e) => (true, format!("ColorX test failed: {e}")),
-                                },
-                            );
+                                }
+                            });
                         }
                     });
             for (label, system, var) in if can_mcp {

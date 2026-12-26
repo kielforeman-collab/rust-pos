@@ -374,8 +374,13 @@ pub async fn setup_first_admin(
     };
     // Hash before opening the transaction: Argon2id is slow, and
     // no database lock should be held while it runs.
-    let password_hash =
-        hash_password(password).map_err(|err| SetupError::InvalidInput(err.to_string()))?;
+    let password_owned = password.to_string();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password_owned))
+        .await
+        .map_err(|err| {
+            SetupError::Database(DbError::InvalidData(format!("argon2 worker failed: {err}")))
+        })?
+        .map_err(|err| SetupError::InvalidInput(err.to_string()))?;
 
     let mut tx = pool.begin().await.map_err(DbError::Sqlx)?;
     if count_users_exec(&mut *tx).await? > 0 {
@@ -797,6 +802,19 @@ async fn load_user_for_login(pool: &AnyPool, email: &str) -> Result<UserRow, Aut
     }
 }
 
+/// Run an Argon2id hash/verify on the blocking pool (audit P3):
+/// Argon2id is deliberately CPU/memory-hard, so running it on a
+/// Tokio worker stalls checkout/sync requests sharing that worker.
+async fn argon2_blocking<T, F>(work: F) -> Result<T, AuthError>
+where
+    F: FnOnce() -> Result<T, AuthError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| AuthError::Database(format!("argon2 worker failed: {err}")))?
+}
+
 /// Password login (spec §6.1 `POST /auth/login`): email + password
 /// → session. `remember_me` only changes the TTL for a
 /// `PortalContractor` (30 days); staff sessions are always 8 hours.
@@ -808,7 +826,8 @@ pub async fn login_with_password(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_password_login(&auth_user, password)?;
+    let password = password.to_string();
+    argon2_blocking(move || verify_password_login(&auth_user, &password)).await?;
     issue_login_session(pool, &user, remember_me, "password").await
 }
 
@@ -824,7 +843,8 @@ pub async fn login_with_pin(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_pin_login(&auth_user, pin)?;
+    let pin = pin.to_string();
+    argon2_blocking(move || verify_pin_login(&auth_user, &pin)).await?;
     issue_login_session(pool, &user, false, "pin").await
 }
 
@@ -838,7 +858,8 @@ pub async fn login_with_badge(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_badge_login(&auth_user, badge_token)?;
+    let badge_token = badge_token.to_string();
+    argon2_blocking(move || verify_badge_login(&auth_user, &badge_token)).await?;
     issue_login_session(pool, &user, false, "badge").await
 }
 
@@ -855,7 +876,8 @@ pub async fn login_portal(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_portal_login(&auth_user, password)?;
+    let password = password.to_string();
+    argon2_blocking(move || verify_portal_login(&auth_user, &password)).await?;
     issue_login_session(pool, &user, remember_me, "portal").await
 }
 
@@ -880,7 +902,9 @@ pub async fn verify_manager_override(
 ) -> Result<OverrideApproval, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    let approval = verify_override_pure(&auth_user, credential, Utc::now())?;
+    let credential = credential.clone();
+    let approval =
+        argon2_blocking(move || verify_override_pure(&auth_user, &credential, Utc::now())).await?;
     record_audit_log(
         pool,
         &NewAuditLog::new(

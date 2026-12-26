@@ -130,3 +130,17 @@ pub fn render_kpi_dashboard_pdf(
     let source = render_kpi_dashboard_typst(dashboard, org_name, store_name);
     compile_typst_pdf("rp-kpi", "kpi", &source, typst_bin)
 }
+
+/// [`render_kpi_dashboard_pdf`] on the blocking pool (audit P3).
+pub async fn render_kpi_dashboard_pdf_async(
+    dashboard: KpiDashboard,
+    org_name: String,
+    store_name: String,
+    typst_bin: Option<std::path::PathBuf>,
+) -> Result<Vec<u8>, ReportError> {
+    tokio::task::spawn_blocking(move || {
+        render_kpi_dashboard_pdf(&dashboard, &org_name, &store_name, typst_bin.as_deref())
+    })
+    .await
+    .map_err(|err| ReportError::Typst(format!("typst worker failed: {err}")))?
+}

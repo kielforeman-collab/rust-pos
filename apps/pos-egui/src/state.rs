@@ -296,6 +296,10 @@ pub(crate) struct App {
     /// Signed-in role name from the login response (audit S4:
     /// gates Tint MCP command editing to Manager/Admin).
     pub(crate) session_role: String,
+    /// Background status jobs (audit P5): lp print + MCP test
+    /// buttons run off the render thread and report here.
+    pub(crate) bg_status_rx: Option<std::sync::mpsc::Receiver<(bool, String)>>,
+    pub(crate) bg_status_label: String,
     pub(crate) till_id: String,
     pub(crate) till_line: String,
     pub(crate) opening_float_text: String,

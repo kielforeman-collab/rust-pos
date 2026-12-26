@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::check_range;
 use crate::csv::csv_field;
 use crate::error::ReportError;
-use crate::tz::{local_date, store_timezone};
+use crate::tz::{local_date, local_date_range_utc, store_timezone};
 
 // --- returns by reason ------------------------------------------------------
 
@@ -100,7 +100,9 @@ pub async fn returns_by_reason_report(
         grand: Decimal,
     }
     let mut accs: BTreeMap<(Option<Uuid>, Option<Uuid>), Acc> = BTreeMap::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let (window_from, window_to) = local_date_range_utc(from, to, tz);
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     for tx in &transactions {
         if tx.status != "completed" || tx.doc_type != "return" {
             continue;

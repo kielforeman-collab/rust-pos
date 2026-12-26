@@ -527,31 +527,33 @@ impl Edge {
         }
         db_tx.commit().await.map_err(DbError::Sqlx)?;
 
-        let receipt_printed = self.print_receipt(
-            &ReceiptData {
-                store_name: self.config.store_name.clone(),
-                doc_number: doc_number.clone(),
-                lines: priced
-                    .iter()
-                    .map(|l| ReceiptLine {
-                        description: format!("RETURN {}", l.description),
-                        qty: l.qty,
-                        unit_price: l.unit_price,
-                        line_total: l.line_total,
-                        notes: Vec::new(),
-                    })
-                    .collect(),
-                subtotal,
-                tax_total,
-                eco_fee_total,
-                pos_fee_total,
-                grand_total,
-                payments: refund_payments.iter().map(Self::payment_summary).collect(),
-                change_due: zero,
-                discount_card: None,
-            },
-            false,
-        );
+        let receipt_printed = self
+            .print_receipt_async(
+                ReceiptData {
+                    store_name: self.config.store_name.clone(),
+                    doc_number: doc_number.clone(),
+                    lines: priced
+                        .iter()
+                        .map(|l| ReceiptLine {
+                            description: format!("RETURN {}", l.description),
+                            qty: l.qty,
+                            unit_price: l.unit_price,
+                            line_total: l.line_total,
+                            notes: Vec::new(),
+                        })
+                        .collect(),
+                    subtotal,
+                    tax_total,
+                    eco_fee_total,
+                    pos_fee_total,
+                    grand_total,
+                    payments: refund_payments.iter().map(Self::payment_summary).collect(),
+                    change_due: zero,
+                    discount_card: None,
+                },
+                false,
+            )
+            .await;
         let _ = self.events.send(
             serde_json::json!({
                 "type": "return_completed",
