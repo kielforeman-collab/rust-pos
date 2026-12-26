@@ -48,7 +48,7 @@
 //!   never a second write.
 //! * **Merge apply.** A `merge_log` snapshot is not upserted
 //!   like other rows: both HQ ingest and edge pull run
-//!   `rp_db::apply_remote_merge`, which repoints every
+//!   `rp_merge::apply_remote_merge`, which repoints every
 //!   referencing row to the survivor in one transaction
 //!   (idempotent; a duplicate already merged into a different
 //!   survivor, or a missing survivor/duplicate, is a recorded
@@ -284,7 +284,7 @@ use RefColKind::{Bool, Int, OptText, Text};
 /// [`REFERENCE_TYPES`] order. `email_sent_log` status updates
 /// propagate like any other row change (the sweep sees the
 /// changed snapshot); `merge_log` is append-only on the origin
-/// and applied through `rp_db::apply_remote_merge` on the
+/// and applied through `rp_merge::apply_remote_merge` on the
 /// receiving node, never plain-upserted.
 pub const GENERIC_REFERENCE_TABLES: &[ReferenceTable] = &[
     ReferenceTable {
@@ -473,14 +473,14 @@ pub fn valid_reference_payload(
 }
 
 /// Parse a `merge_log` snapshot into the remote-merge record
-/// `rp_db::apply_remote_merge` consumes.
-pub fn parse_merge_log_snapshot(payload: &serde_json::Value) -> Option<rp_db::RemoteMerge> {
+/// `rp_merge::apply_remote_merge` consumes.
+pub fn parse_merge_log_snapshot(payload: &serde_json::Value) -> Option<rp_merge::RemoteMerge> {
     let kind = match payload.get("kind").and_then(|v| v.as_str())? {
-        "customer" => rp_db::MergeKind::Customer,
-        "product" => rp_db::MergeKind::Product,
+        "customer" => rp_merge::MergeKind::Customer,
+        "product" => rp_merge::MergeKind::Product,
         _ => return None,
     };
-    Some(rp_db::RemoteMerge {
+    Some(rp_merge::RemoteMerge {
         id: payload_uuid(payload, "id")?,
         org_id: payload_uuid(payload, "org_id")?,
         kind,
@@ -1227,19 +1227,19 @@ pub async fn apply_reference_pull(
             let Some(remote) = parse_merge_log_snapshot(&snapshot.payload) else {
                 continue;
             };
-            let outcome = rp_db::apply_remote_merge(pool, Some(store_id), &remote)
+            let outcome = rp_merge::apply_remote_merge(pool, Some(store_id), &remote)
                 .await
                 .map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
             match outcome {
-                rp_db::RemoteMergeOutcome::Applied(_) => {
+                rp_merge::RemoteMergeOutcome::Applied(_) => {
                     report.applied += 1;
                     record_pull_baseline(pool, store_id, snapshot, &mut baseline).await?;
                 }
-                rp_db::RemoteMergeOutcome::AlreadyApplied => {
+                rp_merge::RemoteMergeOutcome::AlreadyApplied => {
                     report.identical += 1;
                     record_pull_baseline(pool, store_id, snapshot, &mut baseline).await?;
                 }
-                rp_db::RemoteMergeOutcome::Conflict(reason) => {
+                rp_merge::RemoteMergeOutcome::Conflict(reason) => {
                     // Never overwritten, never baselined: the
                     // next pull retries (a missing survivor may
                     // arrive by then), and the conflict is on

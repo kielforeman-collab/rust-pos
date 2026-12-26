@@ -462,7 +462,7 @@ async fn merge_propagates_edge_hq_edge_with_reference_tables() {
 
     // Merge both duplicates on edge A, then the email send
     // lands (status update after the merge repointed it).
-    rp_db::merge_customers(
+    rp_merge::merge_customers(
         &edge_a,
         ids.org,
         Some(ids.store_a),
@@ -472,7 +472,7 @@ async fn merge_propagates_edge_hq_edge_with_reference_tables() {
     )
     .await
     .unwrap();
-    rp_db::merge_products(
+    rp_merge::merge_products(
         &edge_a,
         ids.org,
         Some(ids.store_a),
@@ -597,17 +597,17 @@ async fn merge_propagates_edge_hq_edge_with_reference_tables() {
     );
     // Till rejection on B for both merged-away ids.
     assert!(
-        rp_db::ensure_customer_not_merged(&edge_b, Some(ids.cust_d))
+        rp_merge::ensure_customer_not_merged(&edge_b, Some(ids.cust_d))
             .await
             .is_err()
     );
     assert!(
-        rp_db::ensure_products_not_merged(&edge_b, &[ids.prod_d])
+        rp_merge::ensure_products_not_merged(&edge_b, &[ids.prod_d])
             .await
             .is_err()
     );
     assert!(
-        rp_db::ensure_customer_not_merged(&edge_b, Some(ids.cust_s))
+        rp_merge::ensure_customer_not_merged(&edge_b, Some(ids.cust_s))
             .await
             .is_ok()
     );
@@ -734,7 +734,7 @@ async fn late_sale_against_duplicate_repoints_at_hq() {
     for p in [&edge_a, &hq_pool] {
         seed_base(p, &ids).await;
     }
-    rp_db::merge_customers(
+    rp_merge::merge_customers(
         &edge_a,
         ids.org,
         Some(ids.store_a),
@@ -744,7 +744,7 @@ async fn late_sale_against_duplicate_repoints_at_hq() {
     )
     .await
     .unwrap();
-    rp_db::merge_products(
+    rp_merge::merge_products(
         &edge_a,
         ids.org,
         Some(ids.store_a),
@@ -928,7 +928,7 @@ async fn snapshot_before_merge_log_and_log_before_snapshot_both_repoint() {
     .unwrap();
     assert_eq!(report.applied, 1, "snapshot first: {report:?}");
     assert!(
-        rp_db::ensure_customer_not_merged(&node, Some(ids.cust_d))
+        rp_merge::ensure_customer_not_merged(&node, Some(ids.cust_d))
             .await
             .is_err()
     );
@@ -1018,7 +1018,7 @@ async fn merge_conflict_different_survivor_never_overwrites() {
     rp_db::insert_customer(&node, &customer(&ids, other, "C-102", "Other Co"))
         .await
         .unwrap();
-    rp_db::merge_customers(
+    rp_merge::merge_customers(
         &node,
         ids.org,
         Some(ids.store_b),
@@ -1088,7 +1088,7 @@ async fn memory_hq_generic_merge_and_late_repoint_parity() {
     let edge_a = pool().await;
     seed_base(&edge_a, &ids).await;
     seed_edge_a_extras(&edge_a, &ids).await;
-    rp_db::merge_customers(
+    rp_merge::merge_customers(
         &edge_a,
         ids.org,
         Some(ids.store_a),

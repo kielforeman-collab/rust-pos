@@ -1,0 +1,20 @@
+[package]
+name = "rp-merge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Customer and product record merge engine (preview, execute, collision rules, remote sync apply) for rust-pos"
+
+[dependencies]
+chrono = { workspace = true }
+rp-db = { workspace = true }
+rp-domain = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

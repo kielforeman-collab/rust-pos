@@ -234,7 +234,7 @@ async fn merge_customers_and_products_admin_only_and_till_rejects_merged() {
     assert_eq!(tx_count["duplicate_rows"], 1);
     // Preview wrote nothing: duplicate still transactable name.
     assert_eq!(
-        rp_db::customer_merged_into(edge.pool(), cust_d)
+        rp_merge::customer_merged_into(edge.pool(), cust_d)
             .await
             .unwrap(),
         None

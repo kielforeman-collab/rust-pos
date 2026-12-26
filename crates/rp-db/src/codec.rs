@@ -81,7 +81,7 @@ pub(crate) fn tint_formula_from_row(row: &AnyRow) -> Result<TintFormula, DbError
     })
 }
 
-pub(crate) fn uuid_str(id: Uuid) -> String {
+pub fn uuid_str(id: Uuid) -> String {
     id.to_string()
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn opt_uuid_str(id: Option<Uuid>) -> Option<String> {
     id.map(|i| i.to_string())
 }
 
-pub(crate) fn dec_str(amount: Decimal) -> String {
+pub fn dec_str(amount: Decimal) -> String {
     amount.to_string()
 }
 
@@ -97,7 +97,7 @@ pub(crate) fn opt_dec_str(amount: Option<Decimal>) -> Option<String> {
     amount.map(|a| a.to_string())
 }
 
-pub(crate) fn dt_str(dt: DateTime<Utc>) -> String {
+pub fn dt_str(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339()
 }
 
@@ -105,12 +105,12 @@ pub(crate) fn opt_dt_str(dt: Option<DateTime<Utc>>) -> Option<String> {
     dt.map(|d| d.to_rfc3339())
 }
 
-pub(crate) fn text_col(row: &AnyRow, name: &str) -> Result<String, DbError> {
+pub fn text_col(row: &AnyRow, name: &str) -> Result<String, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
 
-pub(crate) fn opt_text_col(row: &AnyRow, name: &str) -> Result<Option<String>, DbError> {
+pub fn opt_text_col(row: &AnyRow, name: &str) -> Result<Option<String>, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }
@@ -192,7 +192,7 @@ pub(crate) fn date_str(date: NaiveDate) -> String {
     date.to_string()
 }
 
-pub(crate) fn i64_col(row: &AnyRow, name: &str) -> Result<i64, DbError> {
+pub fn i64_col(row: &AnyRow, name: &str) -> Result<i64, DbError> {
     row.try_get(name)
         .map_err(|e| DbError::InvalidData(format!("column {name}: {e}")))
 }

@@ -53,7 +53,7 @@
 //!   like a transaction. A `prompt_assignment` tombstone
 //!   deletes the row.
 //! * `merge_log` — a merge that happened on an edge: applied
-//!   through `rp_db::apply_remote_merge` in the batch
+//!   through `rp_merge::apply_remote_merge` in the batch
 //!   transaction (referencing rows repoint to the survivor,
 //!   the log row lands under its origin id, an audit row is
 //!   written). A duplicate already merged into a different
@@ -389,7 +389,7 @@ impl DbHq {
         let mut repoint_notes: Vec<String> = Vec::new();
         if let Some(customer_id) = candidate.customer_id {
             let chain =
-                rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Customer, customer_id)
+                rp_merge::resolve_merged_chain_exec(tx, rp_merge::MergeKind::Customer, customer_id)
                     .await
                     .map_err(db_err)?;
             let survivor = *chain.last().expect("chain is never empty");
@@ -401,10 +401,13 @@ impl DbHq {
         if let Some(lines) = entry.payload.get("lines").and_then(|v| v.as_array()) {
             for line in lines {
                 if let Some(product_id) = payload_opt_uuid(line, "product_id") {
-                    let chain =
-                        rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Product, product_id)
-                            .await
-                            .map_err(db_err)?;
+                    let chain = rp_merge::resolve_merged_chain_exec(
+                        tx,
+                        rp_merge::MergeKind::Product,
+                        product_id,
+                    )
+                    .await
+                    .map_err(db_err)?;
                     let survivor = *chain.last().expect("chain is never empty");
                     if survivor != product_id {
                         repoint_notes.push(format!("product {product_id} -> {survivor}"));
@@ -428,10 +431,13 @@ impl DbHq {
             && candidate.customer_id.is_some()
             && stored_customer != candidate.customer_id.expect("checked above")
         {
-            let chain =
-                rp_db::resolve_merged_chain_exec(tx, rp_db::MergeKind::Customer, stored_customer)
-                    .await
-                    .map_err(db_err)?;
+            let chain = rp_merge::resolve_merged_chain_exec(
+                tx,
+                rp_merge::MergeKind::Customer,
+                stored_customer,
+            )
+            .await
+            .map_err(db_err)?;
             if chain.last() == candidate.customer_id.as_ref() {
                 let mut adjusted = stored.clone();
                 adjusted.customer_id = candidate.customer_id;
@@ -568,7 +574,7 @@ impl DbHq {
     ///   (recorded from the live row, row replaced).
     ///
     /// `merge_log` is the exception: it applies through
-    /// `rp_db::apply_remote_merge_exec` (repoint + log insert +
+    /// `rp_merge::apply_remote_merge_exec` (repoint + log insert +
     /// audit in this batch transaction), and a merge conflict
     /// (different survivor, missing survivor/duplicate) is
     /// recorded and NOT marked applied, so the edge quarantines
@@ -611,12 +617,12 @@ impl DbHq {
                 return Ok(());
             }
             let remote = parse_merge_log_snapshot(&entry.payload).expect("valid above");
-            let outcome = rp_db::apply_remote_merge_exec(tx, Some(store.id), &remote)
+            let outcome = rp_merge::apply_remote_merge_exec(tx, Some(store.id), &remote)
                 .await
                 .map_err(db_err)?;
             match outcome {
-                rp_db::RemoteMergeOutcome::Applied(_)
-                | rp_db::RemoteMergeOutcome::AlreadyApplied => {
+                rp_merge::RemoteMergeOutcome::Applied(_)
+                | rp_merge::RemoteMergeOutcome::AlreadyApplied => {
                     if self.mark_applied(tx, batch, entry).await? {
                         report.applied += 1;
                     } else {
@@ -624,7 +630,7 @@ impl DbHq {
                     }
                     report.applied_ids.push(entry.id);
                 }
-                rp_db::RemoteMergeOutcome::Conflict(reason) => {
+                rp_merge::RemoteMergeOutcome::Conflict(reason) => {
                     self.record_conflict(tx, batch, entry, &reason).await?;
                     report.conflicts += 1;
                     report.conflict_ids.push(entry.id);
@@ -852,9 +858,9 @@ impl DbHq {
                         .map_err(db_err)?
                         .is_none()
                 {
-                    let chain = rp_db::resolve_merged_chain_exec(
+                    let chain = rp_merge::resolve_merged_chain_exec(
                         tx,
-                        rp_db::MergeKind::Product,
+                        rp_merge::MergeKind::Product,
                         row.product_id,
                     )
                     .await
@@ -887,9 +893,9 @@ impl DbHq {
                         .map_err(db_err)?
                         .is_none()
                 {
-                    let chain = rp_db::resolve_merged_chain_exec(
+                    let chain = rp_merge::resolve_merged_chain_exec(
                         tx,
-                        rp_db::MergeKind::Customer,
+                        rp_merge::MergeKind::Customer,
                         row.customer_id,
                     )
                     .await
