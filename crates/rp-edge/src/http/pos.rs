@@ -229,7 +229,7 @@ pub(super) async fn checkout(
     Extension(auth): Extension<AuthSession>,
     Json(body): Json<SaleInput>,
 ) -> HandlerResult<CompletedSale> {
-    edge.checkout_with_default_provider_as(body, Some(auth.user_id))
+    edge.checkout_with_default_provider_as_session(body, Some(auth.user_id), Some(auth.session_id))
         .await
         .map(Json)
         .map_err(err_response)
@@ -349,10 +349,15 @@ pub(super) async fn record_layaway(
     Extension(auth): Extension<AuthSession>,
     Json(body): Json<LayawayRequest>,
 ) -> HandlerResult<TransactionIdResponse> {
-    edge.record_layaway_with_default_provider_as(body.sale, body.deposit, Some(auth.user_id))
-        .await
-        .map(|transaction_id| Json(TransactionIdResponse { transaction_id }))
-        .map_err(err_response)
+    edge.record_layaway_with_default_provider_as_session(
+        body.sale,
+        body.deposit,
+        Some(auth.user_id),
+        Some(auth.session_id),
+    )
+    .await
+    .map(|transaction_id| Json(TransactionIdResponse { transaction_id }))
+    .map_err(err_response)
 }
 
 /// Take a further payment on an open layaway (slice 11); payoff

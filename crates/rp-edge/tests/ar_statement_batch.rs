@@ -314,6 +314,7 @@ fn charge_sale_input(customer_id: Uuid) -> SaleInput {
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
         job_name: None,
         price_level_id: None,
     }

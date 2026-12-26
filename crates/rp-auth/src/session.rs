@@ -79,6 +79,17 @@ pub fn generate_token() -> String {
     format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// Prefix for single-use manager-override tokens (audit S2).
+pub const OVERRIDE_TOKEN_PREFIX: &str = "rov_";
+
+/// Generate a presented manager-override token: `rov_` + base64url
+/// of 32 random bytes. Only its SHA-256 hash is stored server-side.
+pub fn generate_override_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("{OVERRIDE_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
 /// SHA-256 hex of a presented token. This — and only this — is what
 /// the `sessions` table stores.
 pub fn hash_token(token: &str) -> String {

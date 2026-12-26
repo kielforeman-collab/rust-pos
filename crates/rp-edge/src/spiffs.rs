@@ -593,7 +593,30 @@ impl Edge {
         end: NaiveDate,
     ) -> Result<SalespersonCommission, EdgeError> {
         let pool = self.pool();
-        let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+        let transactions = rp_db::list_transactions_for_store_filtered(
+            pool,
+            store_id,
+            &rp_db::TransactionFilter {
+                completed_from: Some(
+                    start
+                        .and_hms_opt(0, 0, 0)
+                        .expect("midnight exists")
+                        .and_utc(),
+                ),
+                completed_to: Some(
+                    end.succ_opt()
+                        .unwrap_or(end)
+                        .and_hms_opt(0, 0, 0)
+                        .expect("midnight exists")
+                        .and_utc(),
+                ),
+                status: Some("completed"),
+                doc_types: &["sale", "return"],
+                salesperson_id: Some(rep.id),
+                ..Default::default()
+            },
+        )
+        .await?;
         let mut net_sales = Decimal::ZERO;
         let mut by_customer: HashMap<Option<Uuid>, Decimal> = HashMap::new();
         for tx in &transactions {

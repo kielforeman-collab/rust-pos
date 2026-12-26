@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// How long a stocked line has sat unsold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,13 +178,6 @@ impl SlowStockReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The slow-stock section as CSV (the actionable list: SKU, name,
 /// on hand, value, last sale, days unsold, status, 12-month
@@ -250,7 +244,10 @@ pub async fn slow_stock_report(
     let window_start_value_date = window_start.pred_opt().unwrap_or(window_start);
 
     let products = rp_db::list_products_for_org(pool, org_id).await?;
-    let entries = rp_db::list_inventory_entries_for_store(pool, store_id).await?;
+    let (_, as_of_to) = crate::standard::utc_date_range(as_of, as_of);
+    let entries =
+        rp_db::list_inventory_entries_for_store_range(pool, store_id, None, Some(as_of_to), &[])
+            .await?;
 
     // --- per-product ledger facts (entries on or before as_of) -------
     #[derive(Default)]
@@ -289,7 +286,20 @@ pub async fn slow_stock_report(
         cogs: Decimal,
     }
     let mut sales: BTreeMap<Uuid, SalesFacts> = BTreeMap::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    // Last-sale facts need all history up to `as_of`, so this
+    // is an upper bound + status/doc filter in SQL, not a
+    // window (audit P2).
+    let transactions = rp_db::list_transactions_for_store_filtered(
+        pool,
+        store_id,
+        &rp_db::TransactionFilter {
+            created_to: Some(as_of_to),
+            status: Some("completed"),
+            doc_types: &["sale", "return"],
+            ..Default::default()
+        },
+    )
+    .await?;
     for tx in &transactions {
         if tx.status != "completed" {
             continue;

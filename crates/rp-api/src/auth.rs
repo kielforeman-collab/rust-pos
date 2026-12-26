@@ -511,21 +511,38 @@ pub async fn override_verify(
     // Wave 6 #22 audit actor: session user from the presented
     // token when one is live, else the PIN-verified approver.
     // Never a body-supplied id.
-    let actor_user_id = match presented_session_token(&headers) {
+    let actor = match presented_session_token(&headers) {
         Some(token) => rp_db::validate_session_token(&pool, &token)
             .await
             .ok()
-            .map(|session| session.user_id),
+            .map(|session| (session.user_id, session.id)),
         None => None,
     };
-    rp_db::verify_manager_override(
+    let action_name = body
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .unwrap_or(rp_db::OVERRIDE_ACTION_BELOW_COST);
+    if action_name != rp_db::OVERRIDE_ACTION_BELOW_COST {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("unsupported override action: {action_name}"),
+            }),
+        ));
+    }
+    rp_db::verify_manager_override_scoped(
         &pool,
         &user.email,
         &OverrideCredential::Pin(body.pin),
         &body.reason_code,
-        actor_user_id,
+        actor.map(|(user_id, _)| user_id),
+        actor.map(|(_, session_id)| session_id),
+        None,
+        action_name,
     )
     .await
-    .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
+    .map(|grant| Json(OverrideVerifyResponse::from_grant(&grant)))
     .map_err(login_error)
 }

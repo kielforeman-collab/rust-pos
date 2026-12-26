@@ -4,7 +4,12 @@
 // no card fields — checkout is authorized by the mock provider
 // in dev (no live payment API, no card data stored).
 
-import type { BopisOrderResponse, BopisOrderView, CatalogProduct } from './types'
+import type {
+  BopisOrderResponse,
+  BopisOrderView,
+  CatalogProduct,
+  PublicBopisOrderView,
+} from './types'
 
 /**
  * Double-submit CSRF header for the staff-gated calls (counter
@@ -56,8 +61,18 @@ export async function getHealth(): Promise<{ store_id: string; status: string; c
   return http('/health')
 }
 
+/** The catalog endpoint is paginated (audit S1): page through
+ * it until a short page comes back. */
 export async function getCatalog(): Promise<CatalogProduct[]> {
-  return http('/catalog/products')
+  const pageSize = 500
+  const all: CatalogProduct[] = []
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await http<CatalogProduct[]>(
+      `/catalog/products?limit=${pageSize}&offset=${offset}`,
+    )
+    all.push(...page)
+    if (page.length < pageSize) return all
+  }
 }
 
 export async function placeBopisOrder(body: {
@@ -69,8 +84,15 @@ export async function placeBopisOrder(body: {
   return http('/bopis/orders', body)
 }
 
-export async function getBopisOrder(orderId: string): Promise<BopisOrderView> {
-  return http(`/bopis/orders/${encodeURIComponent(orderId)}`)
+/** Public status lookup requires the contact used at checkout
+ * (audit S1); the response carries no PII or line costs. */
+export async function getBopisOrder(
+  orderId: string,
+  contact: string,
+): Promise<PublicBopisOrderView> {
+  return http(
+    `/bopis/orders/${encodeURIComponent(orderId)}?contact=${encodeURIComponent(contact)}`,
+  )
 }
 
 export async function completePickup(orderId: string): Promise<BopisOrderView> {

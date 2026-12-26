@@ -1529,7 +1529,7 @@ mod commands {
         let user = rp_db::get_user_by_id(pool, user_id)
             .await
             .map_err(|_| auth_err(rp_auth::AuthError::InvalidCredentials))?;
-        let approval = rp_db::verify_manager_override(
+        let grant = rp_db::verify_manager_override(
             pool,
             &user.email,
             &rp_auth::OverrideCredential::Pin(pin),
@@ -1538,9 +1538,7 @@ mod commands {
         )
         .await
         .map_err(auth_err)?;
-        Ok(rp_auth_http::OverrideVerifyResponse::from_approval(
-            &approval,
-        ))
+        Ok(rp_auth_http::OverrideVerifyResponse::from_grant(&grant))
     }
 
     /// Return the base URL (`http://127.0.0.1:<port>`) of the embedded

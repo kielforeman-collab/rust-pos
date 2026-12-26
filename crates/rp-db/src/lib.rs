@@ -123,8 +123,10 @@ pub mod voided_duplicates;
 
 pub use ar::*;
 pub use audit::{
-    AuditLogEntry, AuditLogFilter, NewAuditLog, customer_opened_dates, insert_audit_log_exec,
-    list_audit_logs, recent_override_approval, record_audit_log,
+    AuditLogEntry, AuditLogFilter, NewAuditLog, OVERRIDE_ACTION_BELOW_COST,
+    OVERRIDE_TOKEN_TTL_MINUTES, OverrideRedemption, OverrideTokenScope,
+    consume_override_token_exec, customer_opened_dates, insert_audit_log_exec, list_audit_logs,
+    mint_override_token, peek_override_token, record_audit_log,
 };
 pub use auth::*;
 pub use crm::*;

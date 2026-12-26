@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// One manually discounted sale line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,13 +142,6 @@ impl PriceExceptionReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The exception list as CSV: when, doc, clerk, product, qty, the
 /// three unit prices, cost, margin, discount percent and amount.

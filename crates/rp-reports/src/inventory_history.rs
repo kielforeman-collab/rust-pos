@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// The movement category a ledger `reason_type` belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,13 +219,6 @@ impl InventoryHistoryReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The shown movements as CSV — the same values as the JSON
 /// rows, in the same order.

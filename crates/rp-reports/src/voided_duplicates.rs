@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// One voided transaction and who voided it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,13 +205,6 @@ impl DuplicateInvoicesReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The voided list as CSV: doc, type, customer, totals, and the
 /// audit-trail void time / actor / approver.

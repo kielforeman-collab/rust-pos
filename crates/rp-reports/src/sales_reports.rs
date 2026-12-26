@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// How many customers the top-customers section carries.
 pub const TOP_CUSTOMERS_LIMIT: usize = 50;
@@ -182,13 +183,6 @@ impl SalesReports {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The four sections as one CSV: a `section` column says which
 /// aggregation each row belongs to (`by_rep`, `by_hour`,
@@ -294,7 +288,21 @@ pub async fn sales_reports(
         )));
     }
     let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    // Lapsed-customer last-purchase facts need all history up
+    // to `to`, so this is an upper bound + status/doc filter
+    // in SQL, not just the [from, to] window (audit P2).
+    let (_, window_to) = crate::standard::local_date_range_utc(to, to, tz);
+    let transactions = rp_db::list_transactions_for_store_filtered(
+        pool,
+        store_id,
+        &rp_db::TransactionFilter {
+            created_to: Some(window_to),
+            status: Some("completed"),
+            doc_types: &["sale"],
+            ..Default::default()
+        },
+    )
+    .await?;
     let completed_sales: Vec<&rp_db::models::Transaction> = transactions
         .iter()
         .filter(|tx| tx.doc_type == "sale" && tx.status == "completed")

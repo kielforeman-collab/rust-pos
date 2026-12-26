@@ -125,7 +125,11 @@ pub use payments::{
     MockTerminal, PaymentError, PaymentProvider, PaymentRequest, PaymentResult, PaymentStatus,
     SurchargeRule, TenderKind, compute_surcharge, surcharge_rule_for,
 };
-pub use portal::{BopisOrderResponse, BopisOrderView, PortalCustomerView, PortalReorderResponse};
+pub use portal::{
+    BopisOrderResponse, BopisOrderView, CATALOG_DEFAULT_LIMIT, CATALOG_MAX_LIMIT,
+    PortalCustomerView, PortalReorderResponse, PublicBopisOrderHeader, PublicBopisOrderLine,
+    PublicBopisOrderView, PublicCatalogProduct,
+};
 pub use promotions::{CreatePromotionRequest, UpdatePromotionRequest};
 pub use return_reason_codes::{CreateReturnReasonCodeRequest, UpdateReturnReasonCodeRequest};
 pub use rp_ar::{CollectionsEntry, FinanceChargePosted, Statement};

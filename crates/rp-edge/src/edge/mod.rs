@@ -606,9 +606,9 @@ impl Edge {
             self.pool(),
             self.config().org_id,
             self.currency(),
-            printer.as_deref(),
+            printer,
             provider.as_deref(),
-            zpl_printer.as_deref(),
+            zpl_printer,
             &scanner_samples,
         )
         .await
@@ -621,7 +621,7 @@ impl Edge {
     /// never a fake success. Exposed as `POST /pos/hardware/test-print`.
     pub async fn hardware_test_print(&self) -> crate::hw::HardwareTestPrintReport {
         let printer = self.printer();
-        crate::hw::run_hardware_test_print(printer.as_deref(), self.currency())
+        crate::hw::run_hardware_test_print(printer, self.currency()).await
     }
 
     /// Set the in-process HQ sink used by `POST /pos/sync/run`.
@@ -869,15 +869,22 @@ impl Edge {
     /// printed. Never fails the sale: a missing or failing printer
     /// just records `false`. `kick_drawer` appends the ESC/POS
     /// drawer-kick bytes (cash sales).
-    fn print_receipt(&self, receipt: &ReceiptData, kick_drawer: bool) -> bool {
+    /// Receipt print on the blocking pool (audit P3): a
+    /// dead printer's 5 s TCP connect timeout must not stall a
+    /// Tokio worker. Async checkout/return paths use this.
+    async fn print_receipt_async(&self, receipt: ReceiptData, kick_drawer: bool) -> bool {
         let Some(printer) = self.printer() else {
             return false;
         };
-        let mut bytes = ReceiptBuilder.receipt_bytes(receipt);
-        if kick_drawer {
-            bytes.extend_from_slice(&drawer_kick_bytes());
-        }
-        printer.print(&bytes).is_ok()
+        tokio::task::spawn_blocking(move || {
+            let mut bytes = ReceiptBuilder.receipt_bytes(&receipt);
+            if kick_drawer {
+                bytes.extend_from_slice(&drawer_kick_bytes());
+            }
+            printer.print(&bytes).is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Provider for an HTTP call: the configured default provider, or
@@ -1064,6 +1071,7 @@ pub(crate) mod test_support {
             ship_to: None,
             discount_card_number: None,
             price_override_approver_id: None,
+            price_override_token: None,
         }
     }
 

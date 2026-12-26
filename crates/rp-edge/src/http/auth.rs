@@ -57,6 +57,11 @@ pub struct EdgeOverrideVerifyRequest {
     pub user_id: String,
     pub pin: String,
     pub reason_code: String,
+    /// Action the single-use token is scoped to (audit S2).
+    /// Defaults to the below-cost action; anything else is refused
+    /// until that flow learns to consume its own tokens.
+    #[serde(default)]
+    pub action: Option<String>,
 }
 
 type AuthResult<T> = Result<Json<T>, (StatusCode, Json<rp_auth_http::ErrorBody>)>;
@@ -221,22 +226,39 @@ pub(super) async fn edge_override_verify(
     // (the route itself stays public — a manager can approve at
     // a locked till). A body-supplied actor id is never read;
     // with no live session the verified approver is the actor.
-    let actor_user_id = match presented_session_token(&headers) {
+    let actor = match presented_session_token(&headers) {
         Some(token) => rp_db::validate_session_token(edge.pool(), &token)
             .await
             .ok()
-            .map(|session| session.user_id),
+            .map(|session| (session.user_id, session.id)),
         None => None,
     };
-    rp_db::verify_manager_override(
+    let action_name = body
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .unwrap_or(rp_db::OVERRIDE_ACTION_BELOW_COST);
+    if action_name != rp_db::OVERRIDE_ACTION_BELOW_COST {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(rp_auth_http::ErrorBody {
+                error: format!("unsupported override action: {action_name}"),
+            }),
+        ));
+    }
+    rp_db::verify_manager_override_scoped(
         edge.pool(),
         &user.email,
         &OverrideCredential::Pin(body.pin),
         &body.reason_code,
-        actor_user_id,
+        actor.map(|(user_id, _)| user_id),
+        actor.map(|(_, session_id)| session_id),
+        Some(edge.config().store_id),
+        action_name,
     )
     .await
-    .map(|approval| Json(OverrideVerifyResponse::from_approval(&approval)))
+    .map(|grant| Json(OverrideVerifyResponse::from_grant(&grant)))
     .map_err(login_error)
 }
 

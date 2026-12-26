@@ -917,6 +917,9 @@ impl App {
                 });
             }
             5 => {
+                // Audit S4: MCP commands execute a local program, so
+                // viewing/editing/testing them is Manager/Admin only.
+                let can_mcp = self.can_manage_mcp();
                 card(theme, ui, |ui| {
                     ui.label(
                         egui::RichText::new("Tint MCP — ColorX (Gennex 32) & Sansin (48)")
@@ -925,13 +928,21 @@ impl App {
                             .size(17.0),
                     );
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(if can_mcp {
                             "Commands are saved in the GUI config file and beat autodiscovery; \
                              an environment variable, if set, still overrides. Shots per fl oz \
-                             are never converted between systems.",
-                        )
+                             are never converted between systems. Only colorx-mcp / tint-mcp \
+                             binaries are accepted."
+                        } else {
+                            "Manager/Admin sign-in required to view, edit or test Tint MCP \
+                             commands. Tint lookups at the Till still work for every role."
+                        })
                         .size(15.0)
-                        .color(theme.muted),
+                        .color(if can_mcp {
+                            theme.muted
+                        } else {
+                            theme.amber_text
+                        }),
                     );
                     let field = |ui: &mut egui::Ui, label: &str, buf: &mut String| {
                         ui.horizontal(|ui| {
@@ -939,15 +950,19 @@ impl App {
                             ui.add_sized(
                                 [620.0, 36.0],
                                 egui::TextEdit::singleline(buf)
+                                    .interactive(can_mcp)
                                     .hint_text("blank = autodiscover install"),
                             );
                         });
                     };
-                    field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
-                    field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+                    if can_mcp {
+                        field(ui, "ColorX MCP command", &mut self.mcp_colorx_text);
+                        field(ui, "Sansin MCP command", &mut self.mcp_sansin_text);
+                    }
                     ui.horizontal(|ui| {
                         if ui
-                            .add(
+                            .add_enabled(
+                                can_mcp,
                                 egui::Button::new(
                                     egui::RichText::new("Save MCP commands")
                                         .color(theme.on_accent),
@@ -958,26 +973,37 @@ impl App {
                         {
                             self.save_mcp_commands();
                         }
-                        if ui.button("Test Sansin: Cloud White search").clicked() {
-                            self.status_msg = Some(match mcp_call(
-                                "Sansin",
-                                "search_colours",
-                                serde_json::json!({"query": "Cloud Wh", "limit": 5}),
-                            ) {
-                                Ok(p) => {
-                                    let n = p["results"].as_array().map(|a| a.len()).unwrap_or(0);
-                                    (
-                                        false,
-                                        format!(
-                                            "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
-                                        ),
-                                    )
+                        // Audit P5: MCP tests run off the render
+                        // thread (up to 3 s), result via status_msg.
+                        if ui
+                            .add_enabled(can_mcp, egui::Button::new("Test Sansin: Cloud White search"))
+                            .clicked()
+                        {
+                            self.spawn_bg_status("Testing Sansin tint-mcp", || {
+                                match mcp_call(
+                                    "Sansin",
+                                    "search_colours",
+                                    serde_json::json!({"query": "Cloud Wh", "limit": 5}),
+                                ) {
+                                    Ok(p) => {
+                                        let n =
+                                            p["results"].as_array().map(|a| a.len()).unwrap_or(0);
+                                        (
+                                            false,
+                                            format!(
+                                                "Sansin tint-mcp OK: {n} Cloud White identities (48 shots/fl oz)"
+                                            ),
+                                        )
+                                    }
+                                    Err(e) => (true, format!("Sansin test failed: {e}")),
                                 }
-                                Err(e) => (true, format!("Sansin test failed: {e}")),
                             });
                         }
-                        if ui.button("Test ColorX: OC-130 / F549 gallon").clicked() {
-                            self.status_msg = Some(
+                        if ui
+                            .add_enabled(can_mcp, egui::Button::new("Test ColorX: OC-130 / F549 gallon"))
+                            .clicked()
+                        {
+                            self.spawn_bg_status("Testing ColorX MCP", || {
                                 match mcp_get_formula("Gennex", "OC-130", "F549", "gallon") {
                                     Ok(c) => (
                                         false,
@@ -990,14 +1016,19 @@ impl App {
                                         ),
                                     ),
                                     Err(e) => (true, format!("ColorX test failed: {e}")),
-                                },
-                            );
+                                }
+                            });
                         }
                     });
-                    for (label, system, var) in [
-                        ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
-                        ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
-                    ] {
+                    for (label, system, var) in if can_mcp {
+                        [
+                            ("ColorX", "Gennex", "RP_COLORX_MCP_CMD"),
+                            ("Sansin", "Sansin", "RP_SANSIN_MCP_CMD"),
+                        ]
+                        .as_slice()
+                    } else {
+                        [].as_slice()
+                    } {
                         let resolved = mcp_cmd(system).unwrap_or_else(|e| e);
                         let env_note = if std::env::var(var)
                             .map(|v| !v.trim().is_empty())
@@ -1235,9 +1266,12 @@ impl App {
                             ui.label(
                                 egui::RichText::new(
                                     "Password is write-only: masked, never shown back or logged; \
-                                     blank keeps the saved one. Queued mail is not sent yet — \
-                                     saving settings does not mark anything sent; the sent-log \
-                                     status (left) is the truth.",
+                                     blank keeps the saved one. WARNING: a saved password is \
+                                     stored plaintext in the store database, so backups contain \
+                                     it — treat backups as credential-bearing, or clear these \
+                                     settings and use RP_SMTP_* environment variables. Queued \
+                                     mail is not sent yet — saving settings does not mark \
+                                     anything sent; the sent-log status (left) is the truth.",
                                 )
                                 .size(15.0)
                                 .color(theme.muted),
@@ -1963,10 +1997,22 @@ impl App {
     }
 
     pub(crate) fn save_mcp_commands(&mut self) {
+        // Audit S4: role gate enforced here too, not just in the UI.
+        if !self.can_manage_mcp() {
+            self.status_msg = Some((
+                true,
+                "Tint MCP commands need a Manager/Admin sign-in.".into(),
+            ));
+            return;
+        }
         for (label, text) in [
             ("ColorX", &self.mcp_colorx_text),
             ("Sansin", &self.mcp_sansin_text),
         ] {
+            if let Err(e) = validate_mcp_command(label, text) {
+                self.status_msg = Some((true, format!("{label} MCP command not saved: {e}")));
+                return;
+            }
             let prog = text.split_whitespace().next().unwrap_or("");
             if prog.contains('/') && !std::path::Path::new(prog).exists() {
                 self.status_msg = Some((
@@ -2538,6 +2584,7 @@ impl App {
                 self.su_password.clear();
                 self.su_password2.clear();
                 self.session_user_id = v["user_id"].as_str().unwrap_or("").to_string();
+                self.session_role = v["role"].as_str().unwrap_or("Admin").to_string();
                 self.session = Some((token.clone(), name.clone()));
                 self.settings_fetched = [false; 9];
                 self.needs_setup = false;

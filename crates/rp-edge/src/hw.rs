@@ -30,6 +30,8 @@
 //! the tag" — when one is). Reachable as
 //! `POST /pos/hardware/diagnostics` (see `http/hardware.rs`).
 
+use std::sync::Arc;
+
 use rp_db::{AnyPool, get_product_by_barcode};
 use rp_domain::{Currency, Money};
 use rp_payments::PaymentProvider;
@@ -192,8 +194,8 @@ pub struct HardwareTestPrintReport {
 /// receipt builder and checks as diagnostics, without a drawer kick)
 /// so there is no second printer path to drift. No printer configured
 /// or a refused print is an honest `Error`, never a pretend success.
-pub fn run_hardware_test_print(
-    printer: Option<&dyn Printer>,
+pub async fn run_hardware_test_print(
+    printer: Option<Arc<dyn Printer>>,
     currency: Currency,
 ) -> HardwareTestPrintReport {
     let Some(printer) = printer else {
@@ -205,7 +207,12 @@ pub fn run_hardware_test_print(
         };
     };
     let receipt = test_print_receipt(currency);
-    let checks = printer_self_test(printer, &receipt, false);
+    // Printer I/O on the blocking pool (audit P3).
+    let printer_name = printer.name().to_string();
+    let checks =
+        tokio::task::spawn_blocking(move || printer_self_test(printer.as_ref(), &receipt, false))
+            .await
+            .unwrap_or_default();
     let failed = checks.iter().find(|check| !check.passed);
     let print_detail = checks
         .iter()
@@ -219,7 +226,7 @@ pub fn run_hardware_test_print(
             TestPrintStatus::Error
         },
         detail: failed.map_or(print_detail, |check| check.detail.clone()),
-        printer: Some(printer.name().to_string()),
+        printer: Some(printer_name),
         checks: views(&checks),
     }
 }
@@ -254,14 +261,20 @@ pub async fn run_hardware_diagnostics(
     pool: &AnyPool,
     org_id: Uuid,
     currency: Currency,
-    printer: Option<&dyn Printer>,
+    printer: Option<Arc<dyn Printer>>,
     provider: Option<&dyn PaymentProvider>,
-    zpl_printer: Option<&dyn Printer>,
+    zpl_printer: Option<Arc<dyn Printer>>,
     scanner_samples: &[String],
 ) -> HardwareDiagnosticsReport {
     // --- printer ------------------------------------------------------
+    // Printer I/O on the blocking pool (audit P3).
     let printer_checks: Vec<DiagnosticCheck> = match printer {
-        Some(printer) => printer_self_test(printer, &diagnostics_receipt(currency), true),
+        Some(printer) => {
+            let receipt = diagnostics_receipt(currency);
+            tokio::task::spawn_blocking(move || printer_self_test(printer.as_ref(), &receipt, true))
+                .await
+                .unwrap_or_default()
+        }
         None => vec![DiagnosticCheck::fail(
             "printer_configured",
             "no receipt printer is configured on this edge — attach a USB/network ESC/POS printer and re-run",
@@ -338,8 +351,13 @@ pub async fn run_hardware_diagnostics(
                 .filter(|upc| !upc.trim().is_empty())
                 .unwrap_or_else(|| product.sku.clone());
             let price = Money::new(product.list_price, currency);
-            let mut checks =
-                shelf_tag_self_test(&product.sku, &product.name, price, &barcode, zpl_printer);
+            let mut checks = shelf_tag_self_test(
+                &product.sku,
+                &product.name,
+                price,
+                &barcode,
+                zpl_printer.as_deref(),
+            );
             // The can label is formula tracking only (never a tint
             // machine): validate its ZPL shape too, with the
             // product's own fields.

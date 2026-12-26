@@ -678,6 +678,39 @@ fn is_unique_email_err(err: &DbError) -> bool {
     msg.contains("unique") || msg.contains("duplicate key")
 }
 
+/// Hash any supplied credentials on the blocking pool (audit P3):
+/// Argon2id must not stall Tokio workers serving checkout.
+async fn hash_credentials_blocking(
+    password: Option<String>,
+    pin: Option<String>,
+    badge_token: Option<String>,
+) -> Result<(Option<String>, Option<String>, Option<String>), (StatusCode, Json<ErrorResponse>)> {
+    tokio::task::spawn_blocking(move || {
+        let password_hash = match password.as_deref().filter(|s| !s.is_empty()) {
+            Some(pw) => Some(hash_password(pw).map_err(|e| format!("invalid password: {e}"))?),
+            None => None,
+        };
+        let counter_pin_hash = match pin.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(pin) => Some(hash_pin(pin.trim()).map_err(|e| format!("invalid PIN: {e}"))?),
+            None => None,
+        };
+        let badge_token_hash = match badge_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(badge) => Some(
+                hash_badge_token(badge.trim()).map_err(|e| format!("invalid badge token: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok::<_, String>((password_hash, counter_pin_hash, badge_token_hash))
+    })
+    .await
+    .map_err(|err| {
+        err_response(EdgeError::InvalidInput(format!(
+            "credential hashing worker failed: {err}"
+        )))
+    })?
+    .map_err(|msg| err_response(EdgeError::InvalidInput(msg)))
+}
+
 pub(super) async fn list_admin_users(
     State(edge): State<Arc<Edge>>,
 ) -> HandlerResult<Vec<AdminUserSummary>> {
@@ -711,25 +744,12 @@ pub(super) async fn create_admin_user(
         )));
     }
 
-    let password_hash = match body.password.as_deref().filter(|s| !s.is_empty()) {
-        Some(pw) => Some(hash_password(pw).map_err(|e| {
-            err_response(EdgeError::InvalidInput(format!("invalid password: {e}")))
-        })?),
-        None => None,
-    };
-    let counter_pin_hash = match body.pin.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(pin) => Some(
-            hash_pin(pin.trim())
-                .map_err(|e| err_response(EdgeError::InvalidInput(format!("invalid PIN: {e}"))))?,
-        ),
-        None => None,
-    };
-    let badge_token_hash = match body.badge_token.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(badge) => Some(hash_badge_token(badge.trim()).map_err(|e| {
-            err_response(EdgeError::InvalidInput(format!("invalid badge token: {e}")))
-        })?),
-        None => None,
-    };
+    let (password_hash, counter_pin_hash, badge_token_hash) = hash_credentials_blocking(
+        body.password.clone(),
+        body.pin.clone(),
+        body.badge_token.clone(),
+    )
+    .await?;
     if password_hash.is_none() && counter_pin_hash.is_none() && badge_token_hash.is_none() {
         return Err(err_response(EdgeError::InvalidInput(
             "provide at least a password, counter PIN, or badge token".to_string(),
@@ -842,26 +862,14 @@ pub(super) async fn update_admin_user(
         )));
     }
 
-    // Validate new secrets up front before mutating anything.
-    let new_password_hash = match body.password.as_deref().filter(|s| !s.is_empty()) {
-        Some(pw) => Some(hash_password(pw).map_err(|e| {
-            err_response(EdgeError::InvalidInput(format!("invalid password: {e}")))
-        })?),
-        None => None,
-    };
-    let new_pin_hash = match body.pin.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(pin) => Some(
-            hash_pin(pin.trim())
-                .map_err(|e| err_response(EdgeError::InvalidInput(format!("invalid PIN: {e}"))))?,
-        ),
-        None => None,
-    };
-    let new_badge_hash = match body.badge_token.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(badge) => Some(hash_badge_token(badge.trim()).map_err(|e| {
-            err_response(EdgeError::InvalidInput(format!("invalid badge token: {e}")))
-        })?),
-        None => None,
-    };
+    // Validate new secrets up front before mutating anything
+    // (Argon2id on the blocking pool, audit P3).
+    let (new_password_hash, new_pin_hash, new_badge_hash) = hash_credentials_blocking(
+        body.password.clone(),
+        body.pin.clone(),
+        body.badge_token.clone(),
+    )
+    .await?;
 
     if target_display_name != existing.display_name || target_role != current_role {
         rp_db::update_user_profile(edge.pool(), id, &target_display_name, target_role)

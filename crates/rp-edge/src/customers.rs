@@ -774,7 +774,8 @@ impl Edge {
             let header =
                 rp_reports::header_for(&customer, &org_name, &store_name, statement.period_end);
             let (pdf_bytes, pdf_sha256, error) =
-                match rp_reports::render_statement_pdf(statement, &header, None) {
+                match rp_reports::render_statement_pdf_async(statement.clone(), header, None).await
+                {
                     Ok(pdf) => {
                         let sha256 = rp_reports::statement_pdf_sha256(&pdf);
                         let recorded =

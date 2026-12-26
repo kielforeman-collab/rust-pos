@@ -165,6 +165,7 @@ function cartToSaleInput(
     shipTo?: ShipToAddress
     discountCardNumber?: string | null
     priceOverrideApproverId?: string | null
+    priceOverrideToken?: string | null
   },
 ): SaleInput {
   return {
@@ -231,6 +232,7 @@ function cartToSaleInput(
         : null,
     discount_card_number: opts.discountCardNumber?.trim() || null,
     price_override_approver_id: opts.priceOverrideApproverId ?? null,
+    price_override_token: opts.priceOverrideToken ?? null,
   }
 }
 
@@ -374,11 +376,12 @@ export default function App() {
     label: string
   } | null>(null)
   const [pendingEntry, setPendingEntry] = useState<LineSnapshot | null>(null)
-  // Slice 22: manager who PIN-approved a below-cost manual
-  // discount; named on the sale so the edge can validate it
-  // against the override audit (15-minute window) and stamp
-  // the price exception. Cleared after checkout/layaway.
+  // Slice 22 + audit S2: manager who PIN-approved a below-cost
+  // manual discount plus the single-use token minted for this
+  // session; presented on the sale and consumed atomically.
+  // Memory only; cleared after checkout/layaway.
   const [priceApproverId, setPriceApproverId] = useState<string | null>(null)
+  const [priceOverrideToken, setPriceOverrideToken] = useState<string | null>(null)
   const [pendingCheckout, setPendingCheckout] = useState<{
     tenders: TenderRow[]
     signature?: SaleSignatureInput | null
@@ -613,15 +616,17 @@ export default function App() {
     tenders: TenderRow[],
     signature?: SaleSignatureInput | null,
     approverId?: string | null,
+    overrideToken?: string | null,
   ): SaleInput {
     return cartToSaleInput(lines, tenders, customerId, poNumber, {
       priceLevelId, jobName, jobId, salespersonId, signature,
       fulfilmentMode: fulfilment, requiredBy, shipTo,
       discountCardNumber: appliedDiscountCard,
-      // Only checkout/layaway name the approver; holds/quotes/
-      // preview carry the reason but approval is re-verified
-      // when money moves (the audit window is 15 minutes).
+      // Only checkout/layaway present approver + token;
+      // holds/quotes/preview omit both (approval is re-verified
+      // when money moves; the token is single-use, 5 minutes).
       priceOverrideApproverId: approverId ?? null,
+      priceOverrideToken: overrideToken ?? null,
     })
   }
 
@@ -808,6 +813,7 @@ export default function App() {
     tenders: TenderRow[],
     signature?: SaleSignatureInput | null,
     approverId?: string | null,
+    overrideToken?: string | null,
   ) {
     if (lines.length === 0) return
     if (!tillId) {
@@ -827,9 +833,10 @@ export default function App() {
     const tendersSnapshot = [...tenders]
     try {
       const sale = await checkout(
-        saleInput(tenders, signature, approverId ?? priceApproverId),
+        saleInput(tenders, signature, approverId ?? priceApproverId, overrideToken ?? priceOverrideToken),
       )
       setPriceApproverId(null)
+      setPriceOverrideToken(null)
       setLastSale(sale)
       setCompletedSales((prev) => [sale, ...prev])
       setLines([])
@@ -876,6 +883,10 @@ export default function App() {
       setInternalNote('')
       await refreshStatus()
     } catch (e) {
+      if (String(e).toLowerCase().includes('override')) {
+        setPriceApproverId(null)
+        setPriceOverrideToken(null)
+      }
       fail(e)
     } finally {
       setBusy(false)
@@ -1013,11 +1024,11 @@ export default function App() {
     }
   }
 
-  async function doLayaway(approverId?: string | null) {
+  async function doLayaway(approverId?: string | null, overrideToken?: string | null) {
     if (lines.length === 0 || !layawayDeposit) return
     if (!approverId && !priceGate('layaway')) return
     try {
-      const sale = saleInput([], null, approverId ?? priceApproverId)
+      const sale = saleInput([], null, approverId ?? priceApproverId, overrideToken ?? priceOverrideToken)
       const { transaction_id } = await recordLayaway(sale, {
         kind: layawayKind,
         amount: cad(layawayDeposit),
@@ -1029,7 +1040,13 @@ export default function App() {
       setLines([])
       clearDiscountCard()
       setPriceApproverId(null)
+      setPriceOverrideToken(null)
     } catch (e) {
+      // Stale single-use override token: force a fresh PIN.
+      if (String(e).toLowerCase().includes('override')) {
+        setPriceApproverId(null)
+        setPriceOverrideToken(null)
+      }
       fail(e)
     }
   }
@@ -1163,7 +1180,7 @@ export default function App() {
     })
   }
 
-  function applyOverride(managerId: string) {
+  function applyOverride(managerId: string, overrideToken: string) {
     if (!overrideRequest) return
     if (overrideRequest.reason === 'void') {
       const sale = lastSale ?? completedSales[0]
@@ -1181,6 +1198,7 @@ export default function App() {
       return
     }
     setPriceApproverId(managerId)
+    setPriceOverrideToken(overrideToken || null)
     if (pendingEntry) {
       addSnapshotWithPrompts(pendingEntry)
     }
@@ -1192,10 +1210,10 @@ export default function App() {
     if (pendingCheckout) {
       const { tenders, signature } = pendingCheckout
       setPendingCheckout(null)
-      void doCheckout(tenders, signature, managerId)
+      void doCheckout(tenders, signature, managerId, overrideToken || null)
     } else if (pendingLayaway) {
       setPendingLayaway(false)
-      void doLayaway(managerId)
+      void doLayaway(managerId, overrideToken || null)
     }
   }
 
