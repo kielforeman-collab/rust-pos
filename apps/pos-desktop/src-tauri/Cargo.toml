@@ -23,6 +23,7 @@ rp-backup = { workspace = true }
 rp-db = { workspace = true }
 rp-domain = { workspace = true }
 rp-edge = { workspace = true }
+rp-edge-http = { workspace = true }
 rp-hw = { workspace = true }
 rp-payments = { workspace = true }
 rp-sync = { workspace = true }

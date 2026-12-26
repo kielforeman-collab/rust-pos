@@ -50,7 +50,6 @@ pub mod edi;
 pub mod email;
 pub mod error;
 pub mod fulfilment;
-pub mod http;
 pub mod hw;
 pub mod inventory;
 pub mod invoice;

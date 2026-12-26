@@ -10,6 +10,7 @@ members = [
     "crates/rp-api",
     "crates/rp-sync",
     "crates/rp-edge",
+    "crates/rp-edge-http",
     "crates/rp-hw",
     "crates/rp-payments",
     "crates/rp-portal",
@@ -56,6 +57,7 @@ rp-api = { path = "crates/rp-api" }
 rp-db = { path = "crates/rp-db" }
 rp-domain = { path = "crates/rp-domain" }
 rp-edge = { path = "crates/rp-edge" }
+rp-edge-http = { path = "crates/rp-edge-http" }
 rp-edi = { path = "crates/rp-edi" }
 rp-hw = { path = "crates/rp-hw" }
 rp-jobs = { path = "crates/rp-jobs" }

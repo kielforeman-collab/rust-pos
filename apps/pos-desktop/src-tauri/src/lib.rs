@@ -192,7 +192,7 @@ impl PosApp {
         let addr = listener
             .local_addr()
             .map_err(|e| PosError::Loopback(format!("local_addr failed: {e}")))?;
-        let router = rp_edge::http::router_from_arc(Arc::clone(&self.edge), hardening);
+        let router = rp_edge_http::router_from_arc(Arc::clone(&self.edge), hardening);
         tokio::spawn(async move {
             let _ = axum::serve(
                 listener,

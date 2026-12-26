@@ -221,7 +221,7 @@ pub(crate) async fn run_edge(args: EdgeRunArgs) -> ! {
         "rp-server edge listening on http://{} (store {}, org {org_id})",
         args.listen, args.store_id
     );
-    if let Err(err) = edge.serve_with_hardening(args.listen, hardening).await {
+    if let Err(err) = rp_edge_http::serve_with_hardening(&edge, args.listen, hardening).await {
         eprintln!("rp-server edge: serve failed: {err}");
         std::process::exit(1);
     }
