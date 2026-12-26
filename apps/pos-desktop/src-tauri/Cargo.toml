@@ -19,6 +19,7 @@ axum = { workspace = true }
 chrono = { workspace = true }
 rp-auth = { workspace = true, optional = true }
 rp-auth-http = { workspace = true }
+rp-backup = { workspace = true }
 rp-db = { workspace = true }
 rp-domain = { workspace = true }
 rp-edge = { workspace = true }

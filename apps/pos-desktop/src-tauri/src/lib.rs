@@ -108,8 +108,8 @@ impl PosApp {
     /// Open the edge on `config`, attach a capturing mock printer
     /// and install the mock terminal as the default provider.
     pub async fn open(config: EdgeConfig) -> Result<Self, PosError> {
-        if let Ok(db_path) = rp_edge::backup::db_path_for_url(&config.db_url) {
-            match rp_edge::backup::apply_pending_restore(&db_path, config.org_id).await {
+        if let Ok(db_path) = rp_backup::db_path_for_url(&config.db_url) {
+            match rp_backup::apply_pending_restore(&db_path, config.org_id).await {
                 Ok(Some(restored)) => eprintln!(
                     "pos-desktop: restored database from backup {restored} (restart applied)"
                 ),

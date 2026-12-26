@@ -4429,6 +4429,7 @@ dependencies = [
  "reqwest",
  "rp-auth",
  "rp-auth-http",
+ "rp-backup",
  "rp-db",
  "rp-domain",
  "rp-edge",
@@ -5046,6 +5047,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-backup"
+version = "1.6.2"
+dependencies = [
+ "axum",
+ "chrono",
+ "hmac",
+ "reqwest",
+ "rp-db",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rp-crm"
 version = "1.6.2"
 dependencies = [
@@ -5110,12 +5130,11 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
- "hmac",
- "reqwest",
  "rp-accounting",
  "rp-ar",
  "rp-auth",
  "rp-auth-http",
+ "rp-backup",
  "rp-crm",
  "rp-db",
  "rp-delivery",
@@ -5312,6 +5331,7 @@ dependencies = [
  "rp-api",
  "rp-auth",
  "rp-auth-http",
+ "rp-backup",
  "rp-db",
  "rp-domain",
  "rp-edge",

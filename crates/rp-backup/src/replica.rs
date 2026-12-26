@@ -13,7 +13,7 @@
 //!   edge host can write). The backup file is copied there, the
 //!   copy's SHA-256 is verified against the local backup, and
 //!   replicated copies are pruned to the same
-//!   [`crate::backup::BACKUP_RETENTION_COUNT`] as local ones.
+//!   [`crate::BACKUP_RETENTION_COUNT`] as local ones.
 //! * **S3-compatible object storage** — `RP_BACKUP_S3_ENDPOINT` +
 //!   `RP_BACKUP_S3_BUCKET` + `RP_BACKUP_S3_ACCESS_KEY` +
 //!   `RP_BACKUP_S3_SECRET_KEY` (optional `RP_BACKUP_S3_REGION`,
@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::backup::{BACKUP_RETENTION_COUNT, BackupInfo, list_backups};
+use crate::{BACKUP_RETENTION_COUNT, BackupInfo, list_backups};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -450,7 +450,7 @@ pub fn record_replication_status(backups_dir: &Path, report: &ReplicaReport) {
 }
 
 /// Replicate a just-created backup and persist the status file.
-/// Called from [`crate::backup::create_backup`] after the local
+/// Called from [`crate::create_backup`] after the local
 /// backup succeeds. Never fails the backup: an unconfigured
 /// target set writes nothing, and every failure is swallowed into
 /// the status file (or dropped when even that cannot be written).
@@ -754,7 +754,7 @@ fn is_backup_key(config: &S3Config, key: &str) -> bool {
     let Some(name) = key.strip_prefix(&config.prefix) else {
         return false;
     };
-    crate::backup::is_backup_file_name(name)
+    crate::is_backup_file_name(name)
 }
 
 async fn replicate_to_s3(

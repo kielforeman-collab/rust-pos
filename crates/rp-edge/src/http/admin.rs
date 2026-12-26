@@ -45,10 +45,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{ErrorResponse, HandlerResult, err_response};
-use crate::backup::{self, BackupError, BackupInfo, PendingRestore};
 use crate::edge::{Edge, HardwareApplyOutcome};
 use crate::error::EdgeError;
 use crate::payments::{TerminalProviderKind, resolve_terminal_selection_from_env};
+use rp_backup::{
+    self as backup, BackupError, BackupInfo, PendingRestore, replica as backup_replica,
+};
 
 // --- Store settings & tax/eco jurisdiction --------------------------------
 
@@ -1096,7 +1098,7 @@ pub struct BackupListResponse {
     /// roadmap item 4 — `None` when no replication was ever
     /// attempted or configured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replication: Option<crate::backup_replica::ReplicaStatus>,
+    pub replication: Option<backup_replica::ReplicaStatus>,
 }
 
 fn live_db_path(edge: &Edge) -> Result<std::path::PathBuf, (StatusCode, Json<ErrorResponse>)> {
@@ -1123,7 +1125,7 @@ pub(super) async fn list_backups(
         backups,
         backups_dir: dir.to_string_lossy().to_string(),
         pending_restore: backup::pending_restore(&db_path),
-        replication: crate::backup_replica::read_replica_status(&dir),
+        replication: backup_replica::read_replica_status(&dir),
     }))
 }
 
@@ -1172,13 +1174,10 @@ pub(super) async fn restore_backup(
 pub(super) async fn replicate_backup(
     State(edge): State<Arc<Edge>>,
     Path(name): Path<String>,
-) -> Result<
-    (StatusCode, Json<crate::backup_replica::ReplicaReport>),
-    (StatusCode, Json<ErrorResponse>),
-> {
+) -> Result<(StatusCode, Json<backup_replica::ReplicaReport>), (StatusCode, Json<ErrorResponse>)> {
     let db_path = live_db_path(&edge)?;
     let dir = backup::backups_dir_for_db(&db_path);
-    if !crate::backup::is_backup_file_name(&name) {
+    if !backup::is_backup_file_name(&name) {
         return Err(backup_err(BackupError::InvalidBackup(format!(
             "{name:?} is not a rust-pos backup file name"
         ))));
@@ -1187,8 +1186,8 @@ pub(super) async fn replicate_backup(
     if !backup_path.is_file() {
         return Err(backup_err(BackupError::NotFound(name)));
     }
-    let config = crate::backup_replica::ReplicaConfig::from_env();
-    let report = crate::backup_replica::replicate_backup_file(&backup_path, None, &config)
+    let config = backup_replica::ReplicaConfig::from_env();
+    let report = backup_replica::replicate_backup_file(&backup_path, None, &config)
         .await
         .map_err(|e| {
             (
@@ -1198,7 +1197,7 @@ pub(super) async fn replicate_backup(
                 }),
             )
         })?;
-    crate::backup_replica::record_replication_status(&dir, &report);
+    backup_replica::record_replication_status(&dir, &report);
     Ok((StatusCode::OK, Json(report)))
 }
 

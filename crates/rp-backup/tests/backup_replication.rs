@@ -20,16 +20,16 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::any;
-use rp_db::models::Customer;
-use rp_domain::Currency;
-use rp_edge::backup::{
-    BACKUP_RETENTION_COUNT, backups_dir_for_db, create_backup, db_path_for_url, list_backups,
-};
-use rp_edge::backup_replica::{
+use chrono::Utc;
+use rp_backup::replica::{
     ReplicaConfig, ReplicaStatus, S3Config, read_replica_status, record_replication_status,
     replicate_backup_file,
 };
-use rp_edge::{Edge, EdgeConfig};
+use rp_backup::{
+    BACKUP_RETENTION_COUNT, backups_dir_for_db, create_backup, db_path_for_url, list_backups,
+};
+use rp_db::AnyPool;
+use rp_db::models::{Customer, Organization};
 use rust_decimal::Decimal;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -44,15 +44,29 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn file_edge_config(dir: &Path, store_suffix: u128, org_suffix: u128) -> EdgeConfig {
-    EdgeConfig {
-        store_id: Uuid::from_u128(store_suffix),
-        org_id: Uuid::from_u128(org_suffix),
-        db_url: format!("sqlite:{}", dir.join("edge.db").to_string_lossy()),
-        store_name: "Replica Test Store".to_string(),
-        currency: Currency::Usd,
-        surcharge_rules: EdgeConfig::default_surcharge_rules(Currency::Usd),
+fn file_db_url(dir: &Path) -> String {
+    format!("sqlite:{}", dir.join("edge.db").to_string_lossy())
+}
+
+async fn open_seeded_pool(db_url: &str, org_id: Uuid) -> AnyPool {
+    let pool = rp_db::connect(db_url).await.unwrap();
+    rp_db::migrate(&pool, rp_db::Dialect::Sqlite).await.unwrap();
+    if rp_db::get_organization(&pool, org_id).await.is_err() {
+        rp_db::insert_organization(
+            &pool,
+            &Organization {
+                id: org_id,
+                name: "Replica Test Org".to_string(),
+                default_currency: "USD".to_string(),
+                enabled_modules: serde_json::json!([]),
+                settings_json: serde_json::json!({}),
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
     }
+    pool
 }
 
 fn customer(org_id: Uuid, account: &str, company: &str) -> Customer {
@@ -102,18 +116,15 @@ fn customer(org_id: Uuid, account: &str, company: &str) -> Customer {
 /// A real backup file on a scratch edge DB (also exercises the
 /// `create_backup` hook — with no replica env set it is a no-op).
 async fn real_backup(dir: &Path) -> (PathBuf, String, String) {
-    let config = file_edge_config(dir, 0x8100, 0x8200);
-    let org_id = config.org_id;
-    let db_path = db_path_for_url(&config.db_url).unwrap();
-    let edge = Edge::open(config).await.unwrap();
-    edge.ensure_configured_store(None, None).await.unwrap();
-    rp_db::insert_customer(edge.pool(), &customer(org_id, "C-100", "Replica Co"))
+    let db_url = file_db_url(dir);
+    let org_id = Uuid::from_u128(0x8200);
+    let db_path = db_path_for_url(&db_url).unwrap();
+    let pool = open_seeded_pool(&db_url, org_id).await;
+    rp_db::insert_customer(&pool, &customer(org_id, "C-100", "Replica Co"))
         .await
         .unwrap();
     let backups_dir = backups_dir_for_db(&db_path);
-    let info = create_backup(edge.pool(), &db_path, &backups_dir)
-        .await
-        .unwrap();
+    let info = create_backup(&pool, &db_path, &backups_dir).await.unwrap();
     (
         backups_dir.join(&info.file_name),
         info.file_name,
@@ -202,21 +213,18 @@ async fn unconfigured_replication_is_a_noop() {
 #[tokio::test]
 async fn local_retention_prunes_to_fourteen_on_create() {
     let dir = temp_dir("retention");
-    let config = file_edge_config(&dir, 0x8300, 0x8400);
-    let org_id = config.org_id;
-    let db_path = db_path_for_url(&config.db_url).unwrap();
-    let edge = Edge::open(config).await.unwrap();
-    edge.ensure_configured_store(None, None).await.unwrap();
-    rp_db::insert_customer(edge.pool(), &customer(org_id, "C-100", "Retention Co"))
+    let db_url = file_db_url(&dir);
+    let org_id = Uuid::from_u128(0x8400);
+    let db_path = db_path_for_url(&db_url).unwrap();
+    let pool = open_seeded_pool(&db_url, org_id).await;
+    rp_db::insert_customer(&pool, &customer(org_id, "C-100", "Retention Co"))
         .await
         .unwrap();
     let backups_dir = backups_dir_for_db(&db_path);
     seed_fake_backups(&backups_dir, 16);
     assert_eq!(list_backups(&backups_dir).unwrap().len(), 16);
 
-    let info = create_backup(edge.pool(), &db_path, &backups_dir)
-        .await
-        .unwrap();
+    let info = create_backup(&pool, &db_path, &backups_dir).await.unwrap();
     let kept = list_backups(&backups_dir).unwrap();
     assert_eq!(kept.len(), BACKUP_RETENTION_COUNT);
     assert!(kept.iter().any(|b| b.file_name == info.file_name));
