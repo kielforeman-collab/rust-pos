@@ -696,7 +696,14 @@ async fn bi_kpi_eco_inquiry_and_outbox_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let today = chrono::Utc::now().date_naive().to_string();
+    // KPI/inquiry bucket by store-local day (test store is
+    // America/Los_Angeles); the UTC date is already tomorrow
+    // there after 16:00 PST, which failed this every evening.
+    // Eco remittance still buckets by UTC date (documented in
+    // rp-reports::eco), so it gets the UTC date below.
+    let today =
+        rp_reports::local_today(rp_reports::parse_timezone("America/Los_Angeles").1).to_string();
+    let today_utc = chrono::Utc::now().date_naive().to_string();
     let (status, body) = get_json(
         router.clone(),
         &format!("/bi/kpi?start={today}&end={today}&as_of={today}"),
@@ -722,7 +729,9 @@ async fn bi_kpi_eco_inquiry_and_outbox_over_http() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/bi/eco?start={today}&end={today}&format=csv"))
+                .uri(format!(
+                    "/bi/eco?start={today_utc}&end={today_utc}&format=csv"
+                ))
                 .header("authorization", format!("Bearer {}", users.manager.token))
                 .body(Body::empty())
                 .unwrap(),
@@ -3509,6 +3518,8 @@ async fn smtp_settings_rbac_validation_and_password_never_returned() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["configured"], false);
     assert_eq!(body["password_set"], false);
+    assert_eq!(body["password_storage"], "not_saved");
+    assert!(body["password_storage_warning"].is_null(), "{body}");
     assert_eq!(body["tls"], "starttls");
     assert!(body.get("password").is_none(), "{body}");
 
@@ -3548,6 +3559,14 @@ async fn smtp_settings_rbac_validation_and_password_never_returned() {
     assert_eq!(body["configured"], true);
     assert_eq!(body["port"], 587);
     assert_eq!(body["password_set"], true);
+    // Audit S5: at-rest storage is labelled honestly.
+    assert_eq!(body["password_storage"], "plaintext_in_database");
+    assert!(
+        body["password_storage_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("plaintext") && w.contains("backup")),
+        "{body}"
+    );
     assert!(body.get("password").is_none(), "{body}");
     assert!(!body.to_string().contains(fake_password), "{body}");
 

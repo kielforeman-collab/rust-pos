@@ -215,35 +215,42 @@ impl App {
                     });
                 lock_modal_layer(ctx, resp);
                 if print {
-                    use std::io::Write;
-                    let result = std::process::Command::new("lp")
-                        .arg("-t")
-                        .arg(&doc.title)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .and_then(|mut child| {
-                            if let Some(stdin) = child.stdin.as_mut() {
-                                let _ = stdin.write_all(doc.text.as_bytes());
+                    // Audit P5: `lp` runs off the render thread;
+                    // a stalled print queue must not freeze the till.
+                    let title = doc.title.clone();
+                    let text = doc.text.clone();
+                    self.spawn_bg_status("Printing", move || {
+                        use std::io::Write;
+                        let result = std::process::Command::new("lp")
+                            .arg("-t")
+                            .arg(&title)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .and_then(|mut child| {
+                                if let Some(stdin) = child.stdin.as_mut() {
+                                    let _ = stdin.write_all(text.as_bytes());
+                                }
+                                // wait_with_output reaps the child.
+                                child.wait_with_output()
+                            });
+                        match result {
+                            Ok(out) if out.status.success() => {
+                                (false, format!("Sent {title} to the system printer."))
                             }
-                            child.wait_with_output()
-                        });
-                    self.status_msg = Some(match result {
-                        Ok(out) if out.status.success() => {
-                            (false, format!("Sent {} to the system printer.", doc.title))
-                        }
-                        Ok(out) => (
-                            true,
-                            format!(
-                                "Print failed: {} — use Save .txt.",
-                                String::from_utf8_lossy(&out.stderr).trim()
+                            Ok(out) => (
+                                true,
+                                format!(
+                                    "Print failed: {} — use Save .txt.",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                ),
                             ),
-                        ),
-                        Err(_) => (
-                            true,
-                            "No system printer command (lp) available — use Save .txt.".into(),
-                        ),
+                            Err(_) => (
+                                true,
+                                "No system printer command (lp) available — use Save .txt.".into(),
+                            ),
+                        }
                     });
                 }
                 if save {

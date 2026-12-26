@@ -253,14 +253,22 @@ pub struct SaleInput {
     pub discount_card_number: Option<String>,
     /// Manager/Admin who approved a below-cost manual discount
     /// for this ticket via the override-PIN flow (slice 21).
-    /// Naming someone is not enough: checkout honours it only
-    /// when that user holds `PosPriceOverride` AND a successful
-    /// `override` audit row for them exists from the last
-    /// 15 minutes (the PIN was actually verified server-side).
-    /// The validated approver is stamped on each
-    /// `price_exceptions` row; an unvalidated id stamps nothing.
+    /// Naming someone is not enough (audit S2): checkout honours
+    /// it only with the single-use `price_override_token` minted
+    /// by that PIN verification, bound to the requesting
+    /// user/session, this store and the below-cost action, and
+    /// consumed atomically with the sale. The validated approver
+    /// is stamped on each `price_exceptions` row.
     #[serde(default)]
     pub price_override_approver_id: Option<Uuid>,
+    /// Single-use manager-override token from
+    /// `POST /pos/auth/override-verify` (audit S2). Write-only on
+    /// the wire: `skip_serializing` keeps it out of parked-hold
+    /// payloads and any echoed sale JSON — a hold resumed later
+    /// needs a fresh PIN verification. Never log a `SaleInput`
+    /// carrying one.
+    #[serde(default, skip_serializing)]
+    pub price_override_token: Option<String>,
 }
 
 /// One returned line: a quantity of a product from the original sale.

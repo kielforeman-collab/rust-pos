@@ -463,6 +463,7 @@ impl App {
                 self.tender2_text.clear();
                 self.override_approved = None;
                 self.override_approver_id = None;
+                self.override_token = None;
                 self.preview = None;
                 clear_draft_file();
                 self.draft_sig = self.ticket_sig();
@@ -477,6 +478,12 @@ impl App {
                 ));
             }
             Ok((status, v)) => {
+                // Stale single-use override: force a fresh PIN.
+                if edge_error(status, &v).to_lowercase().contains("override") {
+                    self.override_approved = None;
+                    self.override_approver_id = None;
+                    self.override_token = None;
+                }
                 self.status_msg =
                     Some((true, format!("Deposit failed: {}", edge_error(status, &v))));
             }
@@ -530,10 +537,13 @@ impl App {
         let result = http_post(&base, "/pos/auth/override-verify", &body, token.as_deref());
         self.override_pin.clear();
         match result {
-            Ok((status, _v)) if status == 200 || status == 201 => {
+            Ok((status, v)) if status == 200 || status == 201 => {
                 self.override_open = false;
                 self.override_approved = Some(label.clone());
                 self.override_approver_id = Some(user_id.clone());
+                // Audit S2: the single-use token this ticket presents
+                // at checkout; bound to this session by the edge.
+                self.override_token = v["override_token"].as_str().map(str::to_string);
                 self.status_msg = Some((
                     false,
                     format!("Manager override approved by {label} — this ticket only. Complete the sale now."),
@@ -685,6 +695,7 @@ impl App {
                 self.tender2_text.clear();
                 self.override_approved = None;
                 self.override_approver_id = None;
+                self.override_token = None;
                 self.guardrail_blocked = None;
                 self.selected_line = None;
                 self.preview = None;
@@ -709,6 +720,11 @@ impl App {
                 true
             }
             Ok((status, v)) => {
+                if edge_error(status, &v).to_lowercase().contains("override") {
+                    self.override_approved = None;
+                    self.override_approver_id = None;
+                    self.override_token = None;
+                }
                 self.status_msg =
                     Some((true, format!("Checkout failed: {}", edge_error(status, &v))));
                 false

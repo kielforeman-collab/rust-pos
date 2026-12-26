@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 use rp_domain::{Currency, Money};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,61 @@ pub fn local_today(tz: chrono_tz::Tz) -> NaiveDate {
     local_date(Utc::now(), tz)
 }
 
+/// UTC instant bounds `[from, to)` covering the store-local
+/// calendar days `[from, to]` inclusive, for SQL date-window
+/// filtering (audit P2): local midnight at `from` through
+/// local midnight after `to`. A local midnight that falls in
+/// a DST gap widens that bound by two days instead of
+/// guessing, so the SQL window is always a superset and the
+/// exact local-date check in Rust stays the truth.
+pub fn local_date_range_utc(
+    from: NaiveDate,
+    to: NaiveDate,
+    tz: chrono_tz::Tz,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = local_midnight_utc(from, tz).unwrap_or_else(|| {
+        from.and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc()
+            - chrono::Duration::days(2)
+    });
+    let end_date = to.succ_opt().unwrap_or(to);
+    let end = local_midnight_utc(end_date, tz).unwrap_or_else(|| {
+        end_date
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc()
+            + chrono::Duration::days(2)
+    });
+    (start, end)
+}
+
+fn local_midnight_utc(date: NaiveDate, tz: chrono_tz::Tz) -> Option<DateTime<Utc>> {
+    match tz.from_local_datetime(&date.and_hms_opt(0, 0, 0)?) {
+        LocalResult::Single(at) => Some(at.with_timezone(&Utc)),
+        // Fall-back repeats midnight: the day starts at the
+        // first occurrence, and the exclusive end of the
+        // previous day is that same first occurrence.
+        LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
+        LocalResult::None => None,
+    }
+}
+
+/// UTC bounds `[from, to)` for an inclusive UTC calendar-day
+/// range `[from, to]` — reports that bucket by UTC date.
+pub fn utc_date_range(from: NaiveDate, to: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    (
+        from.and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc(),
+        to.succ_opt()
+            .unwrap_or(to)
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc(),
+    )
+}
+
 fn check_range(from: NaiveDate, to: NaiveDate) -> Result<(), ReportError> {
     if from > to {
         return Err(ReportError::InvalidInput(format!(
@@ -108,12 +163,121 @@ fn check_range(from: NaiveDate, to: NaiveDate) -> Result<(), ReportError> {
     Ok(())
 }
 
-/// One CSV field: quote when it contains a comma, quote, or newline.
+/// True for a plain decimal number (`-12.3400`, `+3`, `-.5`,
+/// `1e3`): spreadsheet-safe as-is even though it may start with
+/// `+`/`-`, so [`csv_field`] must not mangle money/qty columns.
+fn is_plain_number(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// One CSV field, safe to open in Excel / LibreOffice Calc
+/// (audit S6): quote when it contains a comma, quote, or newline
+/// (RFC 4180), and neutralize spreadsheet formula injection — a
+/// field whose first non-blank character is `=`, `+`, `-`, `@`,
+/// tab, or CR is prefixed with a single quote so the spreadsheet
+/// treats it as text, never a formula. Plain numbers are exempt
+/// (a `-12.3400` amount stays numeric). This is the one shared
+/// helper for every report CSV; do not copy it per module.
 pub fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\n']);
+    let formula_risk = matches!(
+        trimmed.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r' | '|' | '%')
+    ) && !is_plain_number(trimmed);
+    let safe = if formula_risk {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+#[cfg(test)]
+mod csv_field_tests {
+    use super::csv_field;
+
+    #[test]
+    fn csv_field_neutralizes_formula_prefixes() {
+        for raw in [
+            "=2+5",
+            "=cmd|' /C calc'!A0",
+            "+2+5",
+            "-2+5",
+            "@SUM(A1:A10)",
+            "\t=2+5",
+            "\r=2+5",
+            "  =2+5",
+            "|calc",
+            "%calc",
+        ] {
+            let out = csv_field(raw);
+            let unquoted = out.trim_matches('"');
+            assert!(
+                unquoted.starts_with('\''),
+                "{raw:?} must be quote-prefixed, got {out:?}"
+            );
+        }
+        // Formula + comma: prefixed, then RFC-quoted.
+        assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
+    }
+
+    #[test]
+    fn csv_field_leaves_numbers_and_plain_text_alone() {
+        for raw in [
+            "-12.3400",
+            "+3",
+            "-.5",
+            "1e3",
+            "2026-12-25",
+            "Regal Select",
+            "",
+        ] {
+            assert_eq!(csv_field(raw), raw, "{raw:?} unchanged");
+        }
+        // RFC 4180 quoting still applies.
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line1\nline2"), "\"line1\nline2\"");
+        // A phone number is not a plain number: prefixed (shows a
+        // leading quote in the spreadsheet — accepted trade-off).
+        assert_eq!(csv_field("+1-604-555-0100"), "'+1-604-555-0100");
     }
 }
 
@@ -336,7 +500,9 @@ async fn breakdown_rows(
         .collect();
 
     let mut accs: BTreeMap<String, BreakdownAcc> = BTreeMap::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let (window_from, window_to) = local_date_range_utc(from, to, tz);
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     for tx in &transactions {
         if tx.status != "completed" || !matches!(tx.doc_type.as_str(), "sale" | "return") {
             continue;
@@ -617,7 +783,9 @@ pub async fn returns_by_reason_report(
         grand: Decimal,
     }
     let mut accs: BTreeMap<(Option<Uuid>, Option<Uuid>), Acc> = BTreeMap::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let (window_from, window_to) = local_date_range_utc(from, to, tz);
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     for tx in &transactions {
         if tx.status != "completed" || tx.doc_type != "return" {
             continue;
@@ -862,7 +1030,18 @@ pub async fn open_documents_aging_report(
     };
 
     let mut rows: Vec<OpenDocumentRow> = Vec::new();
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    // Open documents age from whenever they were created, so
+    // this is a status/doc-type filter in SQL, not a window.
+    let transactions = rp_db::list_transactions_for_store_filtered(
+        pool,
+        store_id,
+        &rp_db::TransactionFilter {
+            status: Some("open"),
+            doc_types: &["layaway", "quote"],
+            ..Default::default()
+        },
+    )
+    .await?;
     for tx in &transactions {
         if tx.status != "open" || !matches!(tx.doc_type.as_str(), "layaway" | "quote") {
             continue;
@@ -1204,6 +1383,24 @@ mod tests {
 
     fn at(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn local_date_range_utc_bounds_cover_local_days_across_dst() {
+        let tz: chrono_tz::Tz = "America/Vancouver".parse().unwrap();
+        // Winter (PST, UTC-8): local Dec 24 starts 08:00Z.
+        let (from, to) = local_date_range_utc(date(2026, 12, 24), date(2026, 12, 24), tz);
+        assert_eq!(from, at(2026, 12, 24, 8));
+        assert_eq!(to, at(2026, 12, 25, 8));
+        // Spring forward 2026-03-08 (PST -> PDT): the local
+        // day is 23 hours, 08:00Z to next-day 07:00Z.
+        let (from, to) = local_date_range_utc(date(2026, 3, 8), date(2026, 3, 8), tz);
+        assert_eq!(from, at(2026, 3, 8, 8));
+        assert_eq!(to, at(2026, 3, 9, 7));
+        // UTC range is plain midnights, end exclusive.
+        let (from, to) = utc_date_range(date(2026, 12, 24), date(2026, 12, 25));
+        assert_eq!(from, at(2026, 12, 24, 0));
+        assert_eq!(to, at(2026, 12, 26, 0));
     }
 
     const ORG: u128 = 0x2000;

@@ -24,7 +24,7 @@ use chrono::NaiveDate;
 use rp_db::models::{ArLedgerEntry, Customer, InventoryLedgerEntry};
 use rust_decimal::Decimal;
 
-use crate::csv::{export_ar_ledger_csv, export_inventory_ledger_csv};
+use crate::csv::{escape_field, export_ar_ledger_csv, export_inventory_ledger_csv};
 use crate::error::AccountingError;
 use crate::iif::{
     IifAccounts, export_ar_ledger_iif, export_inventory_ledger_iif, parse_iif_transactions,
@@ -142,11 +142,11 @@ impl CsvAccountingPlugin {
             };
             out.push_str(&format!(
                 "{date},{debit},{amount},,{reference},{}\n",
-                entry.entry_type
+                escape_field(&entry.entry_type)
             ));
             out.push_str(&format!(
                 "{date},{credit},,{amount},{reference},{}\n",
-                entry.entry_type
+                escape_field(&entry.entry_type)
             ));
         }
         out
@@ -161,13 +161,9 @@ impl CsvAccountingPlugin {
         let mut customers: Vec<&Customer> = customers.iter().collect();
         customers.sort_by(|a, b| a.account_number.cmp(&b.account_number));
         for customer in customers {
-            let esc = |value: &str| -> String {
-                if value.contains(',') || value.contains('"') || value.contains('\n') {
-                    format!("\"{}\"", value.replace('"', "\"\""))
-                } else {
-                    value.to_string()
-                }
-            };
+            // Shared RFC 4180 + formula-neutralizing escape (S6):
+            // company/person names and emails are untrusted text.
+            let esc = escape_field;
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{}\n",
                 esc(&customer.account_number),

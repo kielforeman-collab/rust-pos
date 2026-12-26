@@ -129,14 +129,21 @@ impl App {
             required_by: None,
             ship_to: None,
             discount_card_number: None,
-            // Slice 21: manager who PIN-approved this ticket;
-            // the edge validates it against the override audit.
+            // Slice 21: manager who PIN-approved this ticket.
             price_override_approver_id: self
                 .override_approver_id
                 .as_ref()
                 .and_then(|id| id.parse().ok()),
+            price_override_token: None,
         };
-        serde_json::to_value(&input).unwrap_or_default()
+        let mut body = serde_json::to_value(&input).unwrap_or_default();
+        // Audit S2: SaleInput serialization deliberately skips the
+        // token (so parked holds never persist it); insert it here,
+        // on the live checkout/layaway request only.
+        if let Some(token) = &self.override_token {
+            body["price_override_token"] = serde_json::json!(token);
+        }
+        body
     }
 
     /// Signature of everything the draft persists; autosave writes

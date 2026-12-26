@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// Default warning window in days.
 pub const DEFAULT_EXPIRY_WARNING_DAYS: i64 = 90;
@@ -210,28 +211,21 @@ pub async fn tax_exempt_expiry_report(
 
 /// CSV rendering (header + one row per warning).
 pub fn render_tax_exempt_expiry_csv(report: &TaxExemptExpiryReport) -> String {
-    fn field(value: &str) -> String {
-        if value.contains(',') || value.contains('"') || value.contains('\n') {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value.to_string()
-        }
-    }
     let mut out = String::from(
         "entity_type,name,account_number,group_name,source,cert_number,expires_on,days_until_expiry,status,member_count\n",
     );
     for row in &report.rows {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{}\n",
-            field(&row.entity_type),
-            field(&row.name),
-            field(row.account_number.as_deref().unwrap_or("")),
-            field(row.group_name.as_deref().unwrap_or("")),
-            field(&row.source),
-            field(&row.cert_number),
+            csv_field(&row.entity_type),
+            csv_field(&row.name),
+            csv_field(row.account_number.as_deref().unwrap_or("")),
+            csv_field(row.group_name.as_deref().unwrap_or("")),
+            csv_field(&row.source),
+            csv_field(&row.cert_number),
             row.expires_on,
             row.days_until_expiry,
-            field(&row.status),
+            csv_field(&row.status),
             row.member_count.map(|n| n.to_string()).unwrap_or_default()
         ));
     }

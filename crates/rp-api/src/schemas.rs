@@ -50,6 +50,10 @@ pub struct OverrideVerifyRequest {
     pub user_id: String,
     pub pin: String,
     pub reason_code: String,
+    /// Action the single-use token is scoped to (audit S2);
+    /// defaults to the below-cost action.
+    #[serde(default)]
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

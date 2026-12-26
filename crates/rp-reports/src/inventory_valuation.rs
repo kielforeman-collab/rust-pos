@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// Stock status of one product line at the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,13 +214,6 @@ impl InventoryValuationReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The valuation listing as CSV (header + one row per product +
 /// a `TOTAL` row carrying the summary qty / extended cost /

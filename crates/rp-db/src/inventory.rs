@@ -204,13 +204,24 @@ pub struct InventoryBalance {
 }
 
 /// Stock positions for every product of an org at one store.
+/// Ledger deltas are folded through a `product_id` index, so
+/// this is O(products + ledger rows), not the quadratic
+/// O(products × ledger rows) linear scan it replaced (audit
+/// P1). Only the delta columns cross the wire; decimals stay
+/// exact by summing in Rust.
 pub async fn inventory_balances(
     pool: &AnyPool,
     org_id: Uuid,
     store_id: Uuid,
 ) -> Result<Vec<InventoryBalance>, DbError> {
     let products = crate::list_products_for_org(pool, org_id).await?;
-    let entries = list_inventory_entries_for_store(pool, store_id).await?;
+    let entries = sqlx::query(
+        "SELECT product_id, delta_on_hand, delta_committed, delta_on_order, delta_in_transit \
+         FROM inventory_ledger WHERE store_id = $1",
+    )
+    .bind(uuid_str(store_id))
+    .fetch_all(pool)
+    .await?;
     let mut balances: Vec<InventoryBalance> = products
         .into_iter()
         .map(|product| InventoryBalance {
@@ -236,19 +247,55 @@ pub async fn inventory_balances(
             in_transit: Decimal::ZERO,
         })
         .collect();
+    let index: std::collections::HashMap<Uuid, usize> = balances
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.product_id, i))
+        .collect();
     for entry in &entries {
-        if let Some(balance) = balances
-            .iter_mut()
-            .find(|b| b.product_id == entry.product_id)
-        {
-            balance.on_hand += entry.delta_on_hand;
-            balance.committed += entry.delta_committed;
-            balance.on_order += entry.delta_on_order;
-            balance.in_transit += entry.delta_in_transit;
+        if let Some(&i) = index.get(&uuid_col(entry, "product_id")?) {
+            balances[i].on_hand += dec_col(entry, "delta_on_hand")?;
+            balances[i].committed += dec_col(entry, "delta_committed")?;
+            balances[i].on_order += dec_col(entry, "delta_on_order")?;
+            balances[i].in_transit += dec_col(entry, "delta_in_transit")?;
         }
     }
     balances.sort_by(|a, b| a.sku.cmp(&b.sku));
     Ok(balances)
+}
+
+/// On-hand per product for a batch of products at one store,
+/// in one ledger query per 500 ids instead of one query (and
+/// one full per-product ledger scan) per product (audit P1/P4).
+/// Products with no ledger rows are absent from the map;
+/// callers read them as zero. Decimals are summed in Rust —
+/// they are TEXT, so SQL `SUM` would be inexact on SQLite.
+pub async fn inventory_on_hand_for_products(
+    pool: &AnyPool,
+    store_id: Uuid,
+    product_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Decimal>, DbError> {
+    let mut on_hand: std::collections::HashMap<Uuid, Decimal> = std::collections::HashMap::new();
+    for chunk in product_ids.chunks(500) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders: Vec<String> = (0..chunk.len()).map(|i| format!("${}", i + 2)).collect();
+        let sql = format!(
+            "SELECT product_id, delta_on_hand FROM inventory_ledger \
+             WHERE store_id = $1 AND product_id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut query = sqlx::query(&sql).bind(uuid_str(store_id));
+        for product_id in chunk {
+            query = query.bind(uuid_str(*product_id));
+        }
+        for row in query.fetch_all(pool).await? {
+            *on_hand.entry(uuid_col(&row, "product_id")?).or_default() +=
+                dec_col(&row, "delta_on_hand")?;
+        }
+    }
+    Ok(on_hand)
 }
 
 /// One page of inventory balances for the back-office browser,
@@ -402,7 +449,7 @@ pub async fn inventory_balances_page(
             query = query.bind(uuid_str(b.product_id));
         }
         let entries = query.fetch_all(pool).await?;
-        let mut index: std::collections::HashMap<Uuid, usize> = balances
+        let index: std::collections::HashMap<Uuid, usize> = balances
             .iter()
             .enumerate()
             .map(|(i, b)| (b.product_id, i))
@@ -415,7 +462,6 @@ pub async fn inventory_balances_page(
                 balances[i].in_transit += dec_col(entry, "delta_in_transit")?;
             }
         }
-        let _ = &mut index;
     }
     Ok(InventoryBalancesPage {
         rows: balances,
@@ -437,6 +483,47 @@ pub async fn list_inventory_entries_for_store(
             .bind(uuid_str(store_id))
             .fetch_all(pool)
             .await?;
+    rows.iter().map(inventory_entry_from_row).collect()
+}
+
+/// Inventory ledger entries for a store created in
+/// `[from, to)` (either bound optional), optionally narrowed
+/// to `reason_types`, oldest first (audit P2). Timestamps are
+/// RFC 3339 UTC text, so the text range is the time range.
+pub async fn list_inventory_entries_for_store_range(
+    pool: &AnyPool,
+    store_id: Uuid,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+    reason_types: &[&str],
+) -> Result<Vec<InventoryLedgerEntry>, DbError> {
+    let mut sql = String::from("SELECT * FROM inventory_ledger WHERE store_id = $1");
+    let mut binds: Vec<String> = vec![uuid_str(store_id)];
+    if let Some(from) = from {
+        binds.push(dt_str(from));
+        sql.push_str(&format!(" AND created_at >= ${}", binds.len()));
+    }
+    if let Some(to) = to {
+        binds.push(dt_str(to));
+        sql.push_str(&format!(" AND created_at < ${}", binds.len()));
+    }
+    if !reason_types.is_empty() {
+        let mut placeholders = Vec::with_capacity(reason_types.len());
+        for reason_type in reason_types {
+            binds.push((*reason_type).to_string());
+            placeholders.push(format!("${}", binds.len()));
+        }
+        sql.push_str(&format!(
+            " AND reason_type IN ({})",
+            placeholders.join(", ")
+        ));
+    }
+    sql.push_str(" ORDER BY created_at ASC");
+    let mut query = sqlx::query(&sql);
+    for bind in binds {
+        query = query.bind(bind);
+    }
+    let rows = query.fetch_all(pool).await?;
     rows.iter().map(inventory_entry_from_row).collect()
 }
 
@@ -814,5 +901,110 @@ mod page_tests {
             .unwrap();
         assert_eq!(searched.total, 1);
         assert_eq!(searched.rows[0].sku, "B-1");
+    }
+
+    #[tokio::test]
+    async fn search_products_sql_metadata_merged_limit_and_batched_on_hand() {
+        let pool = crate::connect("sqlite::memory:").await.unwrap();
+        crate::migrate(&pool, crate::Dialect::Sqlite).await.unwrap();
+        let org = Uuid::from_u128(1);
+        let store = Uuid::from_u128(2);
+        // (sku, name, metadata, merged_into)
+        for (i, (sku, name, metadata, merged)) in [
+            ("A-1", "Alpha 100% paint", r#"{"Vendor":"Sansin"}"#, None),
+            ("A-2", "Alpha primer", r#"{"Vendor":"Bennett"}"#, None),
+            ("B-1", "Beta brush", r#"{"Vendor":"Sansin"}"#, Some(10u128)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO products (id, org_id, sku, name, department_id, product_type, \
+                 base_uom, list_price, standard_cost, avg_cost, tax_class_id, \
+                 source_metadata_json, merged_into) \
+                 VALUES ($1,$2,$3,$4,$5,'sundry','ea','10','5','5',$6,$7,$8)",
+            )
+            .bind(uuid_str(Uuid::from_u128(10 + i as u128)))
+            .bind(uuid_str(org))
+            .bind(sku)
+            .bind(name)
+            .bind(uuid_str(Uuid::from_u128(99)))
+            .bind(uuid_str(Uuid::from_u128(98)))
+            .bind(metadata)
+            .bind(merged.map(|id| uuid_str(Uuid::from_u128(id))))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Metadata string *values* match; the merged product is out.
+        let found = crate::search_products_for_org(&pool, org, Some("sansin"), 50)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sku, "A-1");
+        // Metadata *keys* do not match.
+        assert!(
+            crate::search_products_for_org(&pool, org, Some("vendor"), 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // LIKE wildcards in the query are literal.
+        let found = crate::search_products_for_org(&pool, org, Some("100%"), 50)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        // Limit applies in SQL, ordered by SKU.
+        let found = crate::search_products_for_org(&pool, org, Some("alpha"), 1)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sku, "A-1");
+
+        for (i, (product, delta)) in [(10u128, "3"), (10, "-1"), (11, "2.5")]
+            .into_iter()
+            .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO inventory_ledger (id, org_id, store_id, product_id, \
+                 delta_on_hand, unit_cost, reason_type, reference_id, created_at) \
+                 VALUES ($1,$2,$3,$4,$5,'5','receive',$6,'2026-12-24T09:00:00Z')",
+            )
+            .bind(uuid_str(Uuid::from_u128(100 + i as u128)))
+            .bind(uuid_str(org))
+            .bind(uuid_str(store))
+            .bind(uuid_str(Uuid::from_u128(product)))
+            .bind(delta)
+            .bind(uuid_str(Uuid::from_u128(200 + i as u128)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let on_hand = inventory_on_hand_for_products(
+            &pool,
+            store,
+            &[
+                Uuid::from_u128(10),
+                Uuid::from_u128(11),
+                Uuid::from_u128(12),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(on_hand[&Uuid::from_u128(10)], Decimal::from(2));
+        assert_eq!(on_hand[&Uuid::from_u128(11)], Decimal::new(25, 1));
+        assert!(!on_hand.contains_key(&Uuid::from_u128(12)));
+        assert!(
+            inventory_on_hand_for_products(&pool, store, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Full balances fold the same ledger through the index.
+        let balances = inventory_balances(&pool, org, store).await.unwrap();
+        assert_eq!(balances.len(), 3);
+        assert_eq!(balances[0].on_hand, Decimal::from(2));
+        assert_eq!(balances[1].on_hand, Decimal::new(25, 1));
+        assert_eq!(balances[2].on_hand, Decimal::ZERO);
     }
 }

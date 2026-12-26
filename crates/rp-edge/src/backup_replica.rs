@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::backup::{BACKUP_RETENTION_COUNT, BackupInfo, list_backups};
+use crate::backup::{BACKUP_RETENTION_COUNT, BackupInfo, list_backups, sha256_file};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -364,8 +364,8 @@ fn replicate_to_path(
         std::fs::create_dir_all(replica_dir).map_err(|e| e.to_string())?;
         let dest = replica_dir.join(file_name);
         std::fs::copy(backup_path, &dest).map_err(|e| e.to_string())?;
-        let copied = std::fs::read(&dest).map_err(|e| e.to_string())?;
-        let actual = sha256_hex(&copied);
+        // Streaming hash (audit P3): no whole-DB RAM read.
+        let actual = sha256_file(&dest).map_err(|e| e.to_string())?;
         if actual != expected_sha256 {
             let _ = std::fs::remove_file(&dest);
             return Err(format!(
@@ -390,9 +390,9 @@ fn replicate_to_path(
 }
 
 /// Replicate one finished backup file to every configured target.
-/// The source file is read once for the checksum when `sha256` is
-/// `None` (callers that already hashed the file — `create_backup`
-/// — pass it in). Per-target failures are recorded in the report,
+/// The checksum is streamed when `sha256` is `None` (callers that
+/// already hashed the file — `create_backup` — pass it in).
+/// Per-target failures are recorded in the report,
 /// never returned as `Err`: replication is best-effort by design.
 /// Returns `Err` only when the source file itself cannot be read.
 pub async fn replicate_backup_file(
@@ -400,10 +400,18 @@ pub async fn replicate_backup_file(
     sha256: Option<&str>,
     config: &ReplicaConfig,
 ) -> Result<ReplicaReport, ReplicaError> {
-    let bytes = std::fs::read(backup_path)?;
+    // Audit P3: hash streaming on the blocking pool; read the whole
+    // file into RAM only when an S3 PUT actually needs the bytes.
     let sha256 = match sha256 {
         Some(known) => known.to_string(),
-        None => sha256_hex(&bytes),
+        None => {
+            let path = backup_path.to_path_buf();
+            tokio::task::spawn_blocking(move || sha256_file(&path))
+                .await
+                .map_err(|err| {
+                    ReplicaError::Io(std::io::Error::other(format!("replica worker: {err}")))
+                })??
+        }
     };
     let file_name = file_name_of(backup_path);
     let mut targets: Vec<TargetOutcome> = Vec::new();
@@ -415,9 +423,29 @@ pub async fn replicate_backup_file(
         });
     }
     if let Some(path) = &config.path {
-        targets.push(replicate_to_path(backup_path, &file_name, &sha256, path));
+        // Path copy + verify on the blocking pool (audit P3).
+        let backup_path = backup_path.to_path_buf();
+        let file_name = file_name.clone();
+        let sha256 = sha256.clone();
+        let path = path.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            replicate_to_path(&backup_path, &file_name, &sha256, &path)
+        })
+        .await
+        .unwrap_or_else(|err| TargetOutcome {
+            target: "path".to_string(),
+            ok: false,
+            error: Some(format!("replica worker: {err}")),
+        });
+        targets.push(outcome);
     }
     if let Some(s3) = &config.s3 {
+        let path = backup_path.to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
+            .await
+            .map_err(|err| {
+                ReplicaError::Io(std::io::Error::other(format!("replica worker: {err}")))
+            })??;
         targets.push(replicate_to_s3(&bytes, &file_name, &sha256, s3).await);
     }
     let replicated_any = targets.iter().any(|t| t.ok);

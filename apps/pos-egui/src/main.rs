@@ -1,5 +1,15 @@
 //! Rust POS — egui interface (Daily Work, Till, Inventory,
-//! Customers, Purchasing, Reports, Settings). Slice 5 adds Daily
+//! Customers, Purchasing, Reports, Settings). Audit group C
+//! v0.30.0: below-cost override is a scoped single-use token
+//! (5 min, bound to cashier/session/store/action, consumed in
+//! the sale transaction — no reusable audit window); Tint MCP
+//! command view/edit/test is Manager/Admin-only and only
+//! colorx-mcp/tint-mcp binaries are accepted; saved SMTP
+//! password plaintext-in-database warning stated in Settings;
+//! MCP children are reaped (kill + wait); `lp` print and MCP
+//! test buttons run off the render thread (general edge HTTP
+//! and Till MCP lookups remain synchronous — deferred).
+//! Slice 5 adds Daily
 //! Work queues, real allocated/on-order stock states, customer
 //! Contacts/Special Pricing/Email History from the real tables
 //! (crm_activities / pricing_rules / email_sent_log), and a unified
@@ -18,7 +28,7 @@
 //! required; the manual price IS the final price — level/
 //! contract/promo do not stack; below cost needs a manager
 //! override PIN, enforced in the GUI and by the edge, which
-//! validates the approver against the recent override audit
+//! validates the approver (audit C: scoped single-use token)
 //! and stamps reason + approver on the price exception,
 //! migration 0046), contract/special pricing visible at Till
 //! (customer job picker sends job_id; edge preview line prices
@@ -398,6 +408,13 @@ struct App {
     login_email: String,
     login_password: String,
     session: Option<(String, String)>, // (bearer token, display name)
+    /// Signed-in role name from the login response (audit S4:
+    /// gates Tint MCP command editing to Manager/Admin).
+    session_role: String,
+    /// Background status jobs (audit P5): lp print + MCP test
+    /// buttons run off the render thread and report here.
+    bg_status_rx: Option<std::sync::mpsc::Receiver<(bool, String)>>,
+    bg_status_label: String,
     // inventory
     inv_search: String,
     inv_vendor: String, // "All vendors" or a vendor name
@@ -598,6 +615,9 @@ struct App {
     override_reason: String,
     override_approved: Option<String>, // approver label, one-shot
     override_approver_id: Option<String>, // approver user id (slice 21)
+    /// Single-use override token for this ticket (audit S2);
+    /// memory only, never persisted in drafts/holds/config.
+    override_token: Option<String>,
     guardrail_blocked: Option<String>,
     // slice 11: Daily Work row actions, F1 help
     help_open: bool,
@@ -1285,6 +1305,9 @@ impl App {
             login_email: String::new(),
             login_password: String::new(),
             session: None,
+            session_role: String::new(),
+            bg_status_rx: None,
+            bg_status_label: String::new(),
             inv_search: String::new(),
             inv_vendor: "All vendors".into(),
             inv_filtered: Vec::new(),
@@ -1437,6 +1460,7 @@ impl App {
             override_reason: String::new(),
             override_approved: None,
             override_approver_id: None,
+            override_token: None,
             guardrail_blocked: None,
             help_open: false,
             layaway_pay: None,
@@ -1913,6 +1937,7 @@ impl eframe::App for App {
             );
         }
         self.frames += 1;
+        self.poll_bg_status(&ctx);
         if self.screenshot_out.is_some() {
             ctx.request_repaint();
             if self.frames == 12 {

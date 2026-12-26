@@ -185,7 +185,14 @@ pub async fn daily_usage_report(
     let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
     // --- tracked formulas -------------------------------------------
     let colorants = rp_db::list_colorants_for_org(pool, org_id).await?;
-    let formulas = rp_db::list_tint_formulas_for_store(pool, store_id).await?;
+    let (window_from, window_to) = crate::standard::local_date_range_utc(date, date, tz);
+    let formulas = rp_db::list_tint_formulas_for_store_range(
+        pool,
+        store_id,
+        Some(window_from),
+        Some(window_to),
+    )
+    .await?;
     let mut formulas_recorded = 0u32;
     let mut per_color: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut used: BTreeMap<String, Decimal> = BTreeMap::new();
@@ -238,7 +245,8 @@ pub async fn daily_usage_report(
     per_color.sort_by(|a, b| b.tints.cmp(&a.tints).then(a.color_code.cmp(&b.color_code)));
 
     // --- sales ------------------------------------------------------
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     let mut sale_count = 0u32;
     let mut return_count = 0u32;
     let mut subtotal = zero;

@@ -130,7 +130,16 @@ impl Edge {
         store_id: Uuid,
     ) -> Result<Vec<OrderDepositSummary>, EdgeError> {
         let currency = self.currency();
-        let transactions = rp_db::list_transactions_for_store(&self.pool, store_id).await?;
+        let transactions = rp_db::list_transactions_for_store_filtered(
+            &self.pool,
+            store_id,
+            &rp_db::TransactionFilter {
+                status: Some("open"),
+                doc_types: &["order"],
+                ..Default::default()
+            },
+        )
+        .await?;
         let deposits = rp_db::list_deposits_for_store(&self.pool, store_id).await?;
         let mut out: Vec<OrderDepositSummary> = transactions
             .iter()
@@ -198,7 +207,15 @@ impl Edge {
         &self,
         store_id: Uuid,
     ) -> Result<DepositReconciliation, EdgeError> {
-        let transactions = rp_db::list_transactions_for_store(&self.pool, store_id).await?;
+        let transactions = rp_db::list_transactions_for_store_filtered(
+            &self.pool,
+            store_id,
+            &rp_db::TransactionFilter {
+                doc_types: &["order"],
+                ..Default::default()
+            },
+        )
+        .await?;
         let deposits = rp_db::list_deposits_for_store(&self.pool, store_id).await?;
         let orders: Vec<ReconOrder> = transactions
             .iter()

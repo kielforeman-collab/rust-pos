@@ -5,6 +5,63 @@
 use crate::*;
 
 impl App {
+    /// Audit S4: only a signed-in Manager/Admin may view, edit or
+    /// test Tint MCP commands (they execute a local program).
+    pub(crate) fn can_manage_mcp(&self) -> bool {
+        self.session.is_some() && matches!(self.session_role.as_str(), "Manager" | "Admin")
+    }
+
+    /// Audit P5: run a status-only job (lp print, MCP test) off
+    /// the render thread; the result lands in `status_msg` via
+    /// `poll_bg_status`. One at a time — a second click while one
+    /// runs is refused plainly instead of queueing silently.
+    pub(crate) fn spawn_bg_status<F>(&mut self, label: &str, work: F)
+    where
+        F: FnOnce() -> (bool, String) + Send + 'static,
+    {
+        if self.bg_status_rx.is_some() {
+            self.status_msg = Some((
+                true,
+                format!(
+                    "{} still running — wait for it to finish.",
+                    self.bg_status_label
+                ),
+            ));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_status_rx = Some(rx);
+        self.bg_status_label = label.to_string();
+        self.status_msg = Some((false, format!("{label}…")));
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+    }
+
+    pub(crate) fn poll_bg_status(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.bg_status_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.bg_status_rx = None;
+                self.bg_status_label.clear();
+                self.status_msg = Some(result);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.bg_status_rx = None;
+                self.status_msg = Some((
+                    true,
+                    format!("{} failed (worker stopped).", self.bg_status_label),
+                ));
+                self.bg_status_label.clear();
+            }
+        }
+    }
+
     /// True when any dialog/window owns the keyboard; F-keys and
     /// screen-level shortcuts must not fire behind it.
     pub(crate) fn any_modal_open(&self) -> bool {
@@ -206,6 +263,7 @@ impl App {
                     .unwrap_or(&self.login_email)
                     .to_string();
                 self.session_user_id = v["user_id"].as_str().unwrap_or("").to_string();
+                self.session_role = v["role"].as_str().unwrap_or("").to_string();
                 self.session = Some((token, name.clone()));
                 self.settings_fetched = [false; 9];
                 self.login_password.clear();

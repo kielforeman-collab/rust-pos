@@ -212,3 +212,40 @@ The audit identified **6 security findings** (1 High, 4 Medium, 1 Low, plus stan
    - Fix **S2** (single-use scoped manager override tokens).
    - Fix **S5** (encrypt or externalize SMTP credentials out of DB backups).
    - Fix **P2** (date-bounded SQL queries for BI reports) + background I/O worker in `pos-egui` (**P5** part 2).
+
+---
+
+## Remediation status — Group A (S1, S3, S6, F9)
+
+Implemented in the Group A patch (local commit on top of `a3a09b0`;
+not yet merged at time of writing):
+
+- **S1 — fixed.** `GET /catalog/products` returns stripped
+  `PublicCatalogProduct` DTOs (no cost/margin/vendor/org/
+  `source_metadata`), paginated via `?limit=&offset=` (default
+  500, max 1000; storefront pages through). `GET
+  /bopis/orders/{id}` requires `?contact=` matching the checkout
+  contact (wrong/missing contact is indistinguishable from an
+  unknown id) and returns a stripped view with no line costs and
+  no guest PII; the staff-gated complete-pickup flow keeps the
+  full view. All three public routes are per-IP rate-limited
+  (`RP_PUBLIC_RATE_LIMIT_MAX`, default 120/min catalog, 10/min
+  order creation, 30/min lookup). A signed pickup token remains
+  a possible future strengthening; contact verification is the
+  audit's accepted alternative.
+- **S3 — fixed.** Rate-limiter buckets are hard-capped at 1,024
+  (expired first, then oldest-window eviction); `X-Forwarded-For`
+  only keys a bucket when it parses as an IP. Proxy-header trust
+  requirements are documented in `docs/self-hosting.md`.
+- **S6 — fixed.** One shared formula-safe `csv_field` in
+  `rp-reports` (all duplicated/local copies removed; accounting
+  and EDI writers mirror it), prefixing `= + - @ \t \r | %`
+  fields with `'` except plain numbers. `csv_response` sanitizes
+  download filenames and no longer `unwrap()`s header
+  construction (BI handlers share the same helpers).
+- **F9 — partially fixed (feasible app-side parts).**
+  `RP_COOKIE_SECURE=true` now also emits HSTS, and edge/HQ/`rp-api`
+  print a startup warning when bound beyond loopback without it;
+  `docs/self-hosting.md` documents the Caddy reverse-proxy shape.
+  Native in-process TLS/mTLS remains deferred — the reverse
+  proxy owns certificates.

@@ -105,6 +105,7 @@ pub(crate) fn selftest_checkout() -> i32 {
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
     };
     let body = serde_json::to_value(&input).expect("serialize sale");
     let (status, sale) =
@@ -2803,10 +2804,17 @@ pub(crate) fn selftest_checkout() -> i32 {
             );
             return 1;
         }
-        let approved = sale21(
+        let mut approved = sale21(
             line21("40.00", "60", "below cost (selftest)"),
             Some(&admin21_id),
         );
+        // Audit S2: naming the approver is not enough — present the
+        // single-use token minted for this cashier session.
+        approved["price_override_token"] = ok["override_token"].clone();
+        if approved["price_override_token"].as_str().is_none() {
+            eprintln!("SELFTEST FAIL slice21 override token missing: {ok}");
+            return 1;
+        }
         let (status, sale) = http_post(&base, "/pos/transactions", &approved, Some(&cashier_token))
             .expect("approved below-cost sale");
         if (status != 200 && status != 201) || money_cents(&sale["grand_total"]) != 4480 {
@@ -2814,6 +2822,13 @@ pub(crate) fn selftest_checkout() -> i32 {
                 "SELFTEST FAIL slice21 approved below-cost sale: {}",
                 edge_error(status, &sale)
             );
+            return 1;
+        }
+        // Single-use: replaying the same token refuses.
+        let (status, _) = http_post(&base, "/pos/transactions", &approved, Some(&cashier_token))
+            .expect("replayed override token sale");
+        if status == 200 || status == 201 {
+            eprintln!("SELFTEST FAIL audit S2 override token replay accepted");
             return 1;
         }
         {

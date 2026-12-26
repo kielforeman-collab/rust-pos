@@ -88,16 +88,62 @@ fn push_nonblank_row(rows: &mut Vec<Vec<String>>, row: Vec<String>) {
     rows.push(row);
 }
 
+/// True for a plain decimal number (`-12.3400`, `+3`, `-.5`):
+/// spreadsheet-safe as-is. Mirrors `rp_reports::csv_field`
+/// (audit S6) — this crate does not depend on `rp-reports`.
+fn is_plain_number(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    digits > 0 && i == bytes.len()
+}
+
+/// Prefix a spreadsheet-formula-looking field with a single quote
+/// so Excel / LibreOffice Calc treat it as text (audit S6).
+/// Plain numbers are exempt.
+fn neutralize_formula(field: &str) -> String {
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\n']);
+    let risk = matches!(
+        trimmed.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r' | '|' | '%')
+    ) && !is_plain_number(trimmed);
+    if risk {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    }
+}
+
 /// Render one CSV row, quoting fields that contain a comma, quote or
-/// newline.
+/// newline, and neutralizing spreadsheet-formula prefixes
+/// (audit S6; vendor descriptions/names are untrusted text).
 pub fn render_csv_row(fields: &[&str]) -> String {
     fields
         .iter()
         .map(|f| {
-            if f.contains(',') || f.contains('"') || f.contains('\n') || f.contains('\r') {
-                format!("\"{}\"", f.replace('"', "\"\""))
+            let safe = neutralize_formula(f);
+            if safe.contains(',')
+                || safe.contains('"')
+                || safe.contains('\n')
+                || safe.contains('\r')
+            {
+                format!("\"{}\"", safe.replace('"', "\"\""))
             } else {
-                (*f).to_string()
+                safe
             }
         })
         .collect::<Vec<_>>()
@@ -137,5 +183,6 @@ mod tests {
     #[test]
     fn renders_quoting() {
         assert_eq!(render_csv_row(&["a,b", "plain"]), "\"a,b\",plain");
+        assert_eq!(render_csv_row(&["=2+5", "-12.3400"]), "'=2+5,-12.3400");
     }
 }

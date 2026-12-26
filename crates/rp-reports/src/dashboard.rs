@@ -269,7 +269,9 @@ pub async fn dashboard_aggregate(
     let mut customer_map: BTreeMap<Uuid, (Money, u32)> = BTreeMap::new();
 
     let (timezone, tz) = crate::standard::store_timezone(pool, store_id).await?;
-    let transactions = rp_db::list_transactions_for_store(pool, store_id).await?;
+    let (window_from, window_to) = crate::standard::local_date_range_utc(start, end, tz);
+    let transactions =
+        rp_db::list_transactions_for_store_range(pool, store_id, window_from, window_to).await?;
     for tx in &transactions {
         let date = crate::standard::local_date(tx.created_at, tz);
         if date < start || date > end || tx.status != "completed" {

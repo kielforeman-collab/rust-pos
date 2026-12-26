@@ -13,7 +13,9 @@ use rp_reports::{AdHocInquiry, DashboardAggregate, EmailDelivery, InquiryRow, Kp
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{ErrorResponse, err_response, store_or_default};
+use super::{
+    ErrorResponse, csv_response, download_response, err_response, json_response, store_or_default,
+};
 use crate::edge::Edge;
 
 // --- BI (Phase 6) ------------------------------------------------------------
@@ -183,21 +185,9 @@ pub(super) async fn bi_slow_stock(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_slow_stock_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"slow-stock-{as_of}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response(format!("slow-stock-{as_of}.csv"), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -221,21 +211,9 @@ pub(super) async fn bi_credit_hold(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_credit_hold_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"credit-hold-{as_of}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response(format!("credit-hold-{as_of}.csv"), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -253,17 +231,9 @@ pub(super) async fn bi_eco(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_eco_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response("eco-remittance.csv".to_string(), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -289,21 +259,12 @@ pub(super) async fn bi_tax_remittance(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_tax_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"tax-remittance-{start}-{end}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
-        }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
+            Ok(csv_response(
+                format!("tax-remittance-{start}-{end}.csv"),
+                csv,
             ))
-            .unwrap()),
+        }
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -371,14 +332,7 @@ pub(super) async fn bi_accounting_export(
         )
         .await
         .map_err(err_response)?;
-    Ok(axum::response::Response::builder()
-        .header("content-type", content_type)
-        .header(
-            "content-disposition",
-            format!("attachment; filename=\"{file_name}\""),
-        )
-        .body(axum::body::Body::from(body))
-        .unwrap())
+    Ok(download_response(&content_type, &file_name, body))
 }
 
 /// `POST /bi/email-outbox/send` — deliver the outbox's queued
@@ -439,21 +393,12 @@ pub(super) async fn bi_price_exceptions(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_price_exceptions_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"price-exceptions-{from}-{to}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
-        }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
+            Ok(csv_response(
+                format!("price-exceptions-{from}-{to}.csv"),
+                csv,
             ))
-            .unwrap()),
+        }
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -496,21 +441,9 @@ pub(super) async fn bi_sales_reports(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_sales_reports_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"sales-reports-{from}-{to}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response(format!("sales-reports-{from}-{to}.csv"), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -584,21 +517,9 @@ pub(super) async fn inventory_history(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_inventory_history_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    "attachment; filename=\"inventory-history.csv\"",
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response("inventory-history.csv".to_string(), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -627,21 +548,9 @@ pub(super) async fn bi_inventory_valuation(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_inventory_valuation_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    "attachment; filename=\"inventory-valuation.csv\"",
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response("inventory-valuation.csv".to_string(), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 
@@ -681,21 +590,9 @@ pub(super) async fn bi_same_store(
     match query.format.as_deref() {
         Some("csv") => {
             let csv = rp_reports::render_same_store_csv(&report);
-            Ok(axum::response::Response::builder()
-                .header("content-type", "text/csv")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"same-store-{from}-{to}.csv\""),
-                )
-                .body(axum::body::Body::from(csv))
-                .unwrap())
+            Ok(csv_response(format!("same-store-{from}-{to}.csv"), csv))
         }
-        _ => Ok(axum::response::Response::builder()
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_string(&report).unwrap(),
-            ))
-            .unwrap()),
+        _ => Ok(json_response(&report)),
     }
 }
 

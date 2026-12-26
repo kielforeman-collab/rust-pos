@@ -1770,6 +1770,8 @@ impl App {
                                 );
                                 if ui.small_button("Sign out").clicked() {
                                     self.session = None;
+                                    self.session_role.clear();
+                                    self.session_user_id.clear();
                                 }
                             });
                             ui.label(

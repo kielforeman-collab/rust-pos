@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// One held customer: identity, contact, credit terms, and the
 /// AR position as of the report date.
@@ -156,13 +157,6 @@ impl CreditHoldReport {
 }
 
 /// One CSV field: quote when it contains a comma, quote, or newline.
-fn csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
 
 /// The held-customer list as CSV: account, names, contact, terms,
 /// balance, overdue, aging buckets, oldest due date, limit and

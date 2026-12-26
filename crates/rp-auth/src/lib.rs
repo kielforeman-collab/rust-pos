@@ -41,7 +41,8 @@ pub use service_token::{
     new_service_token, validate_service_token_row,
 };
 pub use session::{
-    PORTAL_REMEMBER_ME_TTL, PORTAL_SESSION_TTL, STAFF_SESSION_TTL, Session, TOKEN_PREFIX,
-    generate_token, hash_token, hashes_equal, new_session, session_ttl, validate_session_token,
+    OVERRIDE_TOKEN_PREFIX, PORTAL_REMEMBER_ME_TTL, PORTAL_SESSION_TTL, STAFF_SESSION_TTL, Session,
+    TOKEN_PREFIX, generate_override_token, generate_token, hash_token, hashes_equal, new_session,
+    session_ttl, validate_session_token,
 };
 pub use webauthn::{PasskeyService, UnimplementedPasskeyService};

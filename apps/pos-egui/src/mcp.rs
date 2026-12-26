@@ -8,6 +8,35 @@ use crate::config::config_get;
 /// as reported (fractional shots preserved as text).
 /// Resolve MCP command: env > config file (colorx_mcp/sansin_mcp) >
 /// auto-discovered install (ColorX colorx-mcp / Sansin tint-mcp).
+/// Audit S4: a GUI-saved MCP command must name the expected tint
+/// binary (`colorx-mcp` / `tint-mcp`, optional `.exe`) — never an
+/// arbitrary program. Arguments are passed exec-style (no shell),
+/// but shell metacharacters are refused anyway. The env-var form
+/// is operator/OS-level configuration and is not gated here;
+/// autodiscovery only ever returns the expected binaries.
+pub(crate) fn validate_mcp_command(system: &str, cmd: &str) -> Result<(), String> {
+    let sansin = system.to_lowercase().contains("sansin");
+    let expected = if sansin { "tint-mcp" } else { "colorx-mcp" };
+    let mut parts = cmd.split_whitespace();
+    let prog = parts.next().unwrap_or("");
+    if prog.is_empty() {
+        return Ok(()); // blank = autodiscover
+    }
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if base != expected {
+        return Err(format!(
+            "{system} MCP command must run {expected} (got {prog}) — arbitrary commands are not allowed"
+        ));
+    }
+    if cmd.chars().any(|c| ";|&$`<>\n\r".contains(c)) {
+        return Err(format!(
+            "{system} MCP command contains shell characters — refused"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn mcp_cmd(system: &str) -> Result<String, String> {
     let sansin = system.to_lowercase().contains("sansin");
     let var = if sansin {
@@ -24,6 +53,9 @@ pub(crate) fn mcp_cmd(system: &str) -> Result<String, String> {
     // the env var above still overrides both.
     let key = if sansin { "sansin_mcp" } else { "colorx_mcp" };
     if let Some(v) = config_get(key) {
+        // Defense in depth (S4): even a hand-edited config file
+        // cannot point the till at an arbitrary program.
+        validate_mcp_command(system, &v)?;
         return Ok(v);
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -144,6 +176,7 @@ pub(crate) fn mcp_call(
         }
     })();
     let _ = child.kill();
+    let _ = child.wait(); // reap: no zombie (audit P5)
     result
 }
 
@@ -236,7 +269,12 @@ impl SansinMcp {
             "capabilities":{},"clientInfo":{"name":"rust-pos-egui","version":env!("CARGO_PKG_VERSION")}}}))
             .and_then(|_| writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})))
             .and_then(|_| stdin.flush())
-            .map_err(|e| format!("MCP write: {e}"))?;
+            .map_err(|e| {
+                // Reap on the spawn-failure path too (audit P5).
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("MCP write: {e}")
+            })?;
         Ok(Self {
             child,
             stdin,
@@ -296,6 +334,7 @@ impl SansinMcp {
 impl Drop for SansinMcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait(); // reap: no zombie (audit P5)
     }
 }
 
@@ -442,6 +481,7 @@ pub(crate) fn mcp_get_formula(
         }
     })();
     let _ = child.kill();
+    let _ = child.wait(); // reap: no zombie (audit P5)
     result
 }
 

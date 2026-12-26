@@ -20,12 +20,57 @@ use crate::error::AccountingError;
 const AR_HEADER: &str = "id,org_id,store_id,customer_id,job_id,entry_type,reference_type,reference_id,amount,due_date,statement_id,created_at";
 const INVENTORY_HEADER: &str = "id,org_id,store_id,product_id,lot_number,delta_on_hand,delta_committed,delta_on_order,delta_in_transit,unit_cost,reason_type,reference_id,created_at";
 
-/// Escape one CSV field (RFC 4180).
-fn escape_field(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+/// True for a plain decimal number (`-12.3400`, `+3`, `-.5`):
+/// spreadsheet-safe as-is. Mirrors `rp_reports::csv_field`
+/// (audit S6) — this crate does not depend on `rp-reports`.
+fn is_plain_number(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    digits > 0 && i == bytes.len()
+}
+
+/// Prefix a spreadsheet-formula-looking field with a single quote
+/// so Excel / LibreOffice Calc treat it as text (audit S6).
+/// Plain numbers are exempt.
+fn neutralize_formula(field: &str) -> String {
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\n']);
+    let risk = matches!(
+        trimmed.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r' | '|' | '%')
+    ) && !is_plain_number(trimmed);
+    if risk {
+        format!("'{field}")
     } else {
         field.to_string()
+    }
+}
+
+/// Escape one CSV field (RFC 4180 + formula neutralization).
+/// Note: a formula-looking value (e.g. a journal memo starting
+/// with `=`) gains a leading `'` in the export, so parsing it
+/// back yields the prefixed text — spreadsheet safety wins over
+/// byte-exact round-trip for those values.
+pub(crate) fn escape_field(field: &str) -> String {
+    let safe = neutralize_formula(field);
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -421,6 +466,14 @@ mod tests {
         want.sort_by_key(|e| e.id);
         got.sort_by_key(|e| e.id);
         assert_eq!(want, got);
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_fields_but_not_amounts() {
+        assert_eq!(escape_field("=2+5"), "'=2+5");
+        assert_eq!(escape_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(escape_field("-12.3400"), "-12.3400");
+        assert_eq!(escape_field("Sales Income"), "Sales Income");
     }
 
     #[test]

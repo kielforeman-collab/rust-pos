@@ -374,8 +374,13 @@ pub async fn setup_first_admin(
     };
     // Hash before opening the transaction: Argon2id is slow, and
     // no database lock should be held while it runs.
-    let password_hash =
-        hash_password(password).map_err(|err| SetupError::InvalidInput(err.to_string()))?;
+    let password_owned = password.to_string();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password_owned))
+        .await
+        .map_err(|err| {
+            SetupError::Database(DbError::InvalidData(format!("argon2 worker failed: {err}")))
+        })?
+        .map_err(|err| SetupError::InvalidInput(err.to_string()))?;
 
     let mut tx = pool.begin().await.map_err(DbError::Sqlx)?;
     if count_users_exec(&mut *tx).await? > 0 {
@@ -797,6 +802,19 @@ async fn load_user_for_login(pool: &AnyPool, email: &str) -> Result<UserRow, Aut
     }
 }
 
+/// Run an Argon2id hash/verify on the blocking pool (audit P3):
+/// Argon2id is deliberately CPU/memory-hard, so running it on a
+/// Tokio worker stalls checkout/sync requests sharing that worker.
+async fn argon2_blocking<T, F>(work: F) -> Result<T, AuthError>
+where
+    F: FnOnce() -> Result<T, AuthError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| AuthError::Database(format!("argon2 worker failed: {err}")))?
+}
+
 /// Password login (spec §6.1 `POST /auth/login`): email + password
 /// → session. `remember_me` only changes the TTL for a
 /// `PortalContractor` (30 days); staff sessions are always 8 hours.
@@ -808,7 +826,8 @@ pub async fn login_with_password(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_password_login(&auth_user, password)?;
+    let password = password.to_string();
+    argon2_blocking(move || verify_password_login(&auth_user, &password)).await?;
     issue_login_session(pool, &user, remember_me, "password").await
 }
 
@@ -824,7 +843,8 @@ pub async fn login_with_pin(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_pin_login(&auth_user, pin)?;
+    let pin = pin.to_string();
+    argon2_blocking(move || verify_pin_login(&auth_user, &pin)).await?;
     issue_login_session(pool, &user, false, "pin").await
 }
 
@@ -838,7 +858,8 @@ pub async fn login_with_badge(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_badge_login(&auth_user, badge_token)?;
+    let badge_token = badge_token.to_string();
+    argon2_blocking(move || verify_badge_login(&auth_user, &badge_token)).await?;
     issue_login_session(pool, &user, false, "badge").await
 }
 
@@ -855,37 +876,71 @@ pub async fn login_portal(
 ) -> Result<LoginOutcome, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    verify_portal_login(&auth_user, password)?;
+    let password = password.to_string();
+    argon2_blocking(move || verify_portal_login(&auth_user, &password)).await?;
     issue_login_session(pool, &user, remember_me, "portal").await
+}
+
+/// A verified manager override plus its single-use token (audit
+/// S2). `token` is presented exactly once, by the requesting
+/// session, for `action`, within
+/// [`crate::OVERRIDE_TOKEN_TTL_MINUTES`] minutes; only its hash is
+/// stored. Never log it.
+pub struct OverrideGrant {
+    pub approval: OverrideApproval,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+    pub action: String,
+}
+
+impl std::fmt::Debug for OverrideGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverrideGrant")
+            .field("approval", &self.approval)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("action", &self.action)
+            .finish()
+    }
 }
 
 /// Manager override verification (spec §6.1
 /// `POST /auth/override-verify`): the approver's email + password
-/// or PIN. Returns the audit fields on success; no session is
-/// issued — an override is a one-shot approval, not a login.
+/// or PIN. No session is issued — an override is a one-shot
+/// approval, not a login. On success this mints the single-use,
+/// scoped token checkout must present (audit S2); the old
+/// "any override audit row in the last 15 minutes" window is gone.
 ///
 /// Wave 6 #22: a successful verification appends an `override`
-/// audit row. `actor_user_id` is the signed-in session user who
-/// asked for the override (resolved by the HTTP layer from the
-/// presented token, never from the request body); when no live
-/// session was presented the actor is the approver, whose
+/// audit row. `actor_user_id`/`actor_session_id` are the signed-in
+/// session who asked for the override (resolved by the HTTP layer
+/// from the presented token, never from the request body); when no
+/// live session was presented the actor is the approver, whose
 /// identity the PIN/password just verified — the body's approver
-/// id alone is never trusted as an actor.
-pub async fn verify_manager_override(
+/// id alone is never trusted as an actor, and the token then binds
+/// to the approver as requesting user.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_manager_override_scoped(
     pool: &AnyPool,
     email: &str,
     credential: &OverrideCredential,
     reason_code: &str,
     actor_user_id: Option<Uuid>,
-) -> Result<OverrideApproval, AuthError> {
+    actor_session_id: Option<Uuid>,
+    store_id: Option<Uuid>,
+    action_name: &str,
+) -> Result<OverrideGrant, AuthError> {
     let user = load_user_for_login(pool, email).await?;
     let auth_user = user_to_auth_user(&user)?;
-    let approval = verify_override_pure(&auth_user, credential, Utc::now())?;
+    let credential = credential.clone();
+    let approval =
+        argon2_blocking(move || verify_override_pure(&auth_user, &credential, Utc::now())).await?;
+    let requesting_user_id = actor_user_id.unwrap_or(approval.approver_user_id);
     record_audit_log(
         pool,
         &NewAuditLog::new(
             user.org_id,
-            actor_user_id.unwrap_or(approval.approver_user_id),
+            requesting_user_id,
             action::OVERRIDE,
             "user",
             approval.approver_user_id.to_string(),
@@ -895,10 +950,53 @@ pub async fn verify_manager_override(
         .after(serde_json::json!({
             "approver_role": approval.approver_role.as_str(),
             "method": format!("{:?}", approval.method).to_lowercase(),
+            "action": action_name,
+            "single_use_token": true,
         })),
     )
     .await?;
-    Ok(approval)
+    let (token, expires_at) = crate::mint_override_token(
+        pool,
+        &crate::OverrideTokenScope {
+            org_id: user.org_id,
+            store_id,
+            approver_user_id: approval.approver_user_id,
+            requesting_user_id,
+            requesting_session_id: actor_session_id,
+            action: action_name.to_string(),
+            reason_code: reason_code.to_string(),
+        },
+    )
+    .await?;
+    Ok(OverrideGrant {
+        approval,
+        token,
+        expires_at,
+        action: action_name.to_string(),
+    })
+}
+
+/// Unscoped convenience form (below-cost action, no store/session
+/// binding beyond the requesting user). Prefer
+/// [`verify_manager_override_scoped`] at HTTP boundaries.
+pub async fn verify_manager_override(
+    pool: &AnyPool,
+    email: &str,
+    credential: &OverrideCredential,
+    reason_code: &str,
+    actor_user_id: Option<Uuid>,
+) -> Result<OverrideGrant, AuthError> {
+    verify_manager_override_scoped(
+        pool,
+        email,
+        credential,
+        reason_code,
+        actor_user_id,
+        None,
+        None,
+        crate::OVERRIDE_ACTION_BELOW_COST,
+    )
+    .await
 }
 
 /// Per-request session validation — the check the HTTP workers run

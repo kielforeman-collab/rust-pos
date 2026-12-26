@@ -222,6 +222,7 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
         price_level_id: None,
         job_name: None,
     };
@@ -299,6 +300,7 @@ async fn admin_store_settings_updates_jurisdiction_and_drives_live_tax_pricing()
         ship_to: None,
         discount_card_number: None,
         price_override_approver_id: None,
+        price_override_token: None,
         price_level_id: None,
         job_name: None,
     };

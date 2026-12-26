@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ReportError;
+use crate::standard::csv_field;
 
 /// Eco fees owed to one jurisdiction, for one eco-fee category.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,7 +110,10 @@ pub async fn eco_remittance_report(
         BTreeMap::new();
     let mut total = zero;
     for store in &stores {
-        let transactions = rp_db::list_transactions_for_store(pool, store.id).await?;
+        let (window_from, window_to) = crate::standard::utc_date_range(start, end);
+        let transactions =
+            rp_db::list_transactions_for_store_range(pool, store.id, window_from, window_to)
+                .await?;
         for tx in &transactions {
             let date = tx.created_at.date_naive();
             if date < start
@@ -154,7 +158,10 @@ pub async fn eco_remittance_report(
     // dedicated pass (kept separate so the accumulation above stays
     // a straight fold).
     for store in &stores {
-        let transactions = rp_db::list_transactions_for_store(pool, store.id).await?;
+        let (window_from, window_to) = crate::standard::utc_date_range(start, end);
+        let transactions =
+            rp_db::list_transactions_for_store_range(pool, store.id, window_from, window_to)
+                .await?;
         for tx in &transactions {
             let date = tx.created_at.date_naive();
             if date < start
@@ -211,23 +218,16 @@ pub async fn eco_remittance_report(
 /// (no quoting needed: codes and categories contain no commas in
 /// the seeded data, and the writer quotes any field that does).
 pub fn render_eco_csv(report: &EcoRemittanceReport) -> String {
-    fn field(value: &str) -> String {
-        if value.contains(',') || value.contains('"') || value.contains('\n') {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value.to_string()
-        }
-    }
     let mut out = String::from(
         "country_code,region_code,store_code,eco_fee_category,transaction_count,line_count,units,eco_fee_total\n",
     );
     for row in &report.rows {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
-            field(&row.country_code),
-            field(&row.region_code),
-            field(&row.store_code),
-            field(row.eco_fee_category.as_deref().unwrap_or("uncategorized")),
+            csv_field(&row.country_code),
+            csv_field(&row.region_code),
+            csv_field(&row.store_code),
+            csv_field(row.eco_fee_category.as_deref().unwrap_or("uncategorized")),
             row.transaction_count,
             row.line_count,
             row.units,
